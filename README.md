@@ -2,7 +2,7 @@
 
 Phone sends text → Supabase → PC app displays it and acknowledges → phone shows "Received by PC".
 The PC app never runs message text as a command. The only things that can happen are a fixed list of actions
-(`screenshot`, `volume:0-100|up|down|mute`, `display:info`), and only when the **entire** message is exactly one of them.
+(`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `display:info`), and only when the **entire** message is exactly one of them.
 
 ## 1. Supabase (2 minutes)
 Create a project, open **SQL Editor**, run `supabase/setup.sql`. Then copy the **Project URL** and the
@@ -32,6 +32,17 @@ The toolbar at the top of the PC app has icons for screenshot, display info, ope
 They call the same `execute()` function as phone messages (see `ACTIONS` in `pc/pc_app.py`), so both always behave the same.
 To add a feature: write one `act_xxx(arg)` function and add it to `ACTIONS`.
 - Screenshots are saved to `%APPDATA%\PCRemoteMVP\screenshots` first. Sending to the phone is a separate step, so a screenshot still works with no phone or no internet; the log just shows a "Not sent to phone" warning.
-- The backend currently has no PC → phone channel, so sending files to the phone is not implemented yet (`deliver_to_phone`).
+- After saving, the PC uploads a phone-sized copy (max 1280 px wide) to Supabase; the phone downloads it. The newest 3 per pairing are kept on the server, so a phone that was offline still gets the latest one when it opens.
 - "Run commands from phone" (⚙ settings) turns phone-triggered actions off. Messages already waiting when the app starts are shown but never run.
 - Volume uses Windows media keys (2% per press), so `volume:N` is accurate to about 2%.
+
+## Moving the mouse
+- PC: second toolbar row: `X`, `Y`, a `%`/`px` switch and ▶. Phone: the same thing sends `mouse:37.52%,61.07%`.
+- Command forms: `mouse:50%,50%`, `mouse:960,540`, or mixed (`mouse:960px,25%`). `0,0` is the top-left of the whole desktop (all monitors), the same area the screenshot covers. Values past the edge stop at the edge.
+
+## Phone app layout
+The screenshot box is fixed in the middle and never scrolls away. Take a screenshot (button), tap/drag on it to place the red pointer, check it, then press **Move PC mouse here**.
+With no screenshot yet, tapping the box asks you to take one first. The last screenshot is remembered on the phone.
+
+## Upgrading an existing setup
+Run `supabase/upgrade_screenshots.sql` once in the Supabase SQL editor (new installs: `setup.sql` already includes it). Then rebuild/reinstall both apps.

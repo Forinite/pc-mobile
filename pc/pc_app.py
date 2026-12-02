@@ -3,11 +3,13 @@
 Shows text messages sent from the phone via Supabase and acknowledges them.
 
 Message text is NEVER run as a shell command. The only things that can happen are the fixed actions in
-ACTIONS below (screenshot, volume, display info). A message runs an action only if the whole message is
+ACTIONS below (screenshot, volume, mouse, display info). A message runs an action only if the whole message is
 exactly a known command such as "screenshot" or "volume:50". The GUI icons call the very same
 execute() function, so phone messages and PC buttons behave identically.
 """
+import base64
 import json
+import math
 import os
 import queue
 import secrets
@@ -19,7 +21,9 @@ import urllib.error
 import urllib.request
 import zlib
 import struct
+from array import array
 from dataclasses import dataclass
+from operator import itemgetter
 from datetime import datetime
 from tkinter import messagebox, ttk
 from typing import Optional
@@ -56,7 +60,7 @@ def new_room():
     return "".join(secrets.choice(ALPHABET) for _ in range(16))
 
 
-def rpc(url, key, fn, payload):
+def rpc(url, key, fn, payload, timeout=10):
     """Call a Supabase SQL function over HTTPS."""
     headers = {"Content-Type": "application/json", "apikey": key}
     if key.startswith("eyJ"):                      # legacy JWT-style anon key
@@ -64,7 +68,7 @@ def rpc(url, key, fn, payload):
     req = urllib.request.Request(f"{url}/rest/v1/rpc/{fn}", data=json.dumps(payload).encode("utf-8"),
                                  headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:200]}")
@@ -90,6 +94,8 @@ class Result:
     text: str                       # one-line human-readable outcome
     file: Optional[str] = None      # a file produced by the action (e.g. screenshot path) -> offered to the phone
     value: Optional[int] = None     # e.g. the volume that was set, so the GUI slider can follow
+    preview: Optional[bytes] = None         # phone-sized PNG of a screenshot (what actually gets uploaded)
+    screen: Optional[tuple] = None          # (width, height) of the real screen the screenshot came from
 
 
 if IS_WIN:
@@ -106,6 +112,8 @@ if IS_WIN:
     _user32.ReleaseDC.restype = ctypes.c_int
     _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     _user32.GetSystemMetrics.restype = ctypes.c_int
+    _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    _user32.SetCursorPos.restype = wintypes.BOOL
     _user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
     _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     _gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -179,6 +187,35 @@ def encode_png(width, height, bgra):
             + chunk(b"IEND", b""))
 
 
+def downscale_bgra(w, h, bgra, max_w):
+    """Nearest-neighbour downscale of a top-down BGRA buffer to at most max_w pixels wide (same aspect ratio)."""
+    if w <= max_w:
+        return w, h, bgra
+    tw = max_w
+    th = max(1, round(h * tw / w))
+    xs = [min(w - 1, int((i + 0.5) * w / tw)) for i in range(tw)]
+    ys = [min(h - 1, int((j + 0.5) * h / th)) for j in range(th)]
+    src = array("I")
+    if src.itemsize != 4:
+        raise RuntimeError("unexpected integer size")
+    src.frombytes(bgra)
+    pick = itemgetter(*xs)
+    out = array("I")
+    for y in ys:
+        out.extend(pick(src[y * w:(y + 1) * w]))
+    return tw, th, out.tobytes()
+
+
+def make_preview(w, h, bgra):
+    """Phone-sized PNG. Shrinks further if the file would be too big to send comfortably."""
+    for max_w in (1280, 960, 640):
+        pw, ph, small = downscale_bgra(w, h, bgra, max_w)
+        png = encode_png(pw, ph, small)
+        if len(png) <= 2_500_000:
+            break
+    return png
+
+
 def _grab_screen():
     """Capture the whole virtual desktop (all monitors). Returns (width, height, bgra_bytes)."""
     SM_X, SM_Y, SM_CX, SM_CY = 76, 77, 78, 79
@@ -234,7 +271,8 @@ def act_screenshot(arg):
         path = os.path.join(SHOT_DIR, f"screenshot_{datetime.now():%Y%m%d_%H%M%S}_{n}.png")
     with open(path, "wb") as f:
         f.write(png)
-    return Result(True, f"Screenshot saved ({w}x{h}): {path}", file=path)
+    return Result(True, f"Screenshot saved ({w}x{h}): {path}", file=path,
+                  preview=make_preview(w, h, bgra), screen=(w, h))
 
 
 def _tap_key(vk, times=1):
@@ -269,6 +307,52 @@ def act_volume(arg):
     return Result(False, "usage: volume:0-100, volume:up, volume:down or volume:mute")
 
 
+MOUSE_USAGE = "usage: mouse:X,Y  (each as a percent like 50% or as pixels like 960; 0,0 = top-left of the screen)"
+
+
+def resolve_mouse(arg, w, h):
+    """Turn "50%,25%" / "960,540" / mixed into pixel coordinates on a w x h screen.
+
+    Percent is of the screen size, pixels are from the top-left. Values past the edge stop at the edge.
+    Returns (x, y, clamped). Raises ValueError with a usage message for anything else.
+    """
+    parts = [p.strip() for p in (arg or "").split(",")]
+    if len(parts) != 2 or not all(parts):
+        raise ValueError(MOUSE_USAGE)
+    out, clamped = [], False
+    for tok, size in zip(parts, (w, h)):
+        pct = tok.endswith("%")
+        num = tok[:-1] if pct else (tok[:-2] if tok.endswith("px") else tok)
+        try:
+            v = float(num)
+        except ValueError:
+            raise ValueError(MOUSE_USAGE)
+        if not math.isfinite(v):
+            raise ValueError(MOUSE_USAGE)
+        pos = int(round(v / 100 * (size - 1) if pct else v))
+        edge = max(0, min(size - 1, pos))
+        clamped = clamped or edge != pos
+        out.append(edge)
+    return out[0], out[1], clamped
+
+
+def act_mouse(arg):
+    """Move the mouse pointer. Uses the same coordinate space as the screenshot (the whole desktop, all monitors)."""
+    if not IS_WIN:
+        return Result(False, "mouse control is only supported on Windows")
+    with _real_pixels():
+        gm = _user32.GetSystemMetrics
+        vx, vy, w, h = gm(76), gm(77), gm(78), gm(79)
+        try:
+            x, y, clamped = resolve_mouse(arg, w, h)
+        except ValueError as e:
+            return Result(False, str(e))
+        if not _user32.SetCursorPos(vx + x, vy + y):
+            raise RuntimeError("Windows refused to move the cursor (is a secure prompt open?)")
+    pct = f"{x * 100 / max(1, w - 1):.1f}%, {y * 100 / max(1, h - 1):.1f}%"
+    return Result(True, f"Mouse moved to {x}, {y} of {w}x{h} ({pct})" + (" - limited to the screen edge" if clamped else ""))
+
+
 def act_display(arg):
     """Report screen size(s) and monitor count."""
     if arg != "info":
@@ -283,7 +367,7 @@ def act_display(arg):
 
 
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
-ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "display": act_display}
+ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "display": act_display}
 
 
 def parse_command(text):
@@ -373,6 +457,23 @@ class App(tk.Tk):
         self.status = ttk.Label(bar, text="Not configured", foreground="#a00")
         self.status.pack(side="right", padx=8)
 
+        # ---- second compact row: move the mouse to X, Y (percent of screen, or pixels) ----
+        bar2 = ttk.Frame(self)
+        bar2.pack(fill="x", padx=8, pady=(0, 4))
+        mouse_icon = ttk.Label(bar2, text="\U0001F5B1", font=("Segoe UI Emoji", 12))
+        mouse_icon.pack(side="left", padx=(2, 0))
+        Tooltip(mouse_icon, "Move the mouse pointer")
+        self.mx_var, self.my_var, self.munit = tk.StringVar(value="50"), tk.StringVar(value="50"), tk.StringVar(value="%")
+        for lbl, var in (("X", self.mx_var), ("Y", self.my_var)):
+            ttk.Label(bar2, text=lbl).pack(side="left", padx=(6, 1))
+            entry = ttk.Entry(bar2, textvariable=var, width=6)
+            entry.pack(side="left")
+            entry.bind("<Return>", lambda _e: self.go_mouse())
+        unit_btn = ttk.Button(bar2, width=3, textvariable=self.munit, command=self.toggle_unit)
+        unit_btn.pack(side="left", padx=(6, 1))
+        Tooltip(unit_btn, "Click to switch between % of screen and pixels")
+        self.icon_button(bar2, "\u25B6", "Move mouse to X, Y", self.go_mouse)
+
         # ---- connection settings (hidden once configured, to save space) ----
         self.settings = ttk.LabelFrame(self, text="Connection")
         ttk.Label(self.settings, text="Supabase URL").grid(row=0, column=0, sticky="w", padx=6, pady=2)
@@ -389,7 +490,7 @@ class App(tk.Tk):
         ttk.Button(row, text="Copy pairing string", command=self.copy_pairing).pack(side="left")
         self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
         ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting,
-                        text="Run commands from phone (screenshot, volume:N, display:info)").grid(
+                        text="Run commands from phone (screenshot, volume, mouse, display:info)").grid(
             row=3, column=0, columnspan=2, sticky="w", padx=6, pady=2)
         self.pair_label = ttk.Label(self.settings, text="", foreground="#555", justify="left")
         self.pair_label.grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
@@ -420,6 +521,14 @@ class App(tk.Tk):
         b.pack(side="left", padx=1)
         Tooltip(b, tip)
         return b
+
+    def toggle_unit(self):
+        self.munit.set("px" if self.munit.get() == "%" else "%")
+
+    def go_mouse(self):
+        x, y = self.mx_var.get().strip(), self.my_var.get().strip()
+        u = "%" if self.munit.get() == "%" else ""
+        self.run_action(f"mouse:{x}{u},{y}{u}", "PC")      # same path as a phone message
 
     def toggle_settings(self):
         if self.settings.winfo_manager():
@@ -518,21 +627,26 @@ class App(tk.Tk):
         self.events.put(("action", room, (text, source, res, delivery)))
 
     def deliver_to_phone(self, res):
-        """Try to hand an action's result (e.g. a screenshot file) to the phone.
+        """Try to hand an action's result (a screenshot) to the phone.
 
         Returns (status, note) with status "sent" or "not_sent". The local action has already succeeded by the
-        time this runs, so "not_sent" is a warning, not a failure.
-
-        NOTE: the current backend (supabase/setup.sql) only carries phone -> PC text. There is no PC -> phone
-        channel yet, so the last branch always reports "not_sent". When a reply channel exists (e.g. a Storage
-        upload or a reply RPC), upload res.file at the marked spot and return ("sent", "").
+        time this runs, so "not_sent" is a warning, not a failure. The screenshot is stored on the server
+        (newest few kept), so a phone that is offline right now still gets it when it next opens.
         """
         if not self.pairing_string():
             return "not_sent", "not paired with a phone"
         if not self.online:
             return "not_sent", "can't reach the server (offline)"
-        # <-- upload res.file to the phone here once the backend supports it
-        return "not_sent", "sending files to the phone isn't supported by the backend yet"
+        if not res.preview or not res.screen:
+            return "not_sent", "nothing to send"
+        try:
+            rpc(self.cfg["url"], self.cfg["key"], "put_screenshot",
+                {"p_room": self.cfg["room"], "p_screen_w": res.screen[0], "p_screen_h": res.screen[1],
+                 "p_image_b64": base64.b64encode(res.preview).decode("ascii")}, timeout=60)
+        except Exception as e:
+            hint = " - run supabase/upgrade_screenshots.sql in Supabase first" if "404" in str(e) else ""
+            return "not_sent", f"upload failed ({str(e)[:120]}){hint}"
+        return "sent", ""
 
     # ---- polling (every 2 s, in a background thread so the window never freezes) ----
     def tick(self):

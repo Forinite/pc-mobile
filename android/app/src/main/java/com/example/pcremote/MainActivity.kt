@@ -1,106 +1,177 @@
 package com.example.pcremote
 
 import android.app.Activity
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.util.Base64
 import android.util.Log
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-/** Whole app in one file, no libraries: paste the pairing string from the PC app, type text, send. */
+/**
+ * Whole app in one file, no libraries: pair with the PC, see its screenshots in a fixed box in the middle,
+ * tap the box to place a pointer, then send "move the PC mouse there" (as percentages of the screenshot).
+ */
 class MainActivity : Activity() {
     private class Item(val id: Long, val text: String, var received: Boolean = false)
 
     private val items = mutableListOf<Item>()          // touched on the UI thread only
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var pairStatus: TextView
+    private lateinit var pairBox: LinearLayout
     private lateinit var logView: TextView
     private lateinit var input: EditText
+    private lateinit var shotView: ScreenshotView
+    private lateinit var shotInfo: TextView
+    private lateinit var pointerInfo: TextView
+    private lateinit var moveBtn: Button
     private var baseUrl = ""
     private var apiKey = ""
     private var room = ""
 
-    // Every 2 s, ask the server whether the PC has acknowledged our unconfirmed messages.
-    private val statusPoller = object : Runnable {
+    // Screenshot state. lastShotId is read by the background poller, so it is volatile.
+    @Volatile private var lastShotId = 0L
+    private var screenW = 0                              // real PC screen size reported with the screenshot
+    private var screenH = 0
+    private val shotBusy = AtomicBoolean(false)
+    private var upgradeHintShown = false
+
+    private val prefs by lazy { getSharedPreferences("pc_remote", MODE_PRIVATE) }
+
+    // Every 2 s: (1) ask whether the PC acknowledged our unconfirmed messages, (2) ask for a newer screenshot.
+    private val poller = object : Runnable {
         override fun run() {
             val pending = items.filter { !it.received }.map { it.id }
             if (pending.isNotEmpty() && room.isNotEmpty()) thread { checkStatuses(pending) }
+            if (room.isNotEmpty() && shotBusy.compareAndSet(false, true)) {
+                thread { try { fetchScreenshot() } finally { shotBusy.set(false) } }
+            }
             ui.postDelayed(this, 2000)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val pad = (16 * resources.displayMetrics.density).toInt()
+        val pad = dp(12)
+        // Not scrollable on purpose: the screenshot box stays fixed in the middle and always visible.
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
 
         fun label(t: String, size: Float = 14f) = TextView(this).apply { text = t; textSize = size }
+        fun smallButton(t: String, onClick: () -> Unit) = Button(this).apply {
+            text = t; isAllCaps = false; setOnClickListener { onClick() }
+        }
+        val match = LinearLayout.LayoutParams.MATCH_PARENT
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
 
-        root.addView(label("PC Remote", 24f))
-        pairStatus = label("")
-        root.addView(pairStatus)
+        // ---- header: title, pairing status, and a button that shows/hides the pairing form ----
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        header.addView(label("PC Remote", 20f), LinearLayout.LayoutParams(0, wrap, 1f))
+        pairStatus = label("", 12f)
+        header.addView(pairStatus)
+        header.addView(smallButton("Pair") {
+            pairBox.visibility = if (pairBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        })
+        root.addView(header)
 
+        pairBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         val pairInput = EditText(this).apply {
             hint = "Paste the pairing string from the PC app"
             minLines = 2
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         }
-        root.addView(pairInput)
-        root.addView(Button(this).apply {
-            text = "Save pairing"
-            setOnClickListener {
-                if (applyPairing(pairInput.text.toString())) {
-                    getSharedPreferences("pc_remote", MODE_PRIVATE).edit()
-                        .putString("pairing", pairInput.text.toString().trim()).apply()
-                    pairInput.setText("")
-                    updatePairStatus()
-                } else toast("That is not a valid pairing string.")
-            }
+        pairBox.addView(pairInput)
+        pairBox.addView(smallButton("Save pairing") {
+            val before = room
+            if (applyPairing(pairInput.text.toString())) {
+                prefs.edit().putString("pairing", pairInput.text.toString().trim()).apply()
+                pairInput.setText("")
+                if (room != before) resetShot()          // a different PC: its screenshots are not this PC's
+                updatePairStatus()
+                pairBox.visibility = View.GONE
+            } else toast("That is not a valid pairing string.")
         })
+        root.addView(pairBox)
 
-        root.addView(label("Message to send", 16f))
-        input = EditText(this).apply {
-            hint = "Type any text"
-            minLines = 3
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        // ---- the screenshot box: fixed, takes all spare height, always visible ----
+        shotView = ScreenshotView(this).apply {
+            minimumHeight = dp(160)
+            onPointerChanged = { fx, fy -> updatePointerInfo(fx, fy) }
+            onEmptyTap = { toast("Take a screenshot first (Screenshot button).") }
         }
-        root.addView(input)
-        root.addView(Button(this).apply { text = "Send"; setOnClickListener { send(input.text.toString(), true) } })
+        root.addView(shotView, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(6) })
+        shotInfo = label("No screenshot yet", 12f)
+        root.addView(shotInfo)
 
+        // ---- pointer readout + the two main buttons ----
+        pointerInfo = label("Tap the screenshot to place a pointer", 12f)
+        root.addView(pointerInfo)
+        val main = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        main.addView(smallButton("Screenshot") { requestScreenshot() }, LinearLayout.LayoutParams(0, wrap, 1f))
+        moveBtn = smallButton("Move PC mouse here") { moveMouse() }.apply { isEnabled = false }
+        main.addView(moveBtn, LinearLayout.LayoutParams(0, wrap, 1.4f))
+        root.addView(main)
+
+        // ---- quick presets ----
         val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (preset in listOf("screenshot", "volume:50", "display:info")) {
-            quick.addView(Button(this).apply {
-                text = preset
-                isAllCaps = false
-                setOnClickListener { send(preset, false) }
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        for (preset in listOf("volume:50", "volume:mute", "display:info")) {
+            quick.addView(smallButton(preset) { send(preset, false) }, LinearLayout.LayoutParams(0, wrap, 1f))
         }
         root.addView(quick)
-        root.addView(label("These only send text. The PC does not act on it yet.", 12f))
 
-        root.addView(label("Sent messages", 16f))
+        // ---- message box ----
+        val sendRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        input = EditText(this).apply {
+            hint = "Type any text"
+            maxLines = 3
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        sendRow.addView(input, LinearLayout.LayoutParams(0, wrap, 1f))
+        sendRow.addView(smallButton("Send") { send(input.text.toString(), true) })
+        root.addView(sendRow)
+
+        // ---- small fixed-height log ----
         logView = label("")
-        root.addView(logView)
-        setContentView(ScrollView(this).apply { addView(root) })
+        root.addView(ScrollView(this).apply { addView(logView) }, LinearLayout.LayoutParams(match, dp(80)))
+        setContentView(root)
 
-        getSharedPreferences("pc_remote", MODE_PRIVATE).getString("pairing", "")?.let { applyPairing(it) }
+        prefs.getString("pairing", "")?.let { applyPairing(it) }
         updatePairStatus()
+        if (room.isEmpty()) pairBox.visibility = View.VISIBLE   // first run: show the pairing form
+        loadCachedShot()
         render()
     }
 
-    override fun onResume() { super.onResume(); ui.post(statusPoller) }
-    override fun onPause() { super.onPause(); ui.removeCallbacks(statusPoller) }
+    override fun onResume() { super.onResume(); ui.post(poller) }
+    override fun onPause() { super.onPause(); ui.removeCallbacks(poller) }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private fun applyPairing(raw: String): Boolean {
         val p = raw.trim().split("|")
@@ -110,10 +181,93 @@ class MainActivity : Activity() {
     }
 
     private fun updatePairStatus() {
-        pairStatus.text = if (room.isEmpty()) "Not paired" else "Paired (code ending ${room.takeLast(4)})"
+        pairStatus.text = if (room.isEmpty()) "Not paired" else "Paired (…${room.takeLast(4)})  "
     }
 
-    private fun send(text: String, clearOnSuccess: Boolean) {
+    // ---------------- screenshots ----------------
+
+    /** Ask the PC to take a screenshot (same text command as before). It arrives through the poller. */
+    private fun requestScreenshot() {
+        send("screenshot", false) { shotInfo.text = "Screenshot requested, waiting for the PC…" }
+    }
+
+    /** Send the pointer position as percentages of the screenshot: the PC maps them onto its real screen size. */
+    private fun moveMouse() {
+        val fx = shotView.pointerX
+        val fy = shotView.pointerY
+        if (fx < 0f || fy < 0f) { toast("Tap the screenshot to place the pointer first."); return }
+        // Locale.US so the decimal separator is always "." whatever the phone's language is.
+        send(String.format(Locale.US, "mouse:%.2f%%,%.2f%%", fx * 100f, fy * 100f), false)
+    }
+
+    private fun updatePointerInfo(fx: Float, fy: Float) {
+        moveBtn.isEnabled = true
+        val px = if (screenW > 1 && screenH > 1)
+            String.format(Locale.US, "  (≈ %d, %d px)", Math.round(fx * (screenW - 1)), Math.round(fy * (screenH - 1))) else ""
+        pointerInfo.text = String.format(Locale.US, "Pointer: %.1f%%, %.1f%%", fx * 100f, fy * 100f) + px
+    }
+
+    /** Background thread: download the newest screenshot if there is one we have not seen yet. */
+    private fun fetchScreenshot() {
+        val r = room
+        try {
+            val body = JSONObject().put("p_room", r).put("p_after", lastShotId)
+            val rows = JSONArray(rpc("fetch_screenshot", body, 60000))
+            if (rows.length() == 0) return
+            val o = rows.getJSONObject(0)
+            val id = o.getLong("id")
+            val w = o.getInt("screen_w")
+            val h = o.getInt("screen_h")
+            val bytes = Base64.decode(o.getString("image_b64"), Base64.DEFAULT)
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw IOException("image could not be decoded")
+            File(filesDir, SHOT_FILE).writeBytes(bytes)       // remembered so the box is filled next time you open the app
+            val now = System.currentTimeMillis()
+            prefs.edit().putLong("shot_id", id).putInt("shot_w", w).putInt("shot_h", h)
+                .putLong("shot_ms", now).putString("shot_room", r).apply()
+            runOnUiThread {
+                if (r != room) return@runOnUiThread            // re-paired while downloading: drop it
+                lastShotId = id
+                showShot(bmp, w, h, now)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "screenshot fetch failed: ${e.message}")   // retried on the next tick
+            if (e.message?.contains("HTTP 404") == true && !upgradeHintShown) {
+                upgradeHintShown = true
+                runOnUiThread { shotInfo.text = "Server needs supabase/upgrade_screenshots.sql (see README)" }
+            }
+        }
+    }
+
+    private fun showShot(bmp: Bitmap, w: Int, h: Int, ms: Long) {
+        screenW = w; screenH = h
+        shotView.setShot(bmp)
+        shotInfo.text = "Screenshot ${w}x$h, received " + SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ms))
+        if (shotView.pointerX >= 0f) updatePointerInfo(shotView.pointerX, shotView.pointerY)   // refresh the px readout
+    }
+
+    /** Show the last screenshot received on this phone, if it was from the currently paired PC. */
+    private fun loadCachedShot() {
+        val f = File(filesDir, SHOT_FILE)
+        if (room.isEmpty() || prefs.getString("shot_room", "") != room || !f.exists()) return
+        val bmp = BitmapFactory.decodeFile(f.absolutePath) ?: return
+        lastShotId = prefs.getLong("shot_id", 0L)
+        showShot(bmp, prefs.getInt("shot_w", bmp.width), prefs.getInt("shot_h", bmp.height), prefs.getLong("shot_ms", 0L))
+    }
+
+    private fun resetShot() {
+        lastShotId = 0L; screenW = 0; screenH = 0
+        File(filesDir, SHOT_FILE).delete()
+        prefs.edit().remove("shot_id").remove("shot_w").remove("shot_h").remove("shot_ms").remove("shot_room").apply()
+        shotView.setShot(null)
+        shotView.clearPointer()
+        moveBtn.isEnabled = false
+        shotInfo.text = "No screenshot yet"
+        pointerInfo.text = "Tap the screenshot to place a pointer"
+    }
+
+    // ---------------- messages ----------------
+
+    private fun send(text: String, clearOnSuccess: Boolean, onSuccess: (() -> Unit)? = null) {
         if (text.isBlank()) { toast("Type something first."); return }
         if (room.isEmpty()) { toast("Pair with the PC first."); return }
         val r = room
@@ -124,6 +278,7 @@ class MainActivity : Activity() {
                     items.add(0, Item(id, text))
                     if (clearOnSuccess) input.setText("")
                     render()
+                    onSuccess?.invoke()
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "send failed", e)
@@ -152,12 +307,12 @@ class MainActivity : Activity() {
     }
 
     /** POST to a Supabase SQL function. Call from a background thread only. */
-    private fun rpc(fn: String, body: JSONObject): String {
+    private fun rpc(fn: String, body: JSONObject, timeoutMs: Int = 10000): String {
         val conn = URL("$baseUrl/rest/v1/rpc/$fn").openConnection() as HttpURLConnection
         try {
             conn.requestMethod = "POST"
             conn.connectTimeout = 10000
-            conn.readTimeout = 10000
+            conn.readTimeout = timeoutMs
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("apikey", apiKey)
@@ -175,5 +330,103 @@ class MainActivity : Activity() {
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
-    private companion object { const val TAG = "PCRemote" }
+    private companion object {
+        const val TAG = "PCRemote"
+        const val SHOT_FILE = "last_screenshot.png"
+    }
+
+    /**
+     * The fixed screenshot box. The screenshot is drawn as large as fits while keeping its shape; the
+     * pointer position is stored as fractions (0..1) of the image itself, so it does not depend on screen size.
+     * Taps outside the image are ignored; dragging a finger keeps the pointer inside the image.
+     */
+    private class ScreenshotView(context: Context) : View(context) {
+        private val density = context.resources.displayMetrics.density
+        private var bitmap: Bitmap? = null
+        private var aspect = 16f / 9f                  // used for the empty placeholder until the first screenshot
+        private val rect = RectF()                     // where the image is drawn inside this view
+        var pointerX = -1f                             // fractions of the image; negative = no pointer yet
+        var pointerY = -1f
+        var onPointerChanged: ((Float, Float) -> Unit)? = null
+        var onEmptyTap: (() -> Unit)? = null
+
+        private val bg = Paint().apply { color = Color.rgb(32, 32, 32) }
+        private val frame = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.5f * density; color = Color.GRAY }
+        private val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.LTGRAY; textSize = 14f * density; textAlign = Paint.Align.CENTER }
+        private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private val ringDark = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 5f * density; color = Color.BLACK }
+        private val ringRed = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2.5f * density; color = Color.RED }
+        private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.RED }
+
+        fun setShot(b: Bitmap?) {
+            bitmap = b
+            if (b != null && b.height > 0) aspect = b.width.toFloat() / b.height
+            invalidate()
+        }
+
+        fun clearPointer() { pointerX = -1f; pointerY = -1f; invalidate() }
+
+        private fun updateRect() {
+            val aw = width.toFloat()
+            val ah = height.toFloat()
+            var w = aw
+            var h = w / aspect
+            if (h > ah) { h = ah; w = h * aspect }
+            val l = (aw - w) / 2f
+            val t = (ah - h) / 2f
+            rect.set(l, t, l + w, t + h)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bg)
+            updateRect()
+            val b = bitmap
+            if (b != null) {
+                canvas.drawBitmap(b, null, rect, bmpPaint)
+            } else {
+                canvas.drawText("No screenshot yet", rect.centerX(), rect.centerY() - 4f * density, hint)
+                canvas.drawText("Tap Screenshot below to take one", rect.centerX(), rect.centerY() + 18f * density, hint)
+            }
+            canvas.drawRect(rect, frame)
+            if (b != null && pointerX >= 0f && pointerY >= 0f) {
+                val cx = rect.left + pointerX * rect.width()
+                val cy = rect.top + pointerY * rect.height()
+                val r = 11f * density
+                canvas.drawCircle(cx, cy, r, ringDark)
+                canvas.drawCircle(cx, cy, r, ringRed)
+                canvas.drawLine(cx - r * 1.6f, cy, cx + r * 1.6f, cy, ringRed)
+                canvas.drawLine(cx, cy - r * 1.6f, cx, cy + r * 1.6f, ringRed)
+                canvas.drawCircle(cx, cy, 2f * density, dot)
+            }
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            updateRect()
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (bitmap == null) { onEmptyTap?.invoke(); return true }
+                    if (!rect.contains(e.x, e.y)) return false         // outside the screenshot: ignore
+                    place(e.x, e.y)
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (bitmap != null) place(e.x, e.y)
+                    return true
+                }
+                MotionEvent.ACTION_UP -> { performClick(); return true }
+            }
+            return super.onTouchEvent(e)
+        }
+
+        override fun performClick(): Boolean { super.performClick(); return true }
+
+        private fun place(x: Float, y: Float) {
+            if (rect.width() <= 0f || rect.height() <= 0f) return
+            pointerX = ((x - rect.left) / rect.width()).coerceIn(0f, 1f)
+            pointerY = ((y - rect.top) / rect.height()).coerceIn(0f, 1f)
+            invalidate()
+            onPointerChanged?.invoke(pointerX, pointerY)
+        }
+    }
 }
