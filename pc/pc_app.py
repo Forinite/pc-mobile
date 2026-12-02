@@ -1,25 +1,41 @@
-"""PC Remote MVP (Windows). Standard library only: tkinter + urllib. No pip packages needed to run.
+"""PC Remote MVP (Windows). Standard library only: tkinter + urllib + ctypes. No pip packages needed to run.
 
 Shows text messages sent from the phone via Supabase and acknowledges them.
-It NEVER executes message text; it is only displayed.
+
+Message text is NEVER run as a shell command. The only things that can happen are the fixed actions in
+ACTIONS below (screenshot, volume, display info). A message runs an action only if the whole message is
+exactly a known command such as "screenshot" or "volume:50". The GUI icons call the very same
+execute() function, so phone messages and PC buttons behave identically.
 """
 import json
 import os
 import queue
 import secrets
+import sys
 import threading
+import time
 import tkinter as tk
 import urllib.error
 import urllib.request
+import zlib
+import struct
+from dataclasses import dataclass
 from datetime import datetime
-from tkinter import messagebox
+from tkinter import messagebox, ttk
+from typing import Optional
 
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PCRemoteMVP")
 CFG_FILE = os.path.join(CFG_DIR, "config.json")
+SHOT_DIR = os.path.join(CFG_DIR, "screenshots")
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no look-alike characters
 POLL_MS = 2000
+PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
+IS_WIN = sys.platform == "win32"
 
 
+# ======================================================================================
+# Config + Supabase helpers (unchanged behaviour)
+# ======================================================================================
 def load_cfg():
     try:
         with open(CFG_FILE, "r", encoding="utf-8") as f:
@@ -64,47 +80,374 @@ def local_time(iso):
         return str(iso)
 
 
+# ======================================================================================
+# Actions: the ONE place where "things the PC can do" live.
+# Phone messages and GUI icons both go through execute(); neither has its own copy.
+# ======================================================================================
+@dataclass
+class Result:
+    ok: bool
+    text: str                       # one-line human-readable outcome
+    file: Optional[str] = None      # a file produced by the action (e.g. screenshot path) -> offered to the phone
+    value: Optional[int] = None     # e.g. the volume that was set, so the GUI slider can follow
+
+
+if IS_WIN:
+    import ctypes
+    from ctypes import wintypes
+
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    # Explicit signatures: without them 64-bit handles get truncated to 32 bits.
+    _user32.GetDC.argtypes = [wintypes.HWND]
+    _user32.GetDC.restype = wintypes.HDC
+    _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _user32.ReleaseDC.restype = ctypes.c_int
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+    _user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+    _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    _gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    _gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    _gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    _gdi32.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                              wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    _gdi32.BitBlt.restype = wintypes.BOOL
+    _gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                                 ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+    _gdi32.GetDIBits.restype = ctypes.c_int
+    _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _gdi32.DeleteObject.restype = wintypes.BOOL
+    _gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    _gdi32.DeleteDC.restype = wintypes.BOOL
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                    ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+class _real_pixels:
+    """Make this worker thread DPI-aware while capturing, then put it back.
+
+    Done per-thread (not per-process) so the Tk window keeps its normal look/scaling, while GetSystemMetrics and
+    BitBlt still report/return true physical pixels on scaled (125%, 150%...) displays.
+    """
+
+    def __enter__(self):
+        self.old = None
+        if IS_WIN:
+            try:
+                f = _user32.SetThreadDpiAwarenessContext
+                f.argtypes = [ctypes.c_void_p]
+                f.restype = ctypes.c_void_p
+                self.old = f(ctypes.c_void_p(-4))      # PER_MONITOR_AWARE_V2 (Windows 10 1703+)
+            except (AttributeError, OSError):
+                self.old = None                         # older Windows: capture may be at scaled size
+        return self
+
+    def __exit__(self, *exc):
+        if IS_WIN and self.old:
+            try:
+                _user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(self.old))
+            except (AttributeError, OSError):
+                pass
+
+
+def encode_png(width, height, bgra):
+    """Encode a top-down 32-bit BGRA buffer as an RGB PNG using only zlib (no Pillow needed)."""
+    px = bytearray(bgra)
+    rgb = bytearray(width * height * 3)
+    rgb[0::3] = px[2::4]    # R
+    rgb[1::3] = px[1::4]    # G
+    rgb[2::3] = px[0::4]    # B
+    stride = width * 3
+    raw = b"".join(b"\x00" + bytes(rgb[y * stride:(y + 1) * stride]) for y in range(height))
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 3))
+            + chunk(b"IEND", b""))
+
+
+def _grab_screen():
+    """Capture the whole virtual desktop (all monitors). Returns (width, height, bgra_bytes)."""
+    SM_X, SM_Y, SM_CX, SM_CY = 76, 77, 78, 79
+    SRCCOPY, CAPTUREBLT, DIB_RGB = 0x00CC0020, 0x40000000, 0
+    with _real_pixels():
+        x, y = _user32.GetSystemMetrics(SM_X), _user32.GetSystemMetrics(SM_Y)
+        w, h = _user32.GetSystemMetrics(SM_CX), _user32.GetSystemMetrics(SM_CY)
+        if w <= 0 or h <= 0:
+            raise RuntimeError("could not read screen size")
+        screen = _user32.GetDC(None)
+        if not screen:
+            raise RuntimeError("could not access the screen")
+        mem = bmp = None
+        try:
+            mem = _gdi32.CreateCompatibleDC(screen)
+            bmp = _gdi32.CreateCompatibleBitmap(screen, w, h)
+            if not mem or not bmp:
+                raise RuntimeError("could not allocate a bitmap")
+            old = _gdi32.SelectObject(mem, bmp)
+            ok = _gdi32.BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT)
+            _gdi32.SelectObject(mem, old)
+            if not ok:
+                raise RuntimeError("screen copy failed (is the screen locked?)")
+            hdr = _BITMAPINFOHEADER()
+            hdr.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            hdr.biWidth, hdr.biHeight = w, -h          # negative height = top-down rows
+            hdr.biPlanes, hdr.biBitCount, hdr.biCompression = 1, 32, 0
+            buf = ctypes.create_string_buffer(w * h * 4)
+            if _gdi32.GetDIBits(mem, bmp, 0, h, buf, ctypes.byref(hdr), DIB_RGB) == 0:
+                raise RuntimeError("could not read pixels (is the screen locked?)")
+            return w, h, buf.raw
+        finally:
+            if bmp:
+                _gdi32.DeleteObject(bmp)
+            if mem:
+                _gdi32.DeleteDC(mem)
+            _user32.ReleaseDC(None, screen)
+
+
+def act_screenshot(arg):
+    """Take a screenshot and save it on this PC. Always saved locally; sending to the phone is a separate step."""
+    if arg:
+        return Result(False, "usage: screenshot")
+    if not IS_WIN:
+        return Result(False, "screenshots are only supported on Windows")
+    w, h, bgra = _grab_screen()
+    png = encode_png(w, h, bgra)
+    os.makedirs(SHOT_DIR, exist_ok=True)
+    path = os.path.join(SHOT_DIR, f"screenshot_{datetime.now():%Y%m%d_%H%M%S}.png")
+    n = 1
+    while os.path.exists(path):                          # two shots in the same second
+        n += 1
+        path = os.path.join(SHOT_DIR, f"screenshot_{datetime.now():%Y%m%d_%H%M%S}_{n}.png")
+    with open(path, "wb") as f:
+        f.write(png)
+    return Result(True, f"Screenshot saved ({w}x{h}): {path}", file=path)
+
+
+def _tap_key(vk, times=1):
+    for _ in range(times):
+        _user32.keybd_event(vk, 0, 0, 0)
+        _user32.keybd_event(vk, 0, 2, 0)                 # KEYEVENTF_KEYUP
+        time.sleep(0.003)
+
+
+def act_volume(arg):
+    """volume:0-100 (absolute), volume:up, volume:down, volume:mute (toggle).
+
+    Windows only exposes relative volume keys without extra packages: each key press moves volume by 2%.
+    So an absolute level is "press down 50 times to reach 0, then up level/2 times".
+    """
+    VK_MUTE, VK_DOWN, VK_UP = 0xAD, 0xAE, 0xAF
+    arg = (arg or "").strip()
+    if not IS_WIN:
+        return Result(False, "volume control is only supported on Windows")
+    if arg == "mute":
+        _tap_key(VK_MUTE)
+        return Result(True, "Mute toggled")
+    if arg in ("up", "down"):
+        _tap_key(VK_UP if arg == "up" else VK_DOWN, 5)
+        return Result(True, f"Volume {arg} 10%")
+    if arg.isdigit() and 0 <= int(arg) <= 100:
+        level = int(arg)
+        steps = round(level / 2)
+        _tap_key(VK_DOWN, 50)
+        _tap_key(VK_UP, steps)
+        return Result(True, f"Volume set to ~{steps * 2}%", value=steps * 2)
+    return Result(False, "usage: volume:0-100, volume:up, volume:down or volume:mute")
+
+
+def act_display(arg):
+    """Report screen size(s) and monitor count."""
+    if arg != "info":
+        return Result(False, "usage: display:info")
+    if not IS_WIN:
+        return Result(False, "display info is only supported on Windows")
+    with _real_pixels():
+        gm = _user32.GetSystemMetrics
+        text = (f"Primary {gm(0)}x{gm(1)}, {gm(80)} monitor(s), "
+                f"desktop {gm(78)}x{gm(79)}")
+    return Result(True, text)
+
+
+# name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
+ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "display": act_display}
+
+
+def parse_command(text):
+    """Return (name, arg) if the WHOLE message is exactly a known command, else None."""
+    t = (text or "").strip().lower()
+    name, _, arg = t.partition(":")
+    name, arg = name.strip(), arg.strip()
+    return (name, arg) if name in ACTIONS else None
+
+
+def execute(text):
+    """Run a command string. Returns a Result, or None when the text is not a command (just a chat message)."""
+    cmd = parse_command(text)
+    if cmd is None:
+        return None
+    name, arg = cmd
+    try:
+        return ACTIONS[name](arg)
+    except Exception as e:   # never let an action crash the app
+        return Result(False, f"{name} failed: {e}")
+
+
+# ======================================================================================
+# GUI
+# ======================================================================================
+class Tooltip:
+    """Tiny hover label so icon-only buttons stay self-explanatory."""
+
+    def __init__(self, widget, text):
+        self.widget, self.text, self.tip = widget, text, None
+        widget.bind("<Enter>", self.show, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+
+    def show(self, _e=None):
+        if self.tip:
+            return
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{self.widget.winfo_rootx()}+{self.widget.winfo_rooty() + self.widget.winfo_height() + 4}")
+        tk.Label(self.tip, text=self.text, bg="#ffffe1", relief="solid", borderwidth=1,
+                 font=("Segoe UI", 9), padx=4, pady=1).pack()
+
+    def hide(self, _e=None):
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("PC Remote MVP")
-        self.geometry("720x580")
+        self.geometry("680x520")
+        self.minsize(520, 360)
         self.cfg = load_cfg()
         self.events = queue.Queue()
         self.last_id = 0        # highest message id displayed (de-duplication)
         self.acked_id = 0       # highest id acknowledged to the server
         self.busy = False
+        self.online = False     # last poll succeeded -> the server (and so the phone) is reachable
+        self.history_done = False   # False until the first backlog has been loaded; backlog is never executed
+        self.action_lock = threading.Lock()   # actions run one at a time (volume taps must not interleave)
 
-        pad = {"padx": 10, "pady": 3, "anchor": "w"}
-        tk.Label(self, text="Supabase project URL (https://xxxx.supabase.co)").pack(**pad)
+        style = ttk.Style(self)
+        style.configure("Icon.TButton", font=("Segoe UI Emoji", 12), padding=(2, 1))
+
+        # ---- compact toolbar: quick actions on the left, connection status on the right ----
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=8, pady=(8, 4))
+        self.icon_button(bar, "\U0001F4F7", "Take screenshot", lambda: self.run_action("screenshot", "PC"))
+        self.icon_button(bar, "\U0001F5A5", "Display info", lambda: self.run_action("display:info", "PC"))
+        self.icon_button(bar, "\U0001F4C1", "Open screenshots folder", self.open_shots_folder)
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
+        self.icon_button(bar, "\U0001F507", "Mute / unmute", lambda: self.run_action("volume:mute", "PC"))
+        self.vol_var = tk.IntVar(value=self.cfg.get("volume", 50))
+        self.vol_label = ttk.Label(bar, width=4, anchor="e", text=f"{self.vol_var.get()}%")
+        scale = ttk.Scale(bar, from_=0, to=100, length=110, variable=self.vol_var, command=self.on_volume_drag)
+        scale.pack(side="left", padx=(2, 0))
+        self.vol_label.pack(side="left")
+        scale.bind("<ButtonRelease-1>", self.on_volume_release)
+        Tooltip(scale, "Volume (release to apply)")
+
+        self.settings_btn = ttk.Button(bar, text="\u2699", width=3, style="Icon.TButton", command=self.toggle_settings)
+        self.settings_btn.pack(side="right")
+        Tooltip(self.settings_btn, "Connection settings")
+        self.status = ttk.Label(bar, text="Not configured", foreground="#a00")
+        self.status.pack(side="right", padx=8)
+
+        # ---- connection settings (hidden once configured, to save space) ----
+        self.settings = ttk.LabelFrame(self, text="Connection")
+        ttk.Label(self.settings, text="Supabase URL").grid(row=0, column=0, sticky="w", padx=6, pady=2)
         self.url_var = tk.StringVar(value=self.cfg.get("url", ""))
-        tk.Entry(self, textvariable=self.url_var, width=80).pack(**pad)
-        tk.Label(self, text="Supabase anon / publishable key").pack(**pad)
+        ttk.Entry(self.settings, textvariable=self.url_var).grid(row=0, column=1, sticky="ew", padx=6, pady=2)
+        ttk.Label(self.settings, text="Anon / publishable key").grid(row=1, column=0, sticky="w", padx=6, pady=2)
         self.key_var = tk.StringVar(value=self.cfg.get("key", ""))
-        tk.Entry(self, textvariable=self.key_var, width=80, show="•").pack(**pad)
-        row = tk.Frame(self)
-        row.pack(**pad)
-        tk.Button(row, text="Save and create pairing string", command=self.save).pack(side="left")
-        tk.Button(row, text="New code (unpairs phone)", command=self.regenerate).pack(side="left", padx=8)
-        tk.Button(row, text="Copy pairing string", command=self.copy_pairing).pack(side="left")
+        ttk.Entry(self.settings, textvariable=self.key_var, show="•").grid(row=1, column=1, sticky="ew", padx=6, pady=2)
+        self.settings.columnconfigure(1, weight=1)
+        row = ttk.Frame(self.settings)
+        row.grid(row=2, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+        ttk.Button(row, text="Save and create pairing string", command=self.save).pack(side="left")
+        ttk.Button(row, text="New code (unpairs phone)", command=self.regenerate).pack(side="left", padx=6)
+        ttk.Button(row, text="Copy pairing string", command=self.copy_pairing).pack(side="left")
+        self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
+        ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting,
+                        text="Run commands from phone (screenshot, volume:N, display:info)").grid(
+            row=3, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+        self.pair_label = ttk.Label(self.settings, text="", foreground="#555", justify="left")
+        self.pair_label.grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
 
-        self.pair_label = tk.Label(self, text="", fg="#555", justify="left")
-        self.pair_label.pack(**pad)
-        self.status = tk.Label(self, text="Not configured", fg="#a00")
-        self.status.pack(**pad)
-
-        tk.Label(self, text="Incoming messages (displayed only, never executed)", font=("Segoe UI", 11, "bold")).pack(**pad)
-        frame = tk.Frame(self)
-        frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        self.text = tk.Text(frame, state="disabled", wrap="word", font=("Consolas", 12))
-        bar = tk.Scrollbar(frame, command=self.text.yview)
-        self.text.configure(yscrollcommand=bar.set)
-        bar.pack(side="right", fill="y")
+        # ---- log ----
+        frame = ttk.Frame(self)
+        frame.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        self.text = tk.Text(frame, state="disabled", wrap="word", font=("Consolas", 11))
+        sb = ttk.Scrollbar(frame, command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
         self.text.pack(side="left", fill="both", expand=True)
+        self.text.tag_configure("head", foreground="#666")
+        self.text.tag_configure("ok", foreground="#080")
+        self.text.tag_configure("warn", foreground="#b60")
+        self.text.tag_configure("err", foreground="#c00")
+        self.text.tag_configure("dim", foreground="#888")
 
         self.refresh_pairing_label()
+        if not self.pairing_string():
+            self.toggle_settings()          # first run: show the setup form
         self.after(200, self.drain)
         self.after(POLL_MS, self.tick)
+
+    # ---- small GUI helpers ----
+    def icon_button(self, parent, glyph, tip, command):
+        b = ttk.Button(parent, text=glyph, width=3, style="Icon.TButton", command=command)
+        b.pack(side="left", padx=1)
+        Tooltip(b, tip)
+        return b
+
+    def toggle_settings(self):
+        if self.settings.winfo_manager():
+            self.settings.pack_forget()
+        else:
+            self.settings.pack(fill="x", padx=8, pady=(0, 4), before=self.text.master)
+
+    def log(self, msg, tag=None):
+        self.text.config(state="normal")
+        self.text.insert("end", msg, tag) if tag else self.text.insert("end", msg)
+        self.text.see("end")
+        self.text.config(state="disabled")
+
+    def open_shots_folder(self):
+        os.makedirs(SHOT_DIR, exist_ok=True)
+        try:
+            os.startfile(SHOT_DIR)           # Windows only
+        except (AttributeError, OSError) as e:
+            self.log(f"[{datetime.now():%H:%M:%S}] Could not open folder: {e}\n", "err")
+
+    # ---- volume slider ----
+    def on_volume_drag(self, _v):
+        self.vol_label.config(text=f"{self.vol_var.get()}%")
+
+    def on_volume_release(self, _e):
+        level = max(0, min(100, int(round(self.vol_var.get()))))
+        self.cfg["volume"] = level
+        self.run_action(f"volume:{level}", "PC")
 
     # ---- configuration ----
     def pairing_string(self):
@@ -122,10 +465,17 @@ class App(tk.Tk):
         if not url.startswith("https://") or not key:
             messagebox.showerror("PC Remote", "Enter an https:// project URL and the anon/publishable key.")
             return
+        if (url, key) != (self.cfg.get("url"), self.cfg.get("key")):
+            self.history_done = False       # new server: whatever is already there is backlog, not commands
         self.cfg.update(url=url, key=key)
         self.cfg.setdefault("room", new_room())
         save_cfg(self.cfg)
         self.refresh_pairing_label()
+
+    def save_run_setting(self):
+        self.cfg["run_commands"] = bool(self.run_var.get())
+        if self.cfg.get("url"):
+            save_cfg(self.cfg)
 
     def regenerate(self):
         if not self.cfg.get("url"):
@@ -134,6 +484,7 @@ class App(tk.Tk):
             self.cfg["room"] = new_room()
             save_cfg(self.cfg)
             self.last_id = self.acked_id = 0
+            self.history_done = False
             self.text.config(state="normal")
             self.text.delete("1.0", "end")
             self.text.config(state="disabled")
@@ -144,7 +495,44 @@ class App(tk.Tk):
         if s:
             self.clipboard_clear()
             self.clipboard_append(s)
-            self.status.config(text="Pairing string copied to clipboard", fg="#06c")
+            self.status.config(text="Pairing string copied to clipboard", foreground="#06c")
+
+    # ---- running actions (shared by phone messages and GUI icons) ----
+    def run_action(self, text, source):
+        """Run a command in a worker thread so the window never freezes.
+
+        Order matters: the action itself ALWAYS runs first and does not depend on the phone. Only afterwards do
+        we try to hand the result to the phone, and a failure there is reported but never undoes the action.
+        """
+        if parse_command(text) is None:
+            return
+        room = self.cfg.get("room")
+        threading.Thread(target=self._action_worker, args=(text, source, room), daemon=True).start()
+
+    def _action_worker(self, text, source, room):
+        with self.action_lock:
+            res = execute(text)
+            delivery = None
+            if res is not None and res.ok and res.file:
+                delivery = self.deliver_to_phone(res)
+        self.events.put(("action", room, (text, source, res, delivery)))
+
+    def deliver_to_phone(self, res):
+        """Try to hand an action's result (e.g. a screenshot file) to the phone.
+
+        Returns (status, note) with status "sent" or "not_sent". The local action has already succeeded by the
+        time this runs, so "not_sent" is a warning, not a failure.
+
+        NOTE: the current backend (supabase/setup.sql) only carries phone -> PC text. There is no PC -> phone
+        channel yet, so the last branch always reports "not_sent". When a reply channel exists (e.g. a Storage
+        upload or a reply RPC), upload res.file at the marked spot and return ("sent", "").
+        """
+        if not self.pairing_string():
+            return "not_sent", "not paired with a phone"
+        if not self.online:
+            return "not_sent", "can't reach the server (offline)"
+        # <-- upload res.file to the phone here once the backend supports it
+        return "not_sent", "sending files to the phone isn't supported by the backend yet"
 
     # ---- polling (every 2 s, in a background thread so the window never freezes) ----
     def tick(self):
@@ -170,23 +558,61 @@ class App(tk.Tk):
         try:
             while True:
                 kind, room, data = self.events.get_nowait()
+                if kind == "action":
+                    self.show_action_result(*data)
+                    continue
                 if room != self.cfg.get("room"):
                     continue                                       # result from an old code
                 if kind == "err":
-                    self.status.config(text=f"Offline: {data}", fg="#a00")
+                    self.online = False
+                    self.status.config(text=f"Offline: {data}", foreground="#a00")
                     continue
-                self.status.config(text=f"Connected - last check {datetime.now():%H:%M:%S}", fg="#080")
-                for m in data:
-                    if m["id"] <= self.last_id:
-                        continue                                   # never show a message twice
-                    self.last_id = m["id"]
-                    self.text.config(state="normal")
-                    self.text.insert("end", f"[{local_time(m['created_at'])}] #{m['id']}\n{m['body']}\n\n")
-                    self.text.see("end")
-                    self.text.config(state="disabled")
+                self.online = True
+                self.status.config(text=f"Connected - last check {datetime.now():%H:%M:%S}", foreground="#080")
+                self.handle_messages(data)
         except queue.Empty:
             pass
         self.after(200, self.drain)
+
+    def handle_messages(self, rows):
+        # The first load after start / re-pair is history: shown, but never executed, so restarting the app can't
+        # replay old "screenshot" or "volume:100" messages. (A full page means more history is still coming.)
+        live = self.history_done and self.run_var.get()
+        for m in rows:
+            if m["id"] <= self.last_id:
+                continue                                           # never show a message twice
+            self.last_id = m["id"]
+            self.log(f"[{local_time(m['created_at'])}] #{m['id']}\n", "head")
+            self.log(f"{m['body']}\n")
+            if parse_command(m["body"]):
+                if live:
+                    self.run_action(m["body"], "phone")
+                elif not self.history_done:
+                    self.log("   (older message, not run)\n", "dim")
+                else:
+                    self.log("   (command received, but 'Run commands from phone' is off)\n", "dim")
+            self.log("\n")
+        if len(rows) < PAGE_LIMIT:
+            self.history_done = True
+
+    def show_action_result(self, text, source, res, delivery):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.log(f"[{stamp}] \u25B6 {text.strip()}  ({source})\n", "head")
+        if res is None:
+            return
+        mark = "\u2714" if res.ok else "\u2716"      # (no backslashes inside f-string braces: Python 3.11 in CI)
+        self.log(f"   {mark} {res.text}\n", "ok" if res.ok else "err")
+        if res.ok and res.value is not None:
+            self.vol_var.set(res.value)                            # slider follows commands sent from the phone
+            self.vol_label.config(text=f"{res.value}%")
+            self.cfg["volume"] = res.value
+        if delivery:
+            status, note = delivery
+            if status == "sent":
+                self.log("   \u2714 Sent to phone\n", "ok")
+            else:
+                self.log(f"   \u26A0 Not sent to phone: {note}. File kept on this PC.\n", "warn")
+        self.log("\n")
 
 
 if __name__ == "__main__":

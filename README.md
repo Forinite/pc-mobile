@@ -1,7 +1,8 @@
 # PC Remote MVP
 
 Phone sends text → Supabase → PC app displays it and acknowledges → phone shows "Received by PC".
-The PC app does **not** execute anything. It only displays text.
+The PC app never runs message text as a command. The only things that can happen are a fixed list of actions
+(`screenshot`, `volume:0-100|up|down|mute`, `display:info`), and only when the **entire** message is exactly one of them.
 
 ## 1. Supabase (2 minutes)
 Create a project, open **SQL Editor**, run `supabase/setup.sql`. Then copy the **Project URL** and the
@@ -25,4 +26,12 @@ No secrets are needed for either build. (Local exe build: run `pc\build_exe.bat`
 - The PC checks for messages every 2 seconds (polling, not Realtime) — chosen because it is the most reliable thing to build.
 - Security is basic: the secret 16-character code from the PC app is what separates your messages from others. Anyone with that string can send to your PC, so don't share it. Config (including the key) is stored in plain text on both devices.
 - "New code" on the PC unpairs the phone.
-"# pc-mobile" 
+
+## PC quick-action icons
+The toolbar at the top of the PC app has icons for screenshot, display info, open screenshots folder, mute, and a volume slider.
+They call the same `execute()` function as phone messages (see `ACTIONS` in `pc/pc_app.py`), so both always behave the same.
+To add a feature: write one `act_xxx(arg)` function and add it to `ACTIONS`.
+- Screenshots are saved to `%APPDATA%\PCRemoteMVP\screenshots` first. Sending to the phone is a separate step, so a screenshot still works with no phone or no internet; the log just shows a "Not sent to phone" warning.
+- The backend currently has no PC → phone channel, so sending files to the phone is not implemented yet (`deliver_to_phone`).
+- "Run commands from phone" (⚙ settings) turns phone-triggered actions off. Messages already waiting when the app starts are shown but never run.
+- Volume uses Windows media keys (2% per press), so `volume:N` is accurate to about 2%.
