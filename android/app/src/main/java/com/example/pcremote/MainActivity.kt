@@ -2,6 +2,7 @@ package com.example.pcremote
 
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -17,8 +18,11 @@ import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -37,7 +41,8 @@ import kotlin.concurrent.thread
 
 /**
  * Whole app in one file, no libraries: pair with the PC, see its screenshots in a fixed box in the middle,
- * tap the box to place a pointer, then send "move the PC mouse there" (as percentages of the screenshot).
+ * tap the box to place a pointer, then send "move the PC mouse there" (as percentages of the screenshot) or click.
+ * Landscape mode hides everything except the screenshot and a slim column of icon buttons.
  */
 class MainActivity : Activity() {
     private class Item(val id: Long, val text: String, var received: Boolean = false)
@@ -52,6 +57,12 @@ class MainActivity : Activity() {
     private lateinit var shotInfo: TextView
     private lateinit var pointerInfo: TextView
     private lateinit var moveBtn: Button
+    private lateinit var moveBtnL: Button                // the same "move" button inside landscape mode
+    private lateinit var portraitRoot: LinearLayout
+    private lateinit var landscapeRoot: LinearLayout
+    private lateinit var shotParams: LinearLayout.LayoutParams   // where the screenshot box sits in portrait
+    private var shotIndex = 0
+    private var landscapeMode = false
     private var baseUrl = ""
     private var apiKey = ""
     private var room = ""
@@ -95,6 +106,7 @@ class MainActivity : Activity() {
         header.addView(label("PC Remote", 20f), LinearLayout.LayoutParams(0, wrap, 1f))
         pairStatus = label("", 12f)
         header.addView(pairStatus)
+        header.addView(smallButton("Landscape") { enterLandscape() })
         header.addView(smallButton("Pair") {
             pairBox.visibility = if (pairBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         })
@@ -125,7 +137,9 @@ class MainActivity : Activity() {
             onPointerChanged = { fx, fy -> updatePointerInfo(fx, fy) }
             onEmptyTap = { toast("Take a screenshot first (Screenshot button).") }
         }
-        root.addView(shotView, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(6) })
+        shotParams = LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(6) }
+        root.addView(shotView, shotParams)
+        shotIndex = root.indexOfChild(shotView)
         shotInfo = label("No screenshot yet", 12f)
         root.addView(shotInfo)
 
@@ -136,12 +150,14 @@ class MainActivity : Activity() {
         main.addView(smallButton("Screenshot") { requestScreenshot() }, LinearLayout.LayoutParams(0, wrap, 1f))
         moveBtn = smallButton("Move PC mouse here") { moveMouse() }.apply { isEnabled = false }
         main.addView(moveBtn, LinearLayout.LayoutParams(0, wrap, 1.4f))
+        main.addView(smallButton("Click") { clickMouse("left") }, LinearLayout.LayoutParams(0, wrap, 0.8f))
         root.addView(main)
 
         // ---- quick presets ----
         val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (preset in listOf("volume:50", "volume:mute", "display:info")) {
-            quick.addView(smallButton(preset) { send(preset, false) }, LinearLayout.LayoutParams(0, wrap, 1f))
+        for ((name, command) in listOf("vol 50" to "volume:50", "mute" to "volume:mute",
+                "display" to "display:info", "right-click" to "click:right")) {
+            quick.addView(smallButton(name) { send(command, false) }, LinearLayout.LayoutParams(0, wrap, 1f))
         }
         root.addView(quick)
 
@@ -159,7 +175,37 @@ class MainActivity : Activity() {
         // ---- small fixed-height log ----
         logView = label("")
         root.addView(ScrollView(this).apply { addView(logView) }, LinearLayout.LayoutParams(match, dp(80)))
-        setContentView(root)
+        portraitRoot = root
+
+        // ---- landscape mode: just the screenshot (inserted at index 0 when entered) + a slim icon column ----
+        landscapeRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+        fun iconButton(glyph: String, description: String, onClick: () -> Unit) = Button(this).apply {
+            text = glyph
+            textSize = 18f
+            contentDescription = description
+            isAllCaps = false
+            minWidth = 0; minHeight = 0; minimumWidth = 0; minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            setOnClickListener { onClick() }
+        }
+        fun iconSize() = LinearLayout.LayoutParams(dp(44), dp(44)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+        column.addView(iconButton("✕", "Leave landscape mode") { exitLandscape() }, iconSize())
+        column.addView(iconButton("📷", "Take screenshot") { requestScreenshot() }, iconSize())
+        moveBtnL = iconButton("➤", "Move PC mouse to the pointer") { moveMouse() }.apply { isEnabled = false }
+        column.addView(moveBtnL, iconSize())
+        column.addView(iconButton("👆", "Click") { clickMouse("left") }, iconSize())
+        column.addView(iconButton("R", "Right-click") { clickMouse("right") }, iconSize())
+        landscapeRoot.addView(column, LinearLayout.LayoutParams(wrap, match))
+
+        val container = FrameLayout(this)
+        container.addView(portraitRoot, FrameLayout.LayoutParams(match, match))
+        container.addView(landscapeRoot, FrameLayout.LayoutParams(match, match))
+        setContentView(container)
 
         prefs.getString("pairing", "")?.let { applyPairing(it) }
         updatePairStatus()
@@ -188,7 +234,17 @@ class MainActivity : Activity() {
 
     /** Ask the PC to take a screenshot (same text command as before). It arrives through the poller. */
     private fun requestScreenshot() {
-        send("screenshot", false) { shotInfo.text = "Screenshot requested, waiting for the PC…" }
+        send("screenshot", false) {
+            shotInfo.text = "Screenshot requested, waiting for the PC…"
+            if (landscapeMode) toastShort("Screenshot requested")
+        }
+    }
+
+    /** Click where the PC pointer currently is ("left" or "right"). Use Move first to put it somewhere. */
+    private fun clickMouse(kind: String) {
+        send(if (kind == "left") "click" else "click:$kind", false) {
+            if (landscapeMode) toastShort(if (kind == "left") "Click sent" else "Right-click sent")
+        }
     }
 
     /** Send the pointer position as percentages of the screenshot: the PC maps them onto its real screen size. */
@@ -197,11 +253,14 @@ class MainActivity : Activity() {
         val fy = shotView.pointerY
         if (fx < 0f || fy < 0f) { toast("Tap the screenshot to place the pointer first."); return }
         // Locale.US so the decimal separator is always "." whatever the phone's language is.
-        send(String.format(Locale.US, "mouse:%.2f%%,%.2f%%", fx * 100f, fy * 100f), false)
+        send(String.format(Locale.US, "mouse:%.2f%%,%.2f%%", fx * 100f, fy * 100f), false) {
+            if (landscapeMode) toastShort("Move sent")
+        }
     }
 
     private fun updatePointerInfo(fx: Float, fy: Float) {
         moveBtn.isEnabled = true
+        moveBtnL.isEnabled = true
         val px = if (screenW > 1 && screenH > 1)
             String.format(Locale.US, "  (≈ %d, %d px)", Math.round(fx * (screenW - 1)), Math.round(fy * (screenH - 1))) else ""
         pointerInfo.text = String.format(Locale.US, "Pointer: %.1f%%, %.1f%%", fx * 100f, fy * 100f) + px
@@ -261,8 +320,62 @@ class MainActivity : Activity() {
         shotView.setShot(null)
         shotView.clearPointer()
         moveBtn.isEnabled = false
+        moveBtnL.isEnabled = false
         shotInfo.text = "No screenshot yet"
         pointerInfo.text = "Tap the screenshot to place a pointer"
+    }
+
+    // ---------------- landscape mode ----------------
+
+    /** Sideways, full screen, everything hidden except the screenshot (same view, moved) and the icon column. */
+    private fun enterLandscape() {
+        if (landscapeMode) return
+        currentFocus?.let {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(it.windowToken, 0)
+        }
+        landscapeMode = true
+        (shotView.parent as? ViewGroup)?.removeView(shotView)
+        landscapeRoot.addView(shotView, 0, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        portraitRoot.visibility = View.GONE
+        landscapeRoot.visibility = View.VISIBLE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        hideSystemBars()
+    }
+
+    private fun exitLandscape() {
+        if (!landscapeMode) return
+        landscapeMode = false
+        landscapeRoot.removeView(shotView)
+        portraitRoot.addView(shotView, shotIndex, shotParams)
+        landscapeRoot.visibility = View.GONE
+        portraitRoot.visibility = View.VISIBLE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        showSystemBars()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun showSystemBars() {
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hideSystemBars() {
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+    }
+
+    // The system can bring the bars back (keyboard, dialogs, swipe); hide them again when we regain focus.
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && landscapeMode) hideSystemBars()
+    }
+
+    // Back leaves landscape mode first instead of closing the app.
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        if (landscapeMode) exitLandscape() else super.onBackPressed()
     }
 
     // ---------------- messages ----------------
@@ -329,6 +442,7 @@ class MainActivity : Activity() {
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    private fun toastShort(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
     private companion object {
         const val TAG = "PCRemote"

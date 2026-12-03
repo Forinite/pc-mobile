@@ -2,7 +2,7 @@
 
 Phone sends text → Supabase → PC app displays it and acknowledges → phone shows "Received by PC".
 The PC app never runs message text as a command. The only things that can happen are a fixed list of actions
-(`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `display:info`), and only when the **entire** message is exactly one of them.
+(`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `click`, `display:info`), and only when the **entire** message is exactly one of them.
 
 ## 1. Supabase (2 minutes)
 Create a project, open **SQL Editor**, run `supabase/setup.sql`. Then copy the **Project URL** and the
@@ -40,9 +40,17 @@ To add a feature: write one `act_xxx(arg)` function and add it to `ACTIONS`.
 - PC: second toolbar row: `X`, `Y`, a `%`/`px` switch and ▶. Phone: the same thing sends `mouse:37.52%,61.07%`.
 - Command forms: `mouse:50%,50%`, `mouse:960,540`, or mixed (`mouse:960px,25%`). `0,0` is the top-left of the whole desktop (all monitors), the same area the screenshot covers. Values past the edge stop at the edge.
 
+## Clicking
+`click` (left), `click:right`, `click:middle`, `click:double`. A click happens at the pointer's **current** position, so send `mouse:X,Y` first.
+On the PC, the 👆 and R buttons move to the X, Y in the toolbar and then click there (a plain "click here" button would click itself, because the pointer is on the button).
+
 ## Phone app layout
 The screenshot box is fixed in the middle and never scrolls away. Take a screenshot (button), tap/drag on it to place the red pointer, check it, then press **Move PC mouse here**.
 With no screenshot yet, tapping the box asks you to take one first. The last screenshot is remembered on the phone.
 
 ## Upgrading an existing setup
 Run `supabase/upgrade_screenshots.sql` once in the Supabase SQL editor (new installs: `setup.sql` already includes it). Then rebuild/reinstall both apps.
+
+## Landscape mode (phone)
+The **Landscape** button turns the phone sideways, goes full screen and hides everything except the screenshot (drawn as large as it fits, with its true shape) and a slim icon column:
+✕ leave, 📷 screenshot, ➤ move the PC mouse to the pointer, 👆 click, R right-click. Tap the screenshot to place the pointer, ➤ to move, 👆 to click. The Back button also leaves the mode.

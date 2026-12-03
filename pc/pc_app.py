@@ -3,7 +3,7 @@
 Shows text messages sent from the phone via Supabase and acknowledges them.
 
 Message text is NEVER run as a shell command. The only things that can happen are the fixed actions in
-ACTIONS below (screenshot, volume, mouse, display info). A message runs an action only if the whole message is
+ACTIONS below (screenshot, volume, mouse, click, display info). A message runs an action only if the whole message is
 exactly a known command such as "screenshot" or "volume:50". The GUI icons call the very same
 execute() function, so phone messages and PC buttons behave identically.
 """
@@ -112,6 +112,9 @@ if IS_WIN:
     _user32.ReleaseDC.restype = ctypes.c_int
     _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     _user32.GetSystemMetrics.restype = ctypes.c_int
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
     _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
     _user32.SetCursorPos.restype = wintypes.BOOL
     _user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
@@ -353,6 +356,41 @@ def act_mouse(arg):
     return Result(True, f"Mouse moved to {x}, {y} of {w}x{h} ({pct})" + (" - limited to the screen edge" if clamped else ""))
 
 
+def _cursor_pos():
+    """Current pointer position in the same coordinates as screenshots / mouse:X,Y (top-left of the desktop = 0,0)."""
+    pt = wintypes.POINT()
+    with _real_pixels():
+        if not _user32.GetCursorPos(ctypes.byref(pt)):
+            raise RuntimeError("could not read the pointer position")
+        return pt.x - _user32.GetSystemMetrics(76), pt.y - _user32.GetSystemMetrics(77)
+
+
+CLICK_USAGE = "usage: click, click:left, click:right, click:middle or click:double"
+_BUTTONS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}   # (down, up) flags
+
+
+def act_click(arg):
+    """Click at the pointer's CURRENT position (use mouse:X,Y first to put it somewhere)."""
+    arg = (arg or "").strip() or "left"
+    presses = 2 if arg == "double" else 1
+    button = "left" if arg == "double" else arg
+    if button not in _BUTTONS:
+        return Result(False, CLICK_USAGE)
+    if not IS_WIN:
+        return Result(False, "clicking is only supported on Windows")
+    down, up = _BUTTONS[button]
+    for i in range(presses):
+        _user32.mouse_event(down, 0, 0, 0, 0)
+        _user32.mouse_event(up, 0, 0, 0, 0)
+        if i + 1 < presses:
+            time.sleep(0.06)
+    try:
+        where = " at %d, %d" % _cursor_pos()
+    except Exception:
+        where = ""
+    return Result(True, ("Double-clicked" if arg == "double" else f"{button.capitalize()}-clicked") + where)
+
+
 def act_display(arg):
     """Report screen size(s) and monitor count."""
     if arg != "info":
@@ -367,7 +405,7 @@ def act_display(arg):
 
 
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
-ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "display": act_display}
+ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "click": act_click, "display": act_display}
 
 
 def parse_command(text):
@@ -431,6 +469,9 @@ class App(tk.Tk):
         self.online = False     # last poll succeeded -> the server (and so the phone) is reachable
         self.history_done = False   # False until the first backlog has been loaded; backlog is never executed
         self.action_lock = threading.Lock()   # actions run one at a time (volume taps must not interleave)
+        self.action_q = queue.Queue()         # ...and strictly in the order they were requested (move, THEN click)
+        self.click_block_until = 0.0          # see go_click
+        threading.Thread(target=self._action_loop, daemon=True).start()
 
         style = ttk.Style(self)
         style.configure("Icon.TButton", font=("Segoe UI Emoji", 12), padding=(2, 1))
@@ -473,6 +514,9 @@ class App(tk.Tk):
         unit_btn.pack(side="left", padx=(6, 1))
         Tooltip(unit_btn, "Click to switch between % of screen and pixels")
         self.icon_button(bar2, "\u25B6", "Move mouse to X, Y", self.go_mouse)
+        ttk.Separator(bar2, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
+        self.icon_button(bar2, "\U0001F446", "Move to X, Y, then left-click", lambda: self.go_click("left"))
+        self.icon_button(bar2, "R", "Move to X, Y, then right-click", lambda: self.go_click("right"))
 
         # ---- connection settings (hidden once configured, to save space) ----
         self.settings = ttk.LabelFrame(self, text="Connection")
@@ -490,7 +534,7 @@ class App(tk.Tk):
         ttk.Button(row, text="Copy pairing string", command=self.copy_pairing).pack(side="left")
         self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
         ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting,
-                        text="Run commands from phone (screenshot, volume, mouse, display:info)").grid(
+                        text="Run commands from phone (screenshot, volume, mouse, click, display:info)").grid(
             row=3, column=0, columnspan=2, sticky="w", padx=6, pady=2)
         self.pair_label = ttk.Label(self.settings, text="", foreground="#555", justify="left")
         self.pair_label.grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
@@ -529,6 +573,26 @@ class App(tk.Tk):
         x, y = self.mx_var.get().strip(), self.my_var.get().strip()
         u = "%" if self.munit.get() == "%" else ""
         self.run_action(f"mouse:{x}{u},{y}{u}", "PC")      # same path as a phone message
+
+    def go_click(self, button):
+        """Move to X, Y first, then click there.
+
+        Why not "click right here": the pointer is sitting on this very button, so a plain click would press the
+        button again and loop forever. Moving away first avoids that; the short block below stops a loop even if
+        X, Y happens to be on the button.
+        """
+        now = time.time()
+        if now < self.click_block_until:
+            return
+        try:
+            resolve_mouse(f"{self.mx_var.get().strip()}{'%' if self.munit.get() == '%' else ''},"
+                          f"{self.my_var.get().strip()}{'%' if self.munit.get() == '%' else ''}", 10**6, 10**6)
+        except ValueError as e:
+            self.log(f"[{datetime.now():%H:%M:%S}] {e}\n", "err")
+            return
+        self.click_block_until = now + 2.0
+        self.go_mouse()
+        self.run_action("click" if button == "left" else f"click:{button}", "PC")
 
     def toggle_settings(self):
         if self.settings.winfo_manager():
@@ -608,15 +672,22 @@ class App(tk.Tk):
 
     # ---- running actions (shared by phone messages and GUI icons) ----
     def run_action(self, text, source):
-        """Run a command in a worker thread so the window never freezes.
+        """Queue a command for the single worker thread (window never freezes; commands run in the order given).
 
         Order matters: the action itself ALWAYS runs first and does not depend on the phone. Only afterwards do
         we try to hand the result to the phone, and a failure there is reported but never undoes the action.
         """
         if parse_command(text) is None:
             return
-        room = self.cfg.get("room")
-        threading.Thread(target=self._action_worker, args=(text, source, room), daemon=True).start()
+        self.action_q.put((text, source, self.cfg.get("room")))
+
+    def _action_loop(self):
+        while True:
+            text, source, room = self.action_q.get()
+            try:
+                self._action_worker(text, source, room)
+            except Exception as e:   # one bad action must never stop the queue
+                self.events.put(("action", room, (text, source, Result(False, f"{text} failed: {e}"), None)))
 
     def _action_worker(self, text, source, room):
         with self.action_lock:
