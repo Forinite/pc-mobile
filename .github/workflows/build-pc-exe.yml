@@ -11,6 +11,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - run: python pc/stamp_build.py
       - run: pip install pyinstaller
       - run: pyinstaller --onefile --windowed --name PCRemoteMVP pc/pc_app.py
       - uses: actions/upload-artifact@v4

@@ -35,6 +35,9 @@ ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no look-alike characters
 POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 IS_WIN = sys.platform == "win32"
+APP_VERSION = "0.5"
+BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
+FEATURES = "screenshot, volume, mouse move, click, right-click, display info"
 
 
 # ======================================================================================
@@ -379,8 +382,11 @@ def act_click(arg):
     if not IS_WIN:
         return Result(False, "clicking is only supported on Windows")
     down, up = _BUTTONS[button]
+    _user32.mouse_event(0x0001, 0, 0, 0, 0)       # a zero-distance "move" first: some apps only accept a click once they've seen the pointer arrive
+    time.sleep(0.03)
     for i in range(presses):
         _user32.mouse_event(down, 0, 0, 0, 0)
+        time.sleep(0.04)                          # hold the button briefly, like a real finger (instant press+release is ignored by some apps)
         _user32.mouse_event(up, 0, 0, 0, 0)
         if i + 1 < presses:
             time.sleep(0.06)
@@ -458,9 +464,9 @@ class Tooltip:
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("PC Remote MVP")
+        self.title(f"PC Remote MVP v{APP_VERSION} (build {BUILD})")
         self.geometry("680x520")
-        self.minsize(520, 360)
+        self.minsize(580, 360)
         self.cfg = load_cfg()
         self.events = queue.Queue()
         self.last_id = 0        # highest message id displayed (de-duplication)
@@ -470,7 +476,8 @@ class App(tk.Tk):
         self.history_done = False   # False until the first backlog has been loaded; backlog is never executed
         self.action_lock = threading.Lock()   # actions run one at a time (volume taps must not interleave)
         self.action_q = queue.Queue()         # ...and strictly in the order they were requested (move, THEN click)
-        self.click_block_until = 0.0          # see go_click
+        self.click_block_until = 0.0          # see delayed_click
+        self.click_pending = False
         threading.Thread(target=self._action_loop, daemon=True).start()
 
         style = ttk.Style(self)
@@ -515,8 +522,15 @@ class App(tk.Tk):
         Tooltip(unit_btn, "Click to switch between % of screen and pixels")
         self.icon_button(bar2, "\u25B6", "Move mouse to X, Y", self.go_mouse)
         ttk.Separator(bar2, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
-        self.icon_button(bar2, "\U0001F446", "Move to X, Y, then left-click", lambda: self.go_click("left"))
-        self.icon_button(bar2, "R", "Move to X, Y, then right-click", lambda: self.go_click("right"))
+        ttk.Separator(bar2, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
+        click_b = ttk.Button(bar2, text="Click", width=7, command=lambda: self.delayed_click("left"))
+        click_b.pack(side="left", padx=1)
+        Tooltip(click_b, "Left-click at the pointer's position, after a 3 second delay")
+        rclick_b = ttk.Button(bar2, text="Right-click", width=10, command=lambda: self.delayed_click("right"))
+        rclick_b.pack(side="left", padx=1)
+        Tooltip(rclick_b, "Right-click at the pointer's position, after a 3 second delay")
+        self.countdown = ttk.Label(bar2, text="", foreground="#b60")
+        self.countdown.pack(side="left", padx=8)
 
         # ---- connection settings (hidden once configured, to save space) ----
         self.settings = ttk.LabelFrame(self, text="Connection")
@@ -553,6 +567,7 @@ class App(tk.Tk):
         self.text.tag_configure("err", foreground="#c00")
         self.text.tag_configure("dim", foreground="#888")
 
+        self.log(f"PC Remote MVP v{APP_VERSION} (build {BUILD})\nFeatures: {FEATURES}\n\n", "dim")
         self.refresh_pairing_label()
         if not self.pairing_string():
             self.toggle_settings()          # first run: show the setup form
@@ -574,25 +589,30 @@ class App(tk.Tk):
         u = "%" if self.munit.get() == "%" else ""
         self.run_action(f"mouse:{x}{u},{y}{u}", "PC")      # same path as a phone message
 
-    def go_click(self, button):
-        """Move to X, Y first, then click there.
+    CLICK_DELAY_S = 3
 
-        Why not "click right here": the pointer is sitting on this very button, so a plain click would press the
-        button again and loop forever. Moving away first avoids that; the short block below stops a loop even if
-        X, Y happens to be on the button.
+    def delayed_click(self, kind):
+        """PC buttons only: wait 3 seconds, THEN click at wherever the pointer is.
+
+        The delay gives you time to move the pointer off the button onto the target. (Phone-sent clicks are not
+        delayed.) If the pointer is still over the button, the click would press it again and loop forever, so
+        presses are ignored while a countdown runs and for 2 seconds after the click fires.
         """
-        now = time.time()
-        if now < self.click_block_until:
+        if self.click_pending or time.time() < self.click_block_until:
             return
-        try:
-            resolve_mouse(f"{self.mx_var.get().strip()}{'%' if self.munit.get() == '%' else ''},"
-                          f"{self.my_var.get().strip()}{'%' if self.munit.get() == '%' else ''}", 10**6, 10**6)
-        except ValueError as e:
-            self.log(f"[{datetime.now():%H:%M:%S}] {e}\n", "err")
+        self.click_pending = True
+        name = "Click" if kind == "left" else "Right-click"
+        self._countdown(self.CLICK_DELAY_S, "click" if kind == "left" else f"click:{kind}", name)
+
+    def _countdown(self, n, command, name):
+        if n > 0:
+            self.countdown.config(text=f"{name} in {n}...  move the pointer to the target")
+            self.after(1000, self._countdown, n - 1, command, name)
             return
-        self.click_block_until = now + 2.0
-        self.go_mouse()
-        self.run_action("click" if button == "left" else f"click:{button}", "PC")
+        self.countdown.config(text="")
+        self.click_pending = False
+        self.click_block_until = time.time() + 2.0
+        self.run_action(command, "PC")
 
     def toggle_settings(self):
         if self.settings.winfo_manager():

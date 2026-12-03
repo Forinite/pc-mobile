@@ -42,7 +42,9 @@ To add a feature: write one `act_xxx(arg)` function and add it to `ACTIONS`.
 
 ## Clicking
 `click` (left), `click:right`, `click:middle`, `click:double`. A click happens at the pointer's **current** position, so send `mouse:X,Y` first.
-On the PC, the 👆 and R buttons move to the X, Y in the toolbar and then click there (a plain "click here" button would click itself, because the pointer is on the button).
+On the PC, the **Click** and **Right-click** buttons wait **3 seconds** and then click at wherever the pointer is, so you have time to move it onto the target
+(phone-sent clicks are immediate). Presses are ignored during the countdown and for 2 s after, so a pointer left over the button can't loop.
+If a click is reported as done (`✔ Left-clicked at x, y`) but nothing happens, the target is probably an admin/elevated window (Windows blocks clicks into those): run the PC app as administrator.
 
 ## Phone app layout
 The screenshot box is fixed in the middle and never scrolls away. Take a screenshot (button), tap/drag on it to place the red pointer, check it, then press **Move PC mouse here**.
@@ -54,3 +56,12 @@ Run `supabase/upgrade_screenshots.sql` once in the Supabase SQL editor (new inst
 ## Landscape mode (phone)
 The **Landscape** button turns the phone sideways, goes full screen and hides everything except the screenshot (drawn as large as it fits, with its true shape) and a slim icon column:
 ✕ leave, 📷 screenshot, ➤ move the PC mouse to the pointer, 👆 click, R right-click. Tap the screenshot to place the pointer, ➤ to move, 👆 to click. The Back button also leaves the mode.
+
+## Which version am I running?
+- PC: the window title and the first line of the log show `v0.5 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
+- Phone: "Version 0.5.N" under the title.
+
+## Updating the phone app without uninstalling
+Android only installs an APK over an existing app if it is signed with the **same key** and has a **higher versionCode**. The build now does both: it signs with the fixed key in `android/keystore/pcremote.jks` and sets versionCode from the GitHub run number.
+**One-time step:** the APK you have installed now was signed with a different (random) key, so uninstall it once, install the new APK, and from then on every newer APK installs as a normal update (data and pairing are kept).
+Security note: the keystore password is in `android/app/build.gradle.kts`. That is fine for a private repo and a personal phone; for a public repo, move the key to GitHub Secrets.

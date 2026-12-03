@@ -3,16 +3,34 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// GitHub Actions gives every build a higher run number. Android only accepts an update over an installed app if
+// (1) the new APK is signed with the SAME key and (2) its versionCode is HIGHER. Both are handled here.
+val runNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toIntOrNull() ?: 0
+
 android {
     namespace = "com.example.pcremote"
     compileSdk = 34
+
+    signingConfigs {
+        // One fixed key kept in the repo (android/keystore). Without it every CI build is signed with a fresh random
+        // debug key, and Android refuses to update the app ("conflicts with an existing package").
+        create("shared") {
+            storeFile = file("../keystore/pcremote.jks")
+            storePassword = "pcremote-mvp"
+            keyAlias = "pcremote"
+            keyPassword = "pcremote-mvp"
+        }
+    }
 
     defaultConfig {
         applicationId = "com.example.pcremote"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 100 + runNumber
+        versionName = "0.5.$runNumber"
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("shared") }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

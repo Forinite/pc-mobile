@@ -111,6 +111,7 @@ class MainActivity : Activity() {
             pairBox.visibility = if (pairBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         })
         root.addView(header)
+        root.addView(label("Version ${versionName()}", 11f).apply { setTextColor(Color.GRAY) })
 
         pairBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         val pairInput = EditText(this).apply {
@@ -216,6 +217,14 @@ class MainActivity : Activity() {
 
     override fun onResume() { super.onResume(); ui.post(poller) }
     override fun onPause() { super.onPause(); ui.removeCallbacks(poller) }
+
+    /** Which build is installed, so you can tell at a glance whether an update really went in. */
+    @Suppress("DEPRECATION")
+    private fun versionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (e: Exception) {
+        "?"
+    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
