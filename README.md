@@ -55,7 +55,18 @@ Run `supabase/upgrade_screenshots.sql` once in the Supabase SQL editor (new inst
 
 ## Landscape mode (phone)
 The **Landscape** button turns the phone sideways, goes full screen and hides everything except the screenshot (drawn as large as it fits, with its true shape) and a slim icon column:
-✕ leave, 📷 screenshot, ➤ move the PC mouse to the pointer, 👆 click, R right-click. Tap the screenshot to place the pointer, ➤ to move, 👆 to click. The Back button also leaves the mode.
+✕ leave, 📷 screenshot, ➤ move the PC mouse to the pointer, 👆 click, R right-click, ○/● pointer size. The Back button also leaves the mode.
+
+**Joystick.** Touch anywhere on the screenshot and a white, see-through joystick appears under your finger. Push it in any direction and the red pointer moves that way,
+at a speed proportional to how far you push (a small push = slow and precise, full push = fast; a tiny dead zone stops a resting thumb from drifting it).
+Lift your finger and the joystick fades out after about 3 seconds of not being touched; touching again anywhere summons it at the new spot.
+The first touch with no pointer yet starts the pointer in the middle. The pointer stops at the screenshot's edges. Then use ➤ to move the PC mouse and 👆 to click.
+In portrait mode nothing changed: tap/drag the screenshot to place the pointer directly.
+
+**Dot pointer.** The ○ button switches the big ring-and-crosshair pointer to a small dot (red centre, white ring, dark outline so it shows on any background); ● switches back.
+It is only applied in landscape mode (portrait always shows the big pointer) and is remembered until the app closes.
+
+Feel and sizes are constants at the bottom of `ScreenshotView` in `MainActivity.kt` (`MAX_SPEED_DP_PER_S`, `DEAD_ZONE`, `HOLD_MS`, `STICK_RADIUS_DP`, `DOT_*_DP`).
 
 ## Which version am I running?
 - PC: the window title and the first line of the log show `v0.5 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.

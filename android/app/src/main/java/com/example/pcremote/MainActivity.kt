@@ -12,6 +12,7 @@ import android.graphics.RectF
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.util.Base64
 import android.util.Log
@@ -38,11 +39,13 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import kotlin.math.hypot
 
 /**
  * Whole app in one file, no libraries: pair with the PC, see its screenshots in a fixed box in the middle,
  * tap the box to place a pointer, then send "move the PC mouse there" (as percentages of the screenshot) or click.
- * Landscape mode hides everything except the screenshot and a slim column of icon buttons.
+ * Landscape mode hides everything except the screenshot and a slim column of icon buttons; there, touching anywhere
+ * summons a see-through floating joystick that drives the pointer, and one icon switches the pointer to a small dot.
  */
 class MainActivity : Activity() {
     private class Item(val id: Long, val text: String, var received: Boolean = false)
@@ -58,6 +61,8 @@ class MainActivity : Activity() {
     private lateinit var pointerInfo: TextView
     private lateinit var moveBtn: Button
     private lateinit var moveBtnL: Button                // the same "move" button inside landscape mode
+    private lateinit var dotBtnL: Button                 // landscape: big ring pointer <-> small dot pointer
+    private var dotPref = false                          // remembered while the app runs; only applied in landscape
     private lateinit var portraitRoot: LinearLayout
     private lateinit var landscapeRoot: LinearLayout
     private lateinit var shotParams: LinearLayout.LayoutParams   // where the screenshot box sits in portrait
@@ -201,6 +206,8 @@ class MainActivity : Activity() {
         column.addView(moveBtnL, iconSize())
         column.addView(iconButton("👆", "Click") { clickMouse("left") }, iconSize())
         column.addView(iconButton("R", "Right-click") { clickMouse("right") }, iconSize())
+        dotBtnL = iconButton("○", "Switch the pointer between the big ring and a small dot") { toggleDot() }
+        column.addView(dotBtnL, iconSize())
         landscapeRoot.addView(column, LinearLayout.LayoutParams(wrap, match))
 
         val container = FrameLayout(this)
@@ -345,6 +352,8 @@ class MainActivity : Activity() {
         landscapeMode = true
         (shotView.parent as? ViewGroup)?.removeView(shotView)
         landscapeRoot.addView(shotView, 0, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        shotView.joystickEnabled = true                  // touches now drive the floating joystick
+        shotView.compactPointer = dotPref
         portraitRoot.visibility = View.GONE
         landscapeRoot.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -354,12 +363,22 @@ class MainActivity : Activity() {
     private fun exitLandscape() {
         if (!landscapeMode) return
         landscapeMode = false
+        shotView.joystickEnabled = false                 // portrait goes back to tap-to-place
+        shotView.compactPointer = false
         landscapeRoot.removeView(shotView)
         portraitRoot.addView(shotView, shotIndex, shotParams)
+        if (shotView.pointerX >= 0f) updatePointerInfo(shotView.pointerX, shotView.pointerY)   // pointer may have moved
         landscapeRoot.visibility = View.GONE
         portraitRoot.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         showSystemBars()
+    }
+
+    private fun toggleDot() {
+        dotPref = !dotPref
+        shotView.compactPointer = dotPref
+        dotBtnL.text = if (dotPref) "●" else "○"
+        toastShort(if (dotPref) "Small dot pointer" else "Normal pointer")
     }
 
     @Suppress("DEPRECATION")
@@ -462,6 +481,7 @@ class MainActivity : Activity() {
      * The fixed screenshot box. The screenshot is drawn as large as fits while keeping its shape; the
      * pointer position is stored as fractions (0..1) of the image itself, so it does not depend on screen size.
      * Taps outside the image are ignored; dragging a finger keeps the pointer inside the image.
+     * In landscape ([joystickEnabled]) a touch anywhere instead summons a floating joystick under the finger.
      */
     private class ScreenshotView(context: Context) : View(context) {
         private val density = context.resources.displayMetrics.density
@@ -473,6 +493,29 @@ class MainActivity : Activity() {
         var onPointerChanged: ((Float, Float) -> Unit)? = null
         var onEmptyTap: (() -> Unit)? = null
 
+        /** Landscape only: touches drive the floating joystick instead of placing the pointer directly. */
+        var joystickEnabled = false
+            set(value) { field = value; if (!value) hideJoystickNow() }
+
+        /** true = small dot (to aim at tiny icons); false = the big ring + crosshair. */
+        var compactPointer = false
+            set(value) { field = value; invalidate() }
+
+        // joystick state (view coordinates, pixels)
+        private var joyVisible = false
+        private var joyDown = false                    // a finger is on the stick right now
+        private var joyPointerId = -1
+        private var joyX = 0f
+        private var joyY = 0f                          // centre of the stick
+        private var knobDX = 0f
+        private var knobDY = 0f                        // knob offset from the centre, limited to the rim
+        private var dirX = 0f
+        private var dirY = 0f                          // unit vector the stick points in
+        private var strength = 0f                      // 0..1 (after the dead zone)
+        private var lastActiveMs = 0L
+        private var lastFrameNs = 0L
+        private var looping = false
+
         private val bg = Paint().apply { color = Color.rgb(32, 32, 32) }
         private val frame = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.5f * density; color = Color.GRAY }
         private val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.LTGRAY; textSize = 14f * density; textAlign = Paint.Align.CENTER }
@@ -480,6 +523,14 @@ class MainActivity : Activity() {
         private val ringDark = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 5f * density; color = Color.BLACK }
         private val ringRed = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2.5f * density; color = Color.RED }
         private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.RED }
+        private val dotRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        private val dotOuter = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+        private val stickFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.WHITE }
+        private val stickRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2f * density; color = Color.WHITE }
+        private val stickShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 4f * density; color = Color.BLACK }
+        private val knobFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.WHITE }
+        private val knobRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.5f * density; color = Color.WHITE }
+        private val knobShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3.5f * density; color = Color.BLACK }
 
         fun setShot(b: Bitmap?) {
             bitmap = b
@@ -511,19 +562,27 @@ class MainActivity : Activity() {
                 canvas.drawText("Tap Screenshot below to take one", rect.centerX(), rect.centerY() + 18f * density, hint)
             }
             canvas.drawRect(rect, frame)
+            drawJoystick(canvas)                               // under the pointer, so the pointer is never hidden by it
             if (b != null && pointerX >= 0f && pointerY >= 0f) {
                 val cx = rect.left + pointerX * rect.width()
                 val cy = rect.top + pointerY * rect.height()
-                val r = 11f * density
-                canvas.drawCircle(cx, cy, r, ringDark)
-                canvas.drawCircle(cx, cy, r, ringRed)
-                canvas.drawLine(cx - r * 1.6f, cy, cx + r * 1.6f, cy, ringRed)
-                canvas.drawLine(cx, cy - r * 1.6f, cx, cy + r * 1.6f, ringRed)
-                canvas.drawCircle(cx, cy, 2f * density, dot)
+                if (compactPointer) {
+                    canvas.drawCircle(cx, cy, DOT_OUTER_DP * density, dotOuter)
+                    canvas.drawCircle(cx, cy, DOT_RING_DP * density, dotRing)
+                    canvas.drawCircle(cx, cy, DOT_CORE_DP * density, dot)
+                } else {
+                    val r = 11f * density
+                    canvas.drawCircle(cx, cy, r, ringDark)
+                    canvas.drawCircle(cx, cy, r, ringRed)
+                    canvas.drawLine(cx - r * 1.6f, cy, cx + r * 1.6f, cy, ringRed)
+                    canvas.drawLine(cx, cy - r * 1.6f, cx, cy + r * 1.6f, ringRed)
+                    canvas.drawCircle(cx, cy, 2f * density, dot)
+                }
             }
         }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
+            if (joystickEnabled) return joystickTouch(e)
             updateRect()
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -550,6 +609,150 @@ class MainActivity : Activity() {
             pointerY = ((y - rect.top) / rect.height()).coerceIn(0f, 1f)
             invalidate()
             onPointerChanged?.invoke(pointerX, pointerY)
+        }
+
+        // ---- floating joystick (landscape only) ----
+
+        private fun joystickTouch(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (bitmap == null) { onEmptyTap?.invoke(); return true }
+                    joyPointerId = e.getPointerId(0)         // follow this finger only; extra fingers are ignored
+                    joyX = e.x; joyY = e.y                   // the stick appears exactly where you touched
+                    knobDX = 0f; knobDY = 0f; strength = 0f
+                    joyDown = true
+                    joyVisible = true
+                    lastActiveMs = SystemClock.uptimeMillis()
+                    if (pointerX < 0f) {                     // no pointer yet: start in the middle of the screenshot
+                        pointerX = 0.5f; pointerY = 0.5f
+                        onPointerChanged?.invoke(pointerX, pointerY)
+                    }
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    startFrameLoop()
+                    invalidate()
+                }
+                MotionEvent.ACTION_MOVE -> if (joyDown) {
+                    val i = e.findPointerIndex(joyPointerId)
+                    if (i >= 0) aim(e.getX(i) - joyX, e.getY(i) - joyY)
+                }
+                MotionEvent.ACTION_POINTER_UP -> if (e.getPointerId(e.actionIndex) == joyPointerId) releaseStick()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    releaseStick()
+                    if (e.actionMasked == MotionEvent.ACTION_UP) performClick()
+                }
+            }
+            return true
+        }
+
+        /** (ox, oy) = how far the finger is from the stick's centre. Sets the direction and the 0..1 strength. */
+        private fun aim(ox: Float, oy: Float) {
+            lastActiveMs = SystemClock.uptimeMillis()
+            val travel = STICK_TRAVEL_DP * density
+            val dist = hypot(ox, oy)
+            if (dist < 0.5f) { knobDX = 0f; knobDY = 0f; strength = 0f; return }
+            dirX = ox / dist
+            dirY = oy / dist
+            val shown = minOf(dist, travel)                  // the knob stops at the rim even if the finger goes further
+            knobDX = dirX * shown
+            knobDY = dirY * shown
+            // Strength grows linearly with distance (0 at the dead zone edge, 1 at the rim).
+            strength = (((dist / travel).coerceAtMost(1f) - DEAD_ZONE) / (1f - DEAD_ZONE)).coerceAtLeast(0f)
+        }
+
+        private fun releaseStick() {
+            if (!joyDown) return
+            joyDown = false
+            joyPointerId = -1
+            knobDX = 0f; knobDY = 0f; strength = 0f
+            lastActiveMs = SystemClock.uptimeMillis()        // the ~3 s countdown starts when the finger lifts
+            onPointerChanged?.invoke(pointerX, pointerY)     // final position, for the readout
+            invalidate()
+        }
+
+        private fun hideJoystickNow() {
+            joyDown = false; joyVisible = false; joyPointerId = -1
+            knobDX = 0f; knobDY = 0f; strength = 0f
+            removeCallbacks(frameLoop)
+            looping = false
+            invalidate()
+        }
+
+        private fun startFrameLoop() {
+            if (looping) return
+            looping = true
+            lastFrameNs = System.nanoTime()
+            postOnAnimation(frameLoop)
+        }
+
+        /** Runs once per screen frame while the stick is visible: moves the pointer, handles the fade-out. */
+        private val frameLoop = object : Runnable {
+            override fun run() {
+                val nowNs = System.nanoTime()
+                val dt = ((nowNs - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)   // capped so a hiccup can't make it jump
+                lastFrameNs = nowNs
+                if (joyDown && strength > 0f) movePointer(dt)
+                if (joyVisible && !joyDown && SystemClock.uptimeMillis() - lastActiveMs >= HOLD_MS + FADE_MS) joyVisible = false
+                invalidate()
+                if (joyVisible) postOnAnimation(this) else looping = false
+            }
+        }
+
+        /** Game-style movement: speed = strength x top speed, in the direction the stick is pushed. */
+        private fun movePointer(dt: Float) {
+            if (rect.width() <= 0f || rect.height() <= 0f) return
+            val pixels = strength * MAX_SPEED_DP_PER_S * density * dt
+            pointerX = (pointerX + dirX * pixels / rect.width()).coerceIn(0f, 1f)
+            pointerY = (pointerY + dirY * pixels / rect.height()).coerceIn(0f, 1f)
+        }
+
+        private fun joystickAlpha(): Float {
+            if (joyDown) return 1f
+            val idle = SystemClock.uptimeMillis() - lastActiveMs
+            return if (idle <= HOLD_MS) 1f else (1f - (idle - HOLD_MS) / FADE_MS.toFloat()).coerceIn(0f, 1f)
+        }
+
+        private fun drawJoystick(canvas: Canvas) {
+            if (!joyVisible) return
+            val a = joystickAlpha()
+            if (a <= 0f) return
+            val r = STICK_RADIUS_DP * density
+            val kr = KNOB_RADIUS_DP * density
+            val kx = joyX + knobDX
+            val ky = joyY + knobDY
+            // White and see-through. The faint dark rim only exists so it is still visible over white parts of the screenshot.
+            stickShadow.alpha = (70 * a).toInt()
+            stickFill.alpha = (45 * a).toInt()
+            stickRing.alpha = (150 * a).toInt()
+            canvas.drawCircle(joyX, joyY, r, stickShadow)
+            canvas.drawCircle(joyX, joyY, r, stickFill)
+            canvas.drawCircle(joyX, joyY, r, stickRing)
+            knobShadow.alpha = (70 * a).toInt()
+            knobFill.alpha = (115 * a).toInt()
+            knobRing.alpha = (200 * a).toInt()
+            canvas.drawCircle(kx, ky, kr, knobShadow)
+            canvas.drawCircle(kx, ky, kr, knobFill)
+            canvas.drawCircle(kx, ky, kr, knobRing)
+        }
+
+        override fun onDetachedFromWindow() {
+            hideJoystickNow()                                // the view is moved between layouts; never leave a stale stick
+            super.onDetachedFromWindow()
+        }
+
+        private companion object {
+            // ---- joystick feel: tweak these ----
+            const val STICK_RADIUS_DP = 54f         // size of the outer circle
+            const val KNOB_RADIUS_DP = 22f          // size of the thumb knob
+            const val STICK_TRAVEL_DP = 40f         // how far the finger must go from the centre for full speed
+            const val DEAD_ZONE = 0.10f             // fraction of the travel ignored, so a resting thumb doesn't drift the pointer
+            const val MAX_SPEED_DP_PER_S = 420f     // pointer speed at full push (on-screen dp per second)
+            const val HOLD_MS = 2700L               // stick stays this long after the last touch...
+            const val FADE_MS = 300L                // ...then fades out: about 3 s in total
+
+            // ---- small "dot" pointer (radii, in dp): red core, white ring, dark outer ring ----
+            const val DOT_CORE_DP = 2f
+            const val DOT_RING_DP = 3f
+            const val DOT_OUTER_DP = 3.9f
         }
     }
 }
