@@ -2,7 +2,7 @@
 
 Phone sends text → Supabase → PC app displays it and acknowledges → phone shows "Received by PC".
 The PC app never runs message text as a command. The only things that can happen are a fixed list of actions
-(`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `click[:right|middle|double]`, `select:all`, `copy`, `paste:<text>`, `display:info`),
+(`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `click[:right|middle|double]`, `enter`, `select:all`, `copy`, `paste:<text>`, `display:info`, `fs:...` folder listing),
 and only when the **entire** message is exactly one of them. `paste:` text is only ever placed on the clipboard and pasted with Ctrl+V; it is never run as a command.
 
 ## 1. Supabase (2 minutes)
@@ -55,8 +55,9 @@ With no screenshot yet, tapping the box asks you to take one first. The last scr
 Run these once in the Supabase SQL editor (new installs: `setup.sql` already includes both), then rebuild/reinstall both apps:
 - `supabase/upgrade_screenshots.sql` (screenshots to the phone)
 - `supabase/upgrade_clipboard.sql` (copied-text sync, and messages up to 20,000 characters instead of 1,000 so long text can be pasted)
+- `supabase/upgrade_fs.sql` (the phone's **Files** screen: folder and file-name listings)
 
-Both are safe to run again. Without the clipboard one, everything else keeps working; short pastes work, long ones are refused with a message saying what to run.
+All are safe to run again. Without the clipboard one, everything else keeps working; short pastes work, long ones are refused with a message saying what to run. Without `upgrade_fs.sql` only the Files screen is affected (it says what to run).
 
 ## Text: paste, select all, copy
 **Commands** (the PC runs a message only if the whole message is exactly one of these; anything else is just displayed):
@@ -91,9 +92,32 @@ It is only applied in landscape mode (portrait always shows the big pointer) and
 
 Feel and sizes are constants at the bottom of `ScreenshotView` in `MainActivity.kt` (`MAX_SPEED_DP_PER_S`, `DEAD_ZONE`, `HOLD_MS`, `STICK_RADIUS_DP`, `DOT_*_DP`).
 
+## Enter key
+`enter` presses the Enter key in whichever window has focus on the PC. Phone: the **Enter** button in the quick-button row (portrait) or the ⏎ icon in the second icon column (landscape).
+PC: an **Enter** button in the second toolbar row (3-second delay, like the other keyboard buttons, so you can click into the target window first).
+
+## Files screen (phone) - browse the PC's folders
+The phone app now has two tabs at the top: **Remote** (everything above) and **Files**.
+The PC reads folder and file **names** (plus file sizes) with plain `os.scandir`; it never opens, copies or sends a file, and never runs anything in a terminal. Switch it off with
+"Let the phone browse folders" in the PC's settings (⚙).
+
+**How to use it**
+1. Files tab → type a starting folder (e.g. `C:\Users\Name`) → **Load**. The PC sends that folder's sub-folders, two levels deep. Nothing above the starting folder is ever requested or shown.
+2. Tap a folder to open it as the next column to the right. Column 1 and 2 are "sidebars", column 3 takes the rest of the screen. A 4th column squeezes the oldest one into a thin vertical strip with the folder name written upwards; tap a strip to jump back to it. The Back button closes the newest column.
+3. Folders whose contents have not been read yet are fetched automatically when you open them (always one level ahead, so the next tap is instant).
+4. **Files:** the **↻** button at the top of a column asks the PC for the file names (with size) of that one folder, and for its folder names again (in case new folders appeared). Files are never fetched automatically.
+5. **Hidden** (tick box) includes hidden/system folders and files in the *next* requests (AppData, `$Recycle.Bin`... stay out by default).
+6. **▾** lists every starting folder you have loaded before.
+
+**Remembered:** everything the phone receives is kept in a private file in the app (`fs_tree.json`), together with which folders you had open, so it all comes back after restarting the app. Refreshing a folder updates what the phone knows and keeps what it knows about unchanged sub-folders. Pairing with a different PC clears it.
+
+**Limits:** at most 2,000 folders per tree answer and 2,000 folders / 3,000 files per ↻ (the status line says "cut" when it happens). Junctions/links are listed but not entered. Answers take a few seconds (the PC checks for messages every 2 s, the phone checks for the answer every ~1 s); no answer after 60 s shows a message.
+
+**Protocol (for reference):** `fs:tree|list:<id>:<levels>:<hidden 0/1>:<folder>` goes to the PC as an ordinary message; the PC stores the JSON answer with `put_fs`, the phone reads it with `fetch_fs`. Only the newest 20 answers per pairing are kept on the server.
+
 ## Which version am I running?
-- PC: the window title and the first line of the log show `v0.7 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
-- Phone: "Version 0.7.N" under the title.
+- PC: the window title and the first line of the log show `v0.8 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
+- Phone: "Version 0.8.N" under the title.
 
 ## Updating the phone app without uninstalling
 Android only installs an APK over an existing app if it is signed with the **same key** and has a **higher versionCode**. The build now does both: it signs with the fixed key in `android/keystore/pcremote.jks` and sets versionCode from the GitHub run number.

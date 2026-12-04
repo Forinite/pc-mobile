@@ -55,7 +55,8 @@ import kotlin.math.hypot
  * Landscape mode hides everything except the screenshot and a slim column of icon buttons; there, touching anywhere
  * summons a see-through floating joystick that drives the pointer, and one icon switches the pointer to a small dot.
  * Text: a tiny fixed strip shows the text the PC just copied (or text you typed); edit it full screen, copy it to this
- * phone, or paste it on the PC. Select-all, copy and double-click are one tap each.
+ * phone, or paste it on the PC. Select-all, copy and double-click are one tap each. "Enter" presses Enter on the PC.
+ * A second tab, "Files" (see FilesScreen.kt), browses the PC's folders and file names.
  */
 class MainActivity : Activity() {
     private class Item(val id: Long, val text: String, var received: Boolean = false, val shown: String = text)
@@ -87,6 +88,11 @@ class MainActivity : Activity() {
     private val clipBusy = AtomicBoolean(false)
     private var clipHintShown = false
     private lateinit var portraitRoot: LinearLayout
+    private lateinit var appRoot: LinearLayout            // tab bar + (Remote | Files); hidden as a whole in landscape mode
+    private lateinit var files: FilesScreen
+    private lateinit var tabRemote: Button
+    private lateinit var tabFiles: Button
+    private var currentTab = 0
     private lateinit var landscapeRoot: LinearLayout
     private lateinit var shotParams: LinearLayout.LayoutParams   // where the screenshot box sits in portrait
     private var shotIndex = 0
@@ -146,6 +152,16 @@ class MainActivity : Activity() {
         val pad = dp(12)
         // Not scrollable on purpose: the screenshot box stays fixed in the middle and always visible.
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+        files = FilesScreen(this, object : FilesHost {
+            override fun roomId(): String = room
+            override fun sendCommand(text: String, label: String, onDone: (String?) -> Unit) {
+                send(text, false, label = label, onFail = { why -> onDone(why) }) { onDone(null) }
+            }
+            override fun fetchFs(req: String): String {
+                val rows = JSONArray(rpc("fetch_fs", JSONObject().put("p_room", room).put("p_req", req), 30000))
+                return if (rows.length() == 0) "" else rows.getJSONObject(0).getString("body")
+            }
+        })
 
         fun label(t: String, size: Float = 14f) = TextView(this).apply { text = t; textSize = size }
         fun smallButton(t: String, onClick: () -> Unit) = Button(this).apply {
@@ -178,7 +194,7 @@ class MainActivity : Activity() {
             if (applyPairing(pairInput.text.toString())) {
                 prefs.edit().putString("pairing", pairInput.text.toString().trim()).apply()
                 pairInput.setText("")
-                if (room != before) { resetShot(); resetClip() }   // a different PC: its screenshots/text are not this PC's
+                if (room != before) { resetShot(); resetClip(); files.onRoomChanged() }   // a different PC: its screenshots/text are not this PC's
                 updatePairStatus()
                 pairBox.visibility = View.GONE
             } else toast("That is not a valid pairing string.")
@@ -218,7 +234,7 @@ class MainActivity : Activity() {
         // ---- quick presets ----
         val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for ((name, command) in listOf("vol 50" to "volume:50", "mute" to "volume:mute",
-                "display" to "display:info", "right-click" to "click:right")) {
+                "display" to "display:info", "right-click" to "click:right", "Enter" to "enter")) {
             quick.addView(smallButton(name) { send(command, false) }, LinearLayout.LayoutParams(0, wrap, 1f))
         }
         root.addView(quick)
@@ -318,16 +334,30 @@ class MainActivity : Activity() {
 
         // second column: the text tools (same six-button height as the first, so nothing gets taller)
         val column2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-        column2.addView(iconButton("×2", "Double-click", 14f) { pcAction("click:double", "Double-click sent") }, iconSize())
-        column2.addView(iconButton("^A", "Select all on the PC (Ctrl+A)", 14f) { pcAction("select:all", "Select all sent") }, iconSize())
-        column2.addView(iconButton("^C", "Copy on the PC (Ctrl+C)", 14f) { pcAction("copy", "Copy sent") }, iconSize())
-        column2.addView(iconButton("✎", "Edit the text full screen", 16f) { openEditor() }, iconSize())
-        column2.addView(iconButton("Copy", "Copy this text to the phone clipboard", 11f) { copyToPhone() }, iconSize())
-        column2.addView(iconButton("Paste", "Paste this text on the PC", 11f) { pasteOnPc(clipText) }, iconSize())
+        fun smallSize() = LinearLayout.LayoutParams(dp(38), dp(38)).apply { setMargins(dp(3), dp(2), dp(3), dp(2)) }   // 7 buttons must fit a short landscape screen
+        column2.addView(iconButton("⏎", "Enter key", 16f) { pcAction("enter", "Enter sent") }, smallSize())
+        column2.addView(iconButton("×2", "Double-click", 14f) { pcAction("click:double", "Double-click sent") }, smallSize())
+        column2.addView(iconButton("^A", "Select all on the PC (Ctrl+A)", 14f) { pcAction("select:all", "Select all sent") }, smallSize())
+        column2.addView(iconButton("^C", "Copy on the PC (Ctrl+C)", 14f) { pcAction("copy", "Copy sent") }, smallSize())
+        column2.addView(iconButton("✎", "Edit the text full screen", 16f) { openEditor() }, smallSize())
+        column2.addView(iconButton("Copy", "Copy this text to the phone clipboard", 11f) { copyToPhone() }, smallSize())
+        column2.addView(iconButton("Paste", "Paste this text on the PC", 11f) { pasteOnPc(clipText) }, smallSize())
         landscapeRoot.addView(column2, LinearLayout.LayoutParams(wrap, match))
 
         val container = FrameLayout(this)
-        container.addView(portraitRoot, FrameLayout.LayoutParams(match, match))
+        // ---- tab bar: Remote (everything above) | Files (browse the PC's folders). Landscape mode hides the whole appRoot. ----
+        tabRemote = smallButton("Remote") { selectTab(0) }
+        tabFiles = smallButton("Files") { selectTab(1) }
+        val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tabs.addView(tabRemote, LinearLayout.LayoutParams(0, wrap, 1f))
+        tabs.addView(tabFiles, LinearLayout.LayoutParams(0, wrap, 1f))
+        val body = FrameLayout(this)
+        body.addView(portraitRoot, FrameLayout.LayoutParams(match, match))
+        body.addView(files, FrameLayout.LayoutParams(match, match))
+        appRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        appRoot.addView(tabs, LinearLayout.LayoutParams(match, wrap))
+        appRoot.addView(body, LinearLayout.LayoutParams(match, 0, 1f))
+        container.addView(appRoot, FrameLayout.LayoutParams(match, match))
         container.addView(landscapeRoot, FrameLayout.LayoutParams(match, match))
 
         // ---- full-screen text editor: hidden until you tap edit; covers everything so the whole text is visible ----
@@ -368,6 +398,20 @@ class MainActivity : Activity() {
         loadCachedShot()
         refreshClipViews()
         render()
+        files.restore()
+        selectTab(0)
+    }
+
+    /** 0 = Remote, 1 = Files. */
+    private fun selectTab(i: Int) {
+        currentTab = i
+        currentFocus?.let {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(it.windowToken, 0)
+        }
+        portraitRoot.visibility = if (i == 0) View.VISIBLE else View.GONE
+        files.visibility = if (i == 1) View.VISIBLE else View.GONE
+        tabRemote.alpha = if (i == 0) 1f else 0.5f
+        tabFiles.alpha = if (i == 1) 1f else 0.5f
     }
 
     override fun onResume() {
@@ -375,8 +419,13 @@ class MainActivity : Activity() {
         checkIdle()                                      // away for 5+ minutes? the dot goes grey first...
         lastUseMs = SystemClock.elapsedRealtime()        // ...then opening the app counts as use
         ui.post(poller); ui.post(clipPoller); ui.postDelayed(idleCheck, 15000)
+        files.onResume()
     }
-    override fun onPause() { super.onPause(); ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller); ui.removeCallbacks(idleCheck) }
+    override fun onPause() {
+        super.onPause()
+        ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller); ui.removeCallbacks(idleCheck)
+        files.onPause()
+    }
 
     /** Any touch anywhere in the app counts as "the app is being used". */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -562,7 +611,7 @@ class MainActivity : Activity() {
         shotHolder.addView(shotView, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))   // index 0: the text chip stays on top
         shotView.joystickEnabled = true                  // touches now drive the floating joystick
         shotView.compactPointer = dotPref
-        portraitRoot.visibility = View.GONE
+        appRoot.visibility = View.GONE
         landscapeRoot.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         hideSystemBars()
@@ -577,7 +626,7 @@ class MainActivity : Activity() {
         portraitRoot.addView(shotView, shotIndex, shotParams)
         if (shotView.pointerX >= 0f) updatePointerInfo(shotView.pointerX, shotView.pointerY)   // pointer may have moved
         landscapeRoot.visibility = View.GONE
-        portraitRoot.visibility = View.VISIBLE
+        appRoot.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         showSystemBars()
     }
@@ -611,7 +660,10 @@ class MainActivity : Activity() {
     // Back leaves landscape mode first instead of closing the app.
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (editorOpen) closeEditor() else if (landscapeMode) exitLandscape() else super.onBackPressed()
+        if (editorOpen) closeEditor()
+        else if (landscapeMode) exitLandscape()
+        else if (currentTab == 1) { if (!files.handleBack()) selectTab(0) }     // Files: close the newest column, then go back to Remote
+        else super.onBackPressed()
     }
 
     // ---------------- text: the small container, paste on PC, select all, copy ----------------

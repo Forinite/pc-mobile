@@ -3,7 +3,7 @@
 Shows text messages sent from the phone via Supabase and acknowledges them.
 
 Message text is NEVER run as a shell command. The only things that can happen are the fixed actions in
-ACTIONS below (screenshot, volume, mouse, click, display info). A message runs an action only if the whole message is
+ACTIONS below (screenshot, volume, mouse, click, enter, folder listing, display info). A message runs an action only if the whole message is
 exactly a known command such as "screenshot" or "volume:50". The GUI icons call the very same
 execute() function, so phone messages and PC buttons behave identically.
 """
@@ -36,9 +36,9 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.7"
+APP_VERSION = "0.8"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = "screenshot, volume, mouse move, click, right/double-click, select all, copy, paste, copied-text sharing, display info"
+FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder browsing (Files screen), display info"
 
 
 # ======================================================================================
@@ -100,6 +100,7 @@ class Result:
     value: Optional[int] = None     # e.g. the volume that was set, so the GUI slider can follow
     preview: Optional[bytes] = None         # phone-sized PNG of a screenshot (what actually gets uploaded)
     screen: Optional[tuple] = None          # (width, height) of the real screen the screenshot came from
+    fs: Optional[tuple] = None              # (request id, json text) answer to a folder request -> sent to the phone (also when it failed)
 
 
 if IS_WIN:
@@ -545,6 +546,16 @@ def act_select(arg):
     return Result(True, "Select all sent (Ctrl+A) to the focused window")
 
 
+def act_enter(arg):
+    """enter -> press the Enter key in whichever window has focus on the PC."""
+    if arg:
+        return Result(False, "usage: enter")
+    if not IS_WIN:
+        return Result(False, "the Enter key is only supported on Windows")
+    _tap_key(0x0D)                                         # VK_RETURN
+    return Result(True, "Enter pressed in the focused window")
+
+
 def act_copy(arg):
     """copy -> Ctrl+C in the focused window, then report whether the clipboard really changed."""
     if arg:
@@ -585,6 +596,144 @@ def act_paste(arg):
     return Result(True, f"Pasted {len(arg)} characters (Ctrl+V) into the focused window")
 
 
+# ======================================================================================
+# Folder browsing for the phone's "Files" screen. Only NAMES (and file sizes) are ever read: no file is opened,
+# copied or sent, and nothing is run. The phone asks, the PC answers through Supabase (put_fs / fetch_fs).
+#   fs:tree:<id>:<levels>:<hidden 0/1>:<folder>   folders below <folder>, <levels> deep (1-3)  -> {"tree": {...}}
+#   fs:list:<id>:1:<hidden 0/1>:<folder>          folders AND files of just that folder        -> {"folders": [...], "files": [...]}
+# ======================================================================================
+FS_USAGE = "usage: fs:tree|list:<request id>:<levels>:<show hidden 0/1>:<folder path>"
+FS_MAX_FOLDERS = 2000       # most folders in one answer (the answer says so when it was cut)
+FS_MAX_FILES = 3000
+FS_MAX_LEVELS = 3
+FS_MAX_JSON = 3_500_000     # must stay under the limit in supabase/upgrade_fs.sql
+
+
+class FsState:
+    enabled = True          # the "Let the phone browse folders" checkbox
+
+
+def _fs_attrs(entry):
+    try:
+        return getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)    # only exists on Windows
+    except OSError:
+        return 0
+
+
+def _fs_hidden(entry):
+    if IS_WIN:
+        return bool(_fs_attrs(entry) & 0x6)                 # hidden or system
+    return entry.name.startswith(".")
+
+
+def _fs_entries(path):
+    with os.scandir(path) as it:
+        return sorted(it, key=lambda e: e.name.lower())
+
+
+def _fs_folders(path, levels, hidden, budget):
+    """Sub-folders of path as nodes {"n": name, "c": [children]}. "c" is only present when the children were read;
+    {"e": 1} marks a folder that could not be read. Returns None when path itself is unreadable."""
+    try:
+        entries = _fs_entries(path)
+    except OSError:
+        return None
+    out = []
+    for e in entries:
+        try:
+            if not e.is_dir() or (not hidden and _fs_hidden(e)):
+                continue
+        except OSError:
+            continue
+        if budget["left"] <= 0:
+            budget["cut"] = True
+            break
+        budget["left"] -= 1
+        node = {"n": e.name}
+        if levels > 1 and not (_fs_attrs(e) & 0x400):      # 0x400 = junction / link: listed, but not entered (avoids loops)
+            kids = _fs_folders(e.path, levels - 1, hidden, budget)
+            if kids is None:
+                node["e"] = 1
+            else:
+                node["c"] = kids
+        out.append(node)
+    return out
+
+
+def _fs_reply(req, **data):
+    data["req"] = req
+    text = json.dumps(data, separators=(",", ":"))
+    if len(text) > FS_MAX_JSON:
+        text = json.dumps({"req": req, "ok": False, "err": "the answer was too big - open a smaller folder"}, separators=(",", ":"))
+    return text
+
+
+def act_fs(arg):
+    parts = [p.strip() for p in (arg or "").split(":", 4)]      # only the first four colons separate fields: the path keeps its own "C:"
+    if len(parts) != 5:
+        return Result(False, FS_USAGE)
+    op, req, levels_s, hid_s, path = parts
+    op = op.lower()
+    if op not in ("tree", "list") or not req.isalnum() or len(req) > 32 or not levels_s.isdigit() or hid_s not in ("0", "1"):
+        return Result(False, FS_USAGE)
+
+    def fail(msg):
+        return Result(False, "Folder request failed: " + msg, fs=(req, _fs_reply(req, ok=False, err=msg)))
+
+    if not FsState.enabled:
+        return fail("folder browsing is switched off on the PC (see the settings)")
+    if not path or len(path) > 600:
+        return fail("bad folder path")
+    if len(path) == 2 and path[1] == ":":
+        path += "\\"                                         # "C:" -> "C:\"
+    if not os.path.isabs(path):
+        return fail("use a full path such as C:\\Users\\Name")
+    path = os.path.abspath(path)
+    if not os.path.isdir(path):
+        return fail("folder not found: " + path)
+    hidden = hid_s == "1"
+    budget = {"left": FS_MAX_FOLDERS, "cut": False}
+
+    if op == "tree":
+        levels = max(1, min(FS_MAX_LEVELS, int(levels_s)))
+        kids = _fs_folders(path, levels, hidden, budget)
+        if kids is None:
+            return fail("not readable (access denied?): " + path)
+        name = os.path.basename(path.rstrip("\\/")) or path
+        found = FS_MAX_FOLDERS - budget["left"]
+        reply = _fs_reply(req, ok=True, op="tree", path=path, tree={"n": name, "c": kids}, cut=budget["cut"])
+        return Result(True, f"Folder structure of {path}: {found} folder(s), {levels} level(s)" + (" (cut: too many)" if budget["cut"] else ""),
+                      fs=(req, reply))
+
+    try:
+        entries = _fs_entries(path)
+    except OSError:
+        return fail("not readable (access denied?): " + path)
+    folders, files, cut = [], [], False
+    for e in entries:
+        try:
+            if not hidden and _fs_hidden(e):
+                continue
+            if e.is_dir():
+                if len(folders) < FS_MAX_FOLDERS:
+                    folders.append(e.name)
+                else:
+                    cut = True
+            elif len(files) < FS_MAX_FILES:
+                try:
+                    size = e.stat().st_size
+                except OSError:
+                    size = -1
+                files.append([e.name, size])
+            else:
+                cut = True
+        except OSError:
+            continue
+    reply = _fs_reply(req, ok=True, op="list", path=path, folders=folders, files=files, cut=cut)
+    return Result(True, f"Folder contents of {path}: {len(folders)} folder(s), {len(files)} file(s)" + (" (cut: too many)" if cut else ""),
+                  fs=(req, reply))
+
+
 def act_display(arg):
     """Report screen size(s) and monitor count."""
     if arg != "info":
@@ -600,7 +749,7 @@ def act_display(arg):
 
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
 ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "click": act_click, "display": act_display,
-           "select": act_select, "copy": act_copy, "paste": act_paste}
+           "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs}
 
 
 def parse_command(text):
@@ -609,8 +758,8 @@ def parse_command(text):
     name = head.strip().lower()
     if name not in ACTIONS:
         return None
-    if name == "paste":
-        return (name, rest) if sep else None               # the text to paste is kept EXACTLY as sent (case, spaces, newlines)
+    if name in ("paste", "fs"):
+        return (name, rest) if sep else None               # pasted text and folder paths are kept EXACTLY as sent (case, spaces, newlines)
     return name, rest.strip().lower()
 
 
@@ -669,6 +818,7 @@ class App(tk.Tk):
         self.minsize(580, 360)
         self.cfg = load_cfg()
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
+        FsState.enabled = bool(self.cfg.get("allow_fs", True))     # folder browsing from the phone
         self.force_share = False                                    # set by the "Send clipboard now" button
         self.events = queue.Queue()
         self.last_id = 0        # highest message id displayed (de-duplication)
@@ -735,6 +885,10 @@ class App(tk.Tk):
         dclick_b = ttk.Button(bar2, text="Double-click", width=11, command=lambda: self.delayed_click("double"))
         dclick_b.pack(side="left", padx=1)
         Tooltip(dclick_b, "Double-click at the pointer's position, after a 3 second delay")
+        enter_b = ttk.Button(bar2, text="Enter", width=6,
+                             command=lambda: self.delayed_action("enter", "Enter", "click into the window first"))
+        enter_b.pack(side="left", padx=1)
+        Tooltip(enter_b, "Press the Enter key in the window you click into, after a 3 second delay")
 
         # ---- third compact row: text shortcuts + the switch for sharing copied text with the phone ----
         bar3 = ttk.Frame(self)
@@ -773,10 +927,14 @@ class App(tk.Tk):
         ttk.Button(row, text="Copy pairing string", command=self.copy_pairing).pack(side="left")
         self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
         ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting,
-                        text="Run commands from phone (screenshot, volume, mouse, click, select all, copy, paste, display:info)").grid(
+                        text="Run commands from phone (screenshot, volume, mouse, click, enter, select all, copy, paste, display:info)").grid(
             row=3, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+        self.fs_var = tk.BooleanVar(value=FsState.enabled)
+        ttk.Checkbutton(self.settings, variable=self.fs_var, command=self.save_fs_setting,
+                        text="Let the phone browse folders (sends folder and file NAMES only, never file contents)").grid(
+            row=4, column=0, columnspan=2, sticky="w", padx=6, pady=2)
         self.pair_label = ttk.Label(self.settings, text="", foreground="#555", justify="left")
-        self.pair_label.grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
+        self.pair_label.grid(row=5, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
 
         # ---- log ----
         frame = ttk.Frame(self)
@@ -902,6 +1060,13 @@ class App(tk.Tk):
         if self.cfg.get("url"):
             save_cfg(self.cfg)
 
+    def save_fs_setting(self):
+        FsState.enabled = bool(self.fs_var.get())
+        self.cfg["allow_fs"] = FsState.enabled
+        if self.cfg.get("url"):
+            save_cfg(self.cfg)
+        self.log(f"[{datetime.now():%H:%M:%S}] Folder browsing from the phone: {'ON' if FsState.enabled else 'OFF'}\n", "dim")
+
     def regenerate(self):
         if not self.cfg.get("url"):
             return
@@ -947,6 +1112,8 @@ class App(tk.Tk):
             delivery = None
             if res is not None and res.ok and res.file:
                 delivery = self.deliver_to_phone(res)
+            elif res is not None and res.fs:                 # folder answers go back even when they are an error message
+                delivery = self.deliver_fs(res)
         self.events.put(("action", room, (text, source, res, delivery)))
 
     def deliver_to_phone(self, res):
@@ -968,6 +1135,20 @@ class App(tk.Tk):
                  "p_image_b64": base64.b64encode(res.preview).decode("ascii")}, timeout=60)
         except Exception as e:
             hint = " - run supabase/upgrade_screenshots.sql in Supabase first" if "404" in str(e) else ""
+            return "not_sent", f"upload failed ({str(e)[:120]}){hint}"
+        return "sent", ""
+
+    def deliver_fs(self, res):
+        """Hand a folder answer to the phone. Returns (status, note) like deliver_to_phone."""
+        if not self.pairing_string():
+            return "not_sent", "not paired with a phone"
+        if not self.online:
+            return "not_sent", "can't reach the server (offline)"
+        req, body = res.fs
+        try:
+            rpc(self.cfg["url"], self.cfg["key"], "put_fs", {"p_room": self.cfg["room"], "p_req": req, "p_body": body}, timeout=30)
+        except Exception as e:
+            hint = " - run supabase/upgrade_fs.sql in Supabase first" if "404" in str(e) else ""
             return "not_sent", f"upload failed ({str(e)[:120]}){hint}"
         return "sent", ""
 
@@ -1149,6 +1330,8 @@ class App(tk.Tk):
             status, note = delivery
             if status == "sent":
                 self.log("   \u2714 Sent to phone\n", "ok")
+            elif res.fs:
+                self.log(f"   \u26A0 Not sent to phone: {note}.\n", "warn")
             else:
                 self.log(f"   \u26A0 Not sent to phone: {note}. File kept on this PC.\n", "warn")
         self.log("\n")
