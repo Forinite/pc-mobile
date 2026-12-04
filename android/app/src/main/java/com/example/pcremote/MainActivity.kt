@@ -1,6 +1,8 @@
 package com.example.pcremote
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
@@ -9,17 +11,23 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.Editable
+import android.text.InputFilter
 import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.Base64
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
@@ -46,9 +54,11 @@ import kotlin.math.hypot
  * tap the box to place a pointer, then send "move the PC mouse there" (as percentages of the screenshot) or click.
  * Landscape mode hides everything except the screenshot and a slim column of icon buttons; there, touching anywhere
  * summons a see-through floating joystick that drives the pointer, and one icon switches the pointer to a small dot.
+ * Text: a tiny fixed strip shows the text the PC just copied (or text you typed); edit it full screen, copy it to this
+ * phone, or paste it on the PC. Select-all, copy and double-click are one tap each.
  */
 class MainActivity : Activity() {
-    private class Item(val id: Long, val text: String, var received: Boolean = false)
+    private class Item(val id: Long, val text: String, var received: Boolean = false, val shown: String = text)
 
     private val items = mutableListOf<Item>()          // touched on the UI thread only
     private val ui = Handler(Looper.getMainLooper())
@@ -63,6 +73,19 @@ class MainActivity : Activity() {
     private lateinit var moveBtnL: Button                // the same "move" button inside landscape mode
     private lateinit var dotBtnL: Button                 // landscape: big ring pointer <-> small dot pointer
     private var dotPref = false                          // remembered while the app runs; only applied in landscape
+
+    // ---- the small text container: what the PC just copied, or text typed here, ready to paste on the PC ----
+    private lateinit var clipPreview: TextView           // portrait: tiny fixed strip
+    private lateinit var clipChip: TextView              // landscape: tiny one-line chip in the corner of the screenshot
+    private lateinit var shotHolder: FrameLayout         // landscape: holds the screenshot view with the chip on top of it
+    private lateinit var editorOverlay: LinearLayout     // full-screen editor, shown only while editing
+    private lateinit var editorInput: EditText
+    private lateinit var editorCount: TextView
+    private var clipText = ""
+    private var editorOpen = false
+    @Volatile private var lastClipVer = 0L               // version of the PC's copied text that this phone has already seen
+    private val clipBusy = AtomicBoolean(false)
+    private var clipHintShown = false
     private lateinit var portraitRoot: LinearLayout
     private lateinit var landscapeRoot: LinearLayout
     private lateinit var shotParams: LinearLayout.LayoutParams   // where the screenshot box sits in portrait
@@ -90,6 +113,16 @@ class MainActivity : Activity() {
                 thread { try { fetchScreenshot() } finally { shotBusy.set(false) } }
             }
             ui.postDelayed(this, 2000)
+        }
+    }
+
+    // Every second: did the PC copy something new? (a tiny request; the answer is normally empty)
+    private val clipPoller = object : Runnable {
+        override fun run() {
+            if (room.isNotEmpty() && clipBusy.compareAndSet(false, true)) {
+                thread { try { fetchClipboard() } finally { clipBusy.set(false) } }
+            }
+            ui.postDelayed(this, 1000)
         }
     }
 
@@ -130,7 +163,7 @@ class MainActivity : Activity() {
             if (applyPairing(pairInput.text.toString())) {
                 prefs.edit().putString("pairing", pairInput.text.toString().trim()).apply()
                 pairInput.setText("")
-                if (room != before) resetShot()          // a different PC: its screenshots are not this PC's
+                if (room != before) { resetShot(); resetClip() }   // a different PC: its screenshots/text are not this PC's
                 updatePairStatus()
                 pairBox.visibility = View.GONE
             } else toast("That is not a valid pairing string.")
@@ -167,6 +200,38 @@ class MainActivity : Activity() {
         }
         root.addView(quick)
 
+        // ---- text row, one slim line: [^A][^C][x2] [tiny preview of the copied text] [edit][Copy][Paste] ----
+        fun tiny(t: String, description: String, widthDp: Int, onClick: () -> Unit) = Button(this).apply {
+            text = t; textSize = 11f; isAllCaps = false; contentDescription = description
+            minWidth = 0; minHeight = 0; minimumWidth = 0; minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            setOnClickListener { onClick() }
+        }.let { b -> b to LinearLayout.LayoutParams(dp(widthDp), dp(36)) }
+        val clipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        for ((b, lp) in listOf(
+            tiny("^A", "Select all on the PC (Ctrl+A)", 34) { pcAction("select:all", "Select all sent") },
+            tiny("^C", "Copy on the PC (Ctrl+C); the copied text appears here", 34) { pcAction("copy", "Copy sent") },
+            tiny("×2", "Double-click", 34) { pcAction("click:double", "Double-click sent") },
+        )) clipRow.addView(b, lp)
+        clipPreview = TextView(this).apply {
+            textSize = CLIP_PREVIEW_SP                       // deliberately tiny so it barely takes any room
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            hint = "Copied or typed text shows here"
+            setHintTextColor(Color.GRAY)
+            setTextColor(Color.DKGRAY)
+            background = GradientDrawable().apply { setColor(Color.rgb(238, 238, 238)); cornerRadius = dp(6).toFloat() }
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setOnClickListener { openEditor() }              // tapping the text also opens the editor
+        }
+        clipRow.addView(clipPreview, LinearLayout.LayoutParams(0, dp(36), 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
+        for ((b, lp) in listOf(
+            tiny("✎", "Edit the text full screen", 34) { openEditor() },
+            tiny("Copy", "Copy this text to the phone clipboard", 42) { copyToPhone() },
+            tiny("Paste", "Paste this text on the PC", 46) { pasteOnPc(clipText) },
+        )) clipRow.addView(b, lp)
+        root.addView(clipRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(2) })
+
         // ---- message box ----
         val sendRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         input = EditText(this).apply {
@@ -190,9 +255,9 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-        fun iconButton(glyph: String, description: String, onClick: () -> Unit) = Button(this).apply {
+        fun iconButton(glyph: String, description: String, textSz: Float = 18f, onClick: () -> Unit) = Button(this).apply {
             text = glyph
-            textSize = 18f
+            textSize = textSz
             contentDescription = description
             isAllCaps = false
             minWidth = 0; minHeight = 0; minimumWidth = 0; minimumHeight = 0
@@ -208,22 +273,80 @@ class MainActivity : Activity() {
         column.addView(iconButton("R", "Right-click") { clickMouse("right") }, iconSize())
         dotBtnL = iconButton("○", "Switch the pointer between the big ring and a small dot") { toggleDot() }
         column.addView(dotBtnL, iconSize())
+        // the screenshot view is placed in shotHolder when landscape starts; the tiny text chip floats over its top-left corner
+        shotHolder = FrameLayout(this)
+        landscapeRoot.addView(shotHolder, LinearLayout.LayoutParams(0, match, 1f))
+        clipChip = TextView(this).apply {
+            textSize = CLIP_PREVIEW_SP
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(220)
+            setTextColor(Color.WHITE)
+            alpha = 0.8f
+            background = GradientDrawable().apply { setColor(Color.argb(170, 0, 0, 0)); cornerRadius = dp(6).toFloat() }
+            setPadding(dp(6), dp(1), dp(6), dp(1))
+            visibility = View.GONE
+            setOnClickListener { openEditor() }
+        }
+        shotHolder.addView(clipChip, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START).apply { setMargins(dp(6), dp(6), 0, 0) })
         landscapeRoot.addView(column, LinearLayout.LayoutParams(wrap, match))
+
+        // second column: the text tools (same six-button height as the first, so nothing gets taller)
+        val column2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+        column2.addView(iconButton("×2", "Double-click", 14f) { pcAction("click:double", "Double-click sent") }, iconSize())
+        column2.addView(iconButton("^A", "Select all on the PC (Ctrl+A)", 14f) { pcAction("select:all", "Select all sent") }, iconSize())
+        column2.addView(iconButton("^C", "Copy on the PC (Ctrl+C)", 14f) { pcAction("copy", "Copy sent") }, iconSize())
+        column2.addView(iconButton("✎", "Edit the text full screen", 16f) { openEditor() }, iconSize())
+        column2.addView(iconButton("Copy", "Copy this text to the phone clipboard", 11f) { copyToPhone() }, iconSize())
+        column2.addView(iconButton("Paste", "Paste this text on the PC", 11f) { pasteOnPc(clipText) }, iconSize())
+        landscapeRoot.addView(column2, LinearLayout.LayoutParams(wrap, match))
 
         val container = FrameLayout(this)
         container.addView(portraitRoot, FrameLayout.LayoutParams(match, match))
         container.addView(landscapeRoot, FrameLayout.LayoutParams(match, match))
+
+        // ---- full-screen text editor: hidden until you tap edit; covers everything so the whole text is visible ----
+        editorOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            isClickable = true                               // swallow touches so nothing underneath reacts
+            visibility = View.GONE
+        }
+        val editorBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        editorBar.addView(smallButton("Done") { closeEditor() })
+        editorBar.addView(smallButton("Clear") { editorInput.setText("") })
+        editorCount = label("", 12f).apply { gravity = Gravity.CENTER }
+        editorBar.addView(editorCount, LinearLayout.LayoutParams(0, wrap, 1f))
+        editorBar.addView(smallButton("Paste on PC") { if (pasteOnPc(editorInput.text.toString())) closeEditor() })
+        editorOverlay.addView(editorBar, LinearLayout.LayoutParams(match, wrap))
+        editorInput = EditText(this).apply {
+            gravity = Gravity.TOP or Gravity.START
+            textSize = 16f
+            hint = "Type or paste the text here"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI    // in landscape, don't let the keyboard take over the whole screen
+            filters = arrayOf<InputFilter>(InputFilter.LengthFilter(MAX_BODY))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) { editorCount.text = "${s?.length ?: 0} / $MAX_PASTE" }
+            })
+        }
+        editorOverlay.addView(editorInput, LinearLayout.LayoutParams(match, 0, 1f))
+        container.addView(editorOverlay, FrameLayout.LayoutParams(match, match))
         setContentView(container)
 
         prefs.getString("pairing", "")?.let { applyPairing(it) }
         updatePairStatus()
         if (room.isEmpty()) pairBox.visibility = View.VISIBLE   // first run: show the pairing form
         loadCachedShot()
+        refreshClipViews()
         render()
     }
 
-    override fun onResume() { super.onResume(); ui.post(poller) }
-    override fun onPause() { super.onPause(); ui.removeCallbacks(poller) }
+    override fun onResume() { super.onResume(); ui.post(poller); ui.post(clipPoller) }
+    override fun onPause() { super.onPause(); ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller) }
 
     /** Which build is installed, so you can tell at a glance whether an update really went in. */
     @Suppress("DEPRECATION")
@@ -351,7 +474,7 @@ class MainActivity : Activity() {
         }
         landscapeMode = true
         (shotView.parent as? ViewGroup)?.removeView(shotView)
-        landscapeRoot.addView(shotView, 0, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        shotHolder.addView(shotView, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))   // index 0: the text chip stays on top
         shotView.joystickEnabled = true                  // touches now drive the floating joystick
         shotView.compactPointer = dotPref
         portraitRoot.visibility = View.GONE
@@ -365,7 +488,7 @@ class MainActivity : Activity() {
         landscapeMode = false
         shotView.joystickEnabled = false                 // portrait goes back to tap-to-place
         shotView.compactPointer = false
-        landscapeRoot.removeView(shotView)
+        shotHolder.removeView(shotView)
         portraitRoot.addView(shotView, shotIndex, shotParams)
         if (shotView.pointerX >= 0f) updatePointerInfo(shotView.pointerX, shotView.pointerY)   // pointer may have moved
         landscapeRoot.visibility = View.GONE
@@ -397,33 +520,124 @@ class MainActivity : Activity() {
     // The system can bring the bars back (keyboard, dialogs, swipe); hide them again when we regain focus.
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && landscapeMode) hideSystemBars()
+        if (hasFocus && landscapeMode && !editorOpen) hideSystemBars()
     }
 
     // Back leaves landscape mode first instead of closing the app.
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (landscapeMode) exitLandscape() else super.onBackPressed()
+        if (editorOpen) closeEditor() else if (landscapeMode) exitLandscape() else super.onBackPressed()
+    }
+
+    // ---------------- text: the small container, paste on PC, select all, copy ----------------
+
+    /** One line, whitespace collapsed, shortened: what the tiny preview shows. */
+    private fun previewOf(text: String, max: Int): String {
+        val flat = text.take(max * 4).trim().replace(Regex("\\s+"), " ")
+        return if (flat.length <= max && text.length <= max * 4) flat else flat.take(max - 1) + "…"
+    }
+
+    private fun refreshClipViews() {
+        clipPreview.text = previewOf(clipText, 160)
+        clipChip.text = previewOf(clipText, 70)
+        clipChip.visibility = if (clipText.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun setClipText(t: String) { clipText = t; refreshClipViews() }
+
+    private fun resetClip() { lastClipVer = 0L; setClipText("") }
+
+    /** A plain text command the PC understands (^A, ^C, double-click). In landscape nothing else is visible, so confirm briefly. */
+    private fun pcAction(command: String, done: String) {
+        send(command, false) { if (landscapeMode) toastShort(done) }
+    }
+
+    /** Paste on the PC: sent as the ordinary message "paste:<text>", exactly as typed (case, spaces, new lines). */
+    private fun pasteOnPc(text: String): Boolean {
+        if (text.isEmpty()) { toast("There is no text to paste. Tap ✎ to type some."); return false }
+        if (text.length > MAX_PASTE) { toast("That text is too long to paste (max $MAX_PASTE characters)."); return false }
+        if (room.isEmpty()) { toast("Pair with the PC first."); return false }
+        setClipText(text)
+        send("paste:$text", false, label = "paste (${text.length} characters): " + previewOf(text, 40)) { toastShort("Paste sent") }
+        return true
+    }
+
+    private fun copyToPhone() {
+        if (clipText.isEmpty()) { toast("There is no text to copy."); return }
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("PC Remote", clipText))
+        toastShort("Copied to this phone")
+    }
+
+    private fun openEditor() {
+        if (editorOpen) return
+        editorOpen = true
+        if (landscapeMode) showSystemBars()                  // so the keyboard can shrink the editor instead of covering it
+        editorInput.setText(clipText)
+        editorInput.setSelection(editorInput.text.length)
+        editorOverlay.visibility = View.VISIBLE
+        editorInput.requestFocus()
+        editorInput.post {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(editorInput, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun closeEditor() {
+        if (!editorOpen) return
+        setClipText(editorInput.text.toString())             // keep what you edited
+        editorOpen = false
+        editorOverlay.visibility = View.GONE
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(editorInput.windowToken, 0)
+        if (landscapeMode) hideSystemBars()
+    }
+
+    /** Background thread: has the PC copied something new since the version we last saw? */
+    private fun fetchClipboard() {
+        val r = room
+        if (r.isEmpty()) return
+        try {
+            val rows = JSONArray(rpc("fetch_clipboard", JSONObject().put("p_room", r).put("p_after", lastClipVer)))
+            if (rows.length() == 0) return
+            val row = rows.getJSONObject(0)
+            val ver = row.getLong("ver")
+            val body = row.getString("body")
+            runOnUiThread {
+                if (r != room) return@runOnUiThread
+                lastClipVer = ver
+                // While you are editing, a new PC copy is ignored so it can never wipe out what you are typing.
+                if (!editorOpen) setClipText(body)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "clipboard fetch failed: ${e.message}")
+            if (e.message?.contains("HTTP 404") == true && !clipHintShown) {
+                clipHintShown = true
+                runOnUiThread { toast("Copied-text sync needs supabase/upgrade_clipboard.sql (run it once in Supabase).") }
+            }
+        }
     }
 
     // ---------------- messages ----------------
 
-    private fun send(text: String, clearOnSuccess: Boolean, onSuccess: (() -> Unit)? = null) {
+    private fun send(text: String, clearOnSuccess: Boolean, label: String? = null, onSuccess: (() -> Unit)? = null) {
         if (text.isBlank()) { toast("Type something first."); return }
+        if (text.length > MAX_BODY) { toast("That is too long (max $MAX_BODY characters)."); return }
         if (room.isEmpty()) { toast("Pair with the PC first."); return }
         val r = room
         thread {
             try {
                 val id = rpc("send_message", JSONObject().put("p_room", r).put("p_body", text)).trim().toLong()
                 runOnUiThread {
-                    items.add(0, Item(id, text))
+                    items.add(0, Item(id, text, shown = label ?: text))
                     if (clearOnSuccess) input.setText("")
                     render()
                     onSuccess?.invoke()
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "send failed", e)
-                runOnUiThread { toast("Send failed: ${e.message}") }   // message stays in the box so you can retry
+                val oldLimit = e.message?.contains("HTTP 400") == true && text.length > 1000   // the 1000-character limit of the old database
+                runOnUiThread {
+                    toast(if (oldLimit) "Texts over 1000 characters need supabase/upgrade_clipboard.sql (run it once in Supabase)."
+                          else "Send failed: ${e.message}")                  // message stays in the box so you can retry
+                }
             }
         }
     }
@@ -443,7 +657,7 @@ class MainActivity : Activity() {
 
     private fun render() {
         logView.text = if (items.isEmpty()) "Nothing sent yet." else items.take(30).joinToString("\n\n") {
-            (if (it.received) "✔✔ Received by PC" else "✔ Sent, waiting for PC") + "  #${it.id}\n" + it.text
+            (if (it.received) "✔✔ Received by PC" else "✔ Sent, waiting for PC") + "  #${it.id}\n" + it.shown
         }
     }
 
@@ -475,6 +689,9 @@ class MainActivity : Activity() {
     private companion object {
         const val TAG = "PCRemote"
         const val SHOT_FILE = "last_screenshot.png"
+        const val MAX_BODY = 20000                        // longest message; must match supabase/setup.sql
+        const val MAX_PASTE = MAX_BODY - 6                // minus the "paste:" prefix
+        const val CLIP_PREVIEW_SP = 8f                    // font size of the tiny text preview (sp)
     }
 
     /**

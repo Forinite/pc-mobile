@@ -2,7 +2,8 @@
 
 Phone sends text → Supabase → PC app displays it and acknowledges → phone shows "Received by PC".
 The PC app never runs message text as a command. The only things that can happen are a fixed list of actions
-(`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `click`, `display:info`), and only when the **entire** message is exactly one of them.
+(`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `click[:right|middle|double]`, `select:all`, `copy`, `paste:<text>`, `display:info`),
+and only when the **entire** message is exactly one of them. `paste:` text is only ever placed on the clipboard and pasted with Ctrl+V; it is never run as a command.
 
 ## 1. Supabase (2 minutes)
 Create a project, open **SQL Editor**, run `supabase/setup.sql`. Then copy the **Project URL** and the
@@ -51,7 +52,29 @@ The screenshot box is fixed in the middle and never scrolls away. Take a screens
 With no screenshot yet, tapping the box asks you to take one first. The last screenshot is remembered on the phone.
 
 ## Upgrading an existing setup
-Run `supabase/upgrade_screenshots.sql` once in the Supabase SQL editor (new installs: `setup.sql` already includes it). Then rebuild/reinstall both apps.
+Run these once in the Supabase SQL editor (new installs: `setup.sql` already includes both), then rebuild/reinstall both apps:
+- `supabase/upgrade_screenshots.sql` (screenshots to the phone)
+- `supabase/upgrade_clipboard.sql` (copied-text sync, and messages up to 20,000 characters instead of 1,000 so long text can be pasted)
+
+Both are safe to run again. Without the clipboard one, everything else keeps working; short pastes work, long ones are refused with a message saying what to run.
+
+## Text: paste, select all, copy
+**Commands** (the PC runs a message only if the whole message is exactly one of these; anything else is just displayed):
+`select:all` (Ctrl+A), `copy` (Ctrl+C), `paste:<text>` (puts the text on the PC clipboard and presses Ctrl+V), plus the existing `click:double`.
+They act on **whichever window has focus on the PC**, so put the pointer on the right window and click first. `paste` keeps the text exactly as sent (capitals, spaces, new lines).
+
+**Phone, portrait:** one slim row under the quick buttons: `^A` select all · `^C` copy · `×2` double-click · **[tiny text strip]** · `✎` edit · `Copy` · `Paste`.
+**Phone, landscape:** a second icon column with the same tools, and a one-line chip (tiny font, top-left corner of the screenshot) showing the text. Tap the chip or the strip to edit.
+- The strip shows the text the PC last copied (truncated, 8 sp font), updated about every second. Copying on the PC with Ctrl+C anywhere, or tapping `^C` on the phone, both end up here.
+- `✎` opens a full-screen editor so you can read and change all of it; **Done** goes back to the tiny strip. The editor also has **Paste on PC**. To paste text you typed yourself, tap `✎`, type, then **Paste on PC**.
+- `Copy` puts the text on the phone's own clipboard. `Paste` pastes the text on the PC (it uses exactly the same `paste:` message as everything else).
+- While the editor is open, text the PC copies is ignored so it can never replace what you are typing.
+- Texts over 20,000 characters are not shared or pasted.
+
+**PC:** a "Select all" and "Copy" button (3-second delay so you can click into the target window first), a "Double-click" button, and the **Share copied text with phone** checkbox.
+
+**Privacy of copied text:** while the checkbox is on, every text you copy on the PC is uploaded to your Supabase project (only the latest copy is kept, overwritten each time) and anyone holding the pairing string could read it. Text copied before the app started is not shared. Copies marked private by their program (password managers do this) are skipped, but not every program marks them: **turn the checkbox off when handling passwords or anything sensitive.**
+Pasting replaces the PC's clipboard with the pasted text (the previous clipboard content is not restored).
 
 ## Landscape mode (phone)
 The **Landscape** button turns the phone sideways, goes full screen and hides everything except the screenshot (drawn as large as it fits, with its true shape) and a slim icon column:
@@ -69,8 +92,8 @@ It is only applied in landscape mode (portrait always shows the big pointer) and
 Feel and sizes are constants at the bottom of `ScreenshotView` in `MainActivity.kt` (`MAX_SPEED_DP_PER_S`, `DEAD_ZONE`, `HOLD_MS`, `STICK_RADIUS_DP`, `DOT_*_DP`).
 
 ## Which version am I running?
-- PC: the window title and the first line of the log show `v0.5 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
-- Phone: "Version 0.5.N" under the title.
+- PC: the window title and the first line of the log show `v0.6 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
+- Phone: "Version 0.6.N" under the title.
 
 ## Updating the phone app without uninstalling
 Android only installs an APK over an existing app if it is signed with the **same key** and has a **higher versionCode**. The build now does both: it signs with the fixed key in `android/keystore/pcremote.jks` and sets versionCode from the GitHub run number.

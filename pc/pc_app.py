@@ -34,10 +34,11 @@ SHOT_DIR = os.path.join(CFG_DIR, "screenshots")
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no look-alike characters
 POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
+MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.5"
+APP_VERSION = "0.6"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = "screenshot, volume, mouse move, click, right-click, display info"
+FEATURES = "screenshot, volume, mouse move, click, right/double-click, select all, copy, paste, copied-text sharing, display info"
 
 
 # ======================================================================================
@@ -121,6 +122,31 @@ if IS_WIN:
     _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
     _user32.SetCursorPos.restype = wintypes.BOOL
     _user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _user32.OpenClipboard.argtypes = [wintypes.HWND]
+    _user32.OpenClipboard.restype = wintypes.BOOL
+    _user32.CloseClipboard.argtypes = []
+    _user32.CloseClipboard.restype = wintypes.BOOL
+    _user32.EmptyClipboard.argtypes = []
+    _user32.EmptyClipboard.restype = wintypes.BOOL
+    _user32.GetClipboardData.argtypes = [wintypes.UINT]
+    _user32.GetClipboardData.restype = wintypes.HANDLE
+    _user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    _user32.SetClipboardData.restype = wintypes.HANDLE
+    _user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    _user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    _user32.GetClipboardSequenceNumber.argtypes = []
+    _user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    _user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    _user32.RegisterClipboardFormatW.restype = wintypes.UINT
+    _kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    _kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    _kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalLock.restype = ctypes.c_void_p
+    _kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalUnlock.restype = wintypes.BOOL
+    _kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalFree.restype = wintypes.HGLOBAL
     _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     _gdi32.CreateCompatibleDC.restype = wintypes.HDC
     _gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
@@ -397,6 +423,161 @@ def act_click(arg):
     return Result(True, ("Double-clicked" if arg == "double" else f"{button.capitalize()}-clicked") + where)
 
 
+# ======================================================================================
+# Text on the PC: select all, copy, paste, and the clipboard behind them. Windows only (ctypes, no packages).
+# ======================================================================================
+CF_UNICODETEXT = 13
+VK_CONTROL = 0x11
+
+
+class ClipState:
+    """Shared by the paste action and the clipboard-sharing thread.
+
+    known = the text the phone already has. A paste from the phone sets it FIRST, so the clipboard change that the
+    paste itself causes is not echoed back to the phone (which would overwrite what the user was editing there).
+    """
+    lock = threading.Lock()
+    known = None
+    owner = None      # window handle that owns clipboard data we set (Windows wants a real window for that)
+
+
+def norm_text(text):
+    """Line endings the way the phone shows them: a plain newline."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def shorten(text, n=50):
+    """One line, whitespace collapsed, cut to n characters - for the log."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= n else flat[:n - 1] + "\u2026"
+
+
+def clipboard_sequence():
+    """Number that changes every time ANY program changes the clipboard. Cheap to poll."""
+    return int(_user32.GetClipboardSequenceNumber()) if IS_WIN else 0
+
+
+def _open_clipboard(owner=None):
+    for _ in range(15):                     # another program may be holding it for a moment
+        if _user32.OpenClipboard(owner):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def clipboard_get_text():
+    """The text on the clipboard, or None if it holds no text (image, files, empty) or cannot be read right now."""
+    if not _open_clipboard():
+        return None
+    try:
+        if not _user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return None
+        handle = _user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = _kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            _kernel32.GlobalUnlock(handle)
+    finally:
+        _user32.CloseClipboard()
+
+
+def clipboard_is_private():
+    """True if the program that copied asked not to be monitored (password managers do this). We then share nothing."""
+    fmt = _user32.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+    return bool(fmt and _user32.IsClipboardFormatAvailable(fmt))
+
+
+def clipboard_set_text(text):
+    data = (norm_text(text).replace("\n", "\r\n") + "\0").encode("utf-16-le")      # Windows wants CRLF + a terminator
+    if not _open_clipboard(ClipState.owner):
+        raise RuntimeError("the clipboard is busy (another program is using it)")
+    try:
+        _user32.EmptyClipboard()
+        handle = _kernel32.GlobalAlloc(0x0002, len(data))                          # GMEM_MOVEABLE
+        if not handle:
+            raise RuntimeError("out of memory")
+        ptr = _kernel32.GlobalLock(handle)
+        if not ptr:
+            _kernel32.GlobalFree(handle)
+            raise RuntimeError("could not lock clipboard memory")
+        ctypes.memmove(ptr, data, len(data))
+        _kernel32.GlobalUnlock(handle)
+        if not _user32.SetClipboardData(CF_UNICODETEXT, handle):
+            _kernel32.GlobalFree(handle)
+            raise RuntimeError("Windows refused to set the clipboard")
+        # success: the system now owns the memory, so it must not be freed here
+    finally:
+        _user32.CloseClipboard()
+
+
+def _key_combo(modifier, key):
+    """Press modifier+key (e.g. Ctrl+C) and always release the modifier, even if something goes wrong."""
+    _user32.keybd_event(modifier, 0, 0, 0)
+    try:
+        time.sleep(0.01)
+        _user32.keybd_event(key, 0, 0, 0)
+        time.sleep(0.01)
+        _user32.keybd_event(key, 0, 2, 0)                  # KEYEVENTF_KEYUP
+        time.sleep(0.01)
+    finally:
+        _user32.keybd_event(modifier, 0, 2, 0)
+
+
+def act_select(arg):
+    """select:all -> Ctrl+A in whichever window has focus on the PC."""
+    if arg != "all":
+        return Result(False, "usage: select:all")
+    if not IS_WIN:
+        return Result(False, "select all is only supported on Windows")
+    _key_combo(VK_CONTROL, ord("A"))
+    return Result(True, "Select all sent (Ctrl+A) to the focused window")
+
+
+def act_copy(arg):
+    """copy -> Ctrl+C in the focused window, then report whether the clipboard really changed."""
+    if arg:
+        return Result(False, "usage: copy")
+    if not IS_WIN:
+        return Result(False, "copy is only supported on Windows")
+    before = clipboard_sequence()
+    _key_combo(VK_CONTROL, ord("C"))
+    for _ in range(20):                                    # give the program up to ~0.8 s to fill the clipboard
+        time.sleep(0.04)
+        if clipboard_sequence() != before:
+            break
+    else:
+        return Result(False, "Ctrl+C sent, but the clipboard did not change (nothing selected, or the program ignored it)")
+    text = clipboard_get_text()
+    if text is None:
+        return Result(True, "Copied (the selection is not text, so there is nothing to show on the phone)")
+    return Result(True, f"Copied {len(text)} characters: {shorten(text, 40)}")
+
+
+def act_paste(arg):
+    """paste:<text> -> put the text on the clipboard and press Ctrl+V in the focused window.
+
+    The text is used exactly as sent (case, spaces, newlines). It is only ever placed on the clipboard; it is never
+    run, evaluated or typed into a shell by this program.
+    """
+    if not IS_WIN:
+        return Result(False, "paste is only supported on Windows")
+    if not arg:
+        return Result(False, "nothing to paste")
+    if len(arg) > MAX_TEXT:
+        return Result(False, f"text is too long ({len(arg)} characters, max {MAX_TEXT})")
+    with ClipState.lock:
+        ClipState.known = norm_text(arg)                   # BEFORE touching the clipboard: see ClipState
+    clipboard_set_text(arg)
+    time.sleep(0.1)                                        # let the clipboard settle before the program reads it
+    _key_combo(VK_CONTROL, ord("V"))
+    return Result(True, f"Pasted {len(arg)} characters (Ctrl+V) into the focused window")
+
+
 def act_display(arg):
     """Report screen size(s) and monitor count."""
     if arg != "info":
@@ -411,15 +592,19 @@ def act_display(arg):
 
 
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
-ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "click": act_click, "display": act_display}
+ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "click": act_click, "display": act_display,
+           "select": act_select, "copy": act_copy, "paste": act_paste}
 
 
 def parse_command(text):
     """Return (name, arg) if the WHOLE message is exactly a known command, else None."""
-    t = (text or "").strip().lower()
-    name, _, arg = t.partition(":")
-    name, arg = name.strip(), arg.strip()
-    return (name, arg) if name in ACTIONS else None
+    head, sep, rest = (text or "").partition(":")
+    name = head.strip().lower()
+    if name not in ACTIONS:
+        return None
+    if name == "paste":
+        return (name, rest) if sep else None               # the text to paste is kept EXACTLY as sent (case, spaces, newlines)
+    return name, rest.strip().lower()
 
 
 def execute(text):
@@ -432,6 +617,14 @@ def execute(text):
         return ACTIONS[name](arg)
     except Exception as e:   # never let an action crash the app
         return Result(False, f"{name} failed: {e}")
+
+
+def log_label(text):
+    """What to show in the log for a message: pasted text is shortened (it can be thousands of characters)."""
+    cmd = parse_command(text)
+    if cmd and cmd[0] == "paste":
+        return f"paste: {shorten(cmd[1], 60)}  ({len(cmd[1])} characters)"
+    return text
 
 
 # ======================================================================================
@@ -468,6 +661,7 @@ class App(tk.Tk):
         self.geometry("680x520")
         self.minsize(580, 360)
         self.cfg = load_cfg()
+        self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
         self.events = queue.Queue()
         self.last_id = 0        # highest message id displayed (de-duplication)
         self.acked_id = 0       # highest id acknowledged to the server
@@ -479,6 +673,7 @@ class App(tk.Tk):
         self.click_block_until = 0.0          # see delayed_click
         self.click_pending = False
         threading.Thread(target=self._action_loop, daemon=True).start()
+        threading.Thread(target=self._clipboard_loop, daemon=True).start()
 
         style = ttk.Style(self)
         style.configure("Icon.TButton", font=("Segoe UI Emoji", 12), padding=(2, 1))
@@ -529,8 +724,27 @@ class App(tk.Tk):
         rclick_b = ttk.Button(bar2, text="Right-click", width=10, command=lambda: self.delayed_click("right"))
         rclick_b.pack(side="left", padx=1)
         Tooltip(rclick_b, "Right-click at the pointer's position, after a 3 second delay")
-        self.countdown = ttk.Label(bar2, text="", foreground="#b60")
-        self.countdown.pack(side="left", padx=8)
+        dclick_b = ttk.Button(bar2, text="Double-click", width=11, command=lambda: self.delayed_click("double"))
+        dclick_b.pack(side="left", padx=1)
+        Tooltip(dclick_b, "Double-click at the pointer's position, after a 3 second delay")
+
+        # ---- third compact row: text shortcuts + the switch for sharing copied text with the phone ----
+        bar3 = ttk.Frame(self)
+        bar3.pack(fill="x", padx=8, pady=(0, 4))
+        sel_b = ttk.Button(bar3, text="Select all", width=9,
+                           command=lambda: self.delayed_action("select:all", "Select all (Ctrl+A)", "click into the window first"))
+        sel_b.pack(side="left", padx=(2, 1))
+        Tooltip(sel_b, "Ctrl+A in the window you click into, after a 3 second delay")
+        copy_b = ttk.Button(bar3, text="Copy", width=6,
+                            command=lambda: self.delayed_action("copy", "Copy (Ctrl+C)", "click into the window first"))
+        copy_b.pack(side="left", padx=1)
+        Tooltip(copy_b, "Ctrl+C in the window you click into, after a 3 second delay")
+        self.share_var = tk.BooleanVar(value=self.share_clip)
+        share_cb = ttk.Checkbutton(bar3, text="Share copied text with phone", variable=self.share_var, command=self.on_share_toggle)
+        share_cb.pack(side="left", padx=10)
+        Tooltip(share_cb, "Text you copy on this PC is sent to the phone (not text from password managers)")
+        self.countdown = ttk.Label(bar3, text="", foreground="#b60")
+        self.countdown.pack(side="right", padx=4)
 
         # ---- connection settings (hidden once configured, to save space) ----
         self.settings = ttk.LabelFrame(self, text="Connection")
@@ -548,7 +762,7 @@ class App(tk.Tk):
         ttk.Button(row, text="Copy pairing string", command=self.copy_pairing).pack(side="left")
         self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
         ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting,
-                        text="Run commands from phone (screenshot, volume, mouse, click, display:info)").grid(
+                        text="Run commands from phone (screenshot, volume, mouse, click, select all, copy, paste, display:info)").grid(
             row=3, column=0, columnspan=2, sticky="w", padx=6, pady=2)
         self.pair_label = ttk.Label(self.settings, text="", foreground="#555", justify="left")
         self.pair_label.grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
@@ -567,10 +781,13 @@ class App(tk.Tk):
         self.text.tag_configure("err", foreground="#c00")
         self.text.tag_configure("dim", foreground="#888")
 
-        self.log(f"PC Remote MVP v{APP_VERSION} (build {BUILD})\nFeatures: {FEATURES}\n\n", "dim")
+        self.log(f"PC Remote MVP v{APP_VERSION} (build {BUILD})\nFeatures: {FEATURES}\n", "dim")
+        self.log(f"Copied-text sharing with the phone: {'ON' if self.share_clip else 'OFF'} (checkbox under the toolbar)\n\n", "dim")
         self.refresh_pairing_label()
         if not self.pairing_string():
             self.toggle_settings()          # first run: show the setup form
+        if IS_WIN:
+            ClipState.owner = self.winfo_id()      # a real window must own clipboard data that we set
         self.after(200, self.drain)
         self.after(POLL_MS, self.tick)
 
@@ -598,16 +815,20 @@ class App(tk.Tk):
         delayed.) If the pointer is still over the button, the click would press it again and loop forever, so
         presses are ignored while a countdown runs and for 2 seconds after the click fires.
         """
+        names = {"left": "Click", "right": "Right-click", "double": "Double-click"}
+        self.delayed_action("click" if kind == "left" else f"click:{kind}", names[kind], "move the pointer to the target")
+
+    def delayed_action(self, command, name, hint):
+        """Run any command after the 3 second countdown (so keyboard shortcuts reach the window you clicked into)."""
         if self.click_pending or time.time() < self.click_block_until:
             return
         self.click_pending = True
-        name = "Click" if kind == "left" else "Right-click"
-        self._countdown(self.CLICK_DELAY_S, "click" if kind == "left" else f"click:{kind}", name)
+        self._countdown(self.CLICK_DELAY_S, command, name, hint)
 
-    def _countdown(self, n, command, name):
+    def _countdown(self, n, command, name, hint):
         if n > 0:
-            self.countdown.config(text=f"{name} in {n}...  move the pointer to the target")
-            self.after(1000, self._countdown, n - 1, command, name)
+            self.countdown.config(text=f"{name} in {n}...  {hint}")
+            self.after(1000, self._countdown, n - 1, command, name, hint)
             return
         self.countdown.config(text="")
         self.click_pending = False
@@ -739,6 +960,78 @@ class App(tk.Tk):
             return "not_sent", f"upload failed ({str(e)[:120]}){hint}"
         return "sent", ""
 
+    # ---- copied text -> phone ----
+    def on_share_toggle(self):
+        self.share_clip = bool(self.share_var.get())
+        self.cfg["share_clip"] = self.share_clip
+        if self.cfg.get("url"):
+            save_cfg(self.cfg)
+        self.log(f"[{datetime.now():%H:%M:%S}] Sharing copied text with the phone: {'ON' if self.share_clip else 'OFF'}\n", "dim")
+
+    def _clipboard_loop(self):
+        """Watch the Windows clipboard. When text is copied (Ctrl+C anywhere, or the phone's Copy button), send it to the phone.
+
+        Only copies made AFTER the app started are shared. If the server is unreachable the newest copy is kept and
+        sent as soon as it is back. Nothing is sent while sharing is switched off.
+        """
+        if not IS_WIN:
+            return
+        last_seq = clipboard_sequence()
+        dirty = False
+        while True:
+            time.sleep(0.3)
+            try:
+                seq = clipboard_sequence()
+                if seq != last_seq:
+                    last_seq, dirty = seq, True
+                if not dirty:
+                    continue
+                if not self.share_clip:
+                    dirty = False
+                    continue
+                if not (self.online and self.pairing_string()):
+                    continue                                   # try again when connected
+                dirty = False
+                self._share_clipboard()
+            except Exception as e:                             # never let this thread die
+                dirty = False
+                self.events.put(("clip_note", self.cfg.get("room"), f"Clipboard sharing problem: {e}"))
+
+    def _share_clipboard(self):
+        room, url, key = self.cfg.get("room"), self.cfg.get("url"), self.cfg.get("key")
+        if clipboard_is_private():
+            self.events.put(("clip_note", room, "Copied text was marked private by its program (e.g. a password manager): not shared"))
+            return
+        text = clipboard_get_text()
+        if text is None:
+            return                                             # an image / files / nothing readable: nothing to show
+        text = norm_text(text)
+        if not text.strip():
+            return
+        if len(text) > MAX_TEXT:
+            self.events.put(("clip_note", room, f"Copied text is too long to share ({len(text)} characters, max {MAX_TEXT})"))
+            return
+        with ClipState.lock:
+            if text == ClipState.known:
+                return                                         # the phone already has exactly this text
+            ClipState.known = text
+        try:
+            rpc(url, key, "put_clipboard", {"p_room": room, "p_body": text})
+        except Exception as e:
+            with ClipState.lock:
+                ClipState.known = None
+            hint = " - run supabase/upgrade_clipboard.sql in Supabase first" if "404" in str(e) else ""
+            self.events.put(("clip_note", room, f"Could not share copied text ({str(e)[:100]}){hint}"))
+            return
+        self.events.put(("clip_ok", room, text))
+
+    def show_clip_event(self, kind, data):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        if kind == "clip_ok":
+            self.log(f"[{stamp}] \U0001F4CB Copied text sent to phone ({len(data)} characters): {shorten(data, 30)}\n\n", "dim")
+        else:
+            self.log(f"[{stamp}] \u26A0 {data}\n\n", "warn")
+
     # ---- polling (every 2 s, in a background thread so the window never freezes) ----
     def tick(self):
         if self.pairing_string() and not self.busy:
@@ -766,6 +1059,10 @@ class App(tk.Tk):
                 if kind == "action":
                     self.show_action_result(*data)
                     continue
+                if kind in ("clip_ok", "clip_note"):
+                    if room == self.cfg.get("room"):
+                        self.show_clip_event(kind, data)
+                    continue
                 if room != self.cfg.get("room"):
                     continue                                       # result from an old code
                 if kind == "err":
@@ -788,7 +1085,7 @@ class App(tk.Tk):
                 continue                                           # never show a message twice
             self.last_id = m["id"]
             self.log(f"[{local_time(m['created_at'])}] #{m['id']}\n", "head")
-            self.log(f"{m['body']}\n")
+            self.log(f"{log_label(m['body'])}\n")
             if parse_command(m["body"]):
                 if live:
                     self.run_action(m["body"], "phone")
@@ -802,7 +1099,7 @@ class App(tk.Tk):
 
     def show_action_result(self, text, source, res, delivery):
         stamp = datetime.now().strftime("%H:%M:%S")
-        self.log(f"[{stamp}] \u25B6 {text.strip()}  ({source})\n", "head")
+        self.log(f"[{stamp}] \u25B6 {log_label(text).strip()}  ({source})\n", "head")
         if res is None:
             return
         mark = "\u2714" if res.ok else "\u2716"      # (no backslashes inside f-string braces: Python 3.11 in CI)
