@@ -102,6 +102,16 @@ class MainActivity : Activity() {
     private val shotBusy = AtomicBoolean(false)
     private var upgradeHintShown = false
 
+    // Screenshot status dot: grey = idle / nothing yet, yellow = waiting, green = received, red = failed.
+    private lateinit var dotPortrait: StatusDot
+    private lateinit var dotLandscape: StatusDot
+    private var shotState = SHOT_IDLE
+    private var shotStateDetail = "No screenshot requested yet"
+    private var shotReqSeq = 0                           // which request the timeout / failure belongs to
+    private var shotReqItem: Item? = null                // the \"screenshot\" message, to see whether the PC picked it up
+    @Volatile private var shotFetchError: String? = null // last download problem while waiting (set from the poller thread)
+    private var lastUseMs = SystemClock.elapsedRealtime()  // last touch; 5 minutes without one turns the dot grey
+
     private val prefs by lazy { getSharedPreferences("pc_remote", MODE_PRIVATE) }
 
     // Every 2 s: (1) ask whether the PC acknowledged our unconfirmed messages, (2) ask for a newer screenshot.
@@ -124,6 +134,11 @@ class MainActivity : Activity() {
             }
             ui.postDelayed(this, 1000)
         }
+    }
+
+    // Every 15 s: no touch for 5 minutes -> the status dot goes grey.
+    private val idleCheck = object : Runnable {
+        override fun run() { checkIdle(); ui.postDelayed(this, 15000) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -180,7 +195,15 @@ class MainActivity : Activity() {
         root.addView(shotView, shotParams)
         shotIndex = root.indexOfChild(shotView)
         shotInfo = label("No screenshot yet", 12f)
-        root.addView(shotInfo)
+        dotPortrait = StatusDot(this, dp(10))
+        val shotInfoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener { toast("Screenshot status: $shotStateDetail") }   // tap the dot or the line for the details
+        }
+        shotInfoRow.addView(dotPortrait, LinearLayout.LayoutParams(dp(10), dp(10)).apply { setMargins(0, 0, dp(6), 0) })
+        shotInfoRow.addView(shotInfo, LinearLayout.LayoutParams(0, wrap, 1f))
+        root.addView(shotInfoRow)
 
         // ---- pointer readout + the two main buttons ----
         pointerInfo = label("Tap the screenshot to place a pointer", 12f)
@@ -289,6 +312,8 @@ class MainActivity : Activity() {
             setOnClickListener { openEditor() }
         }
         shotHolder.addView(clipChip, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START).apply { setMargins(dp(6), dp(6), 0, 0) })
+        dotLandscape = StatusDot(this, dp(10)).apply { isClickable = false; isFocusable = false }
+        shotHolder.addView(dotLandscape, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
         landscapeRoot.addView(column, LinearLayout.LayoutParams(wrap, match))
 
         // second column: the text tools (same six-button height as the first, so nothing gets taller)
@@ -345,8 +370,19 @@ class MainActivity : Activity() {
         render()
     }
 
-    override fun onResume() { super.onResume(); ui.post(poller); ui.post(clipPoller) }
-    override fun onPause() { super.onPause(); ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller) }
+    override fun onResume() {
+        super.onResume()
+        checkIdle()                                      // away for 5+ minutes? the dot goes grey first...
+        lastUseMs = SystemClock.elapsedRealtime()        // ...then opening the app counts as use
+        ui.post(poller); ui.post(clipPoller); ui.postDelayed(idleCheck, 15000)
+    }
+    override fun onPause() { super.onPause(); ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller); ui.removeCallbacks(idleCheck) }
+
+    /** Any touch anywhere in the app counts as "the app is being used". */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        lastUseMs = SystemClock.elapsedRealtime()
+        return super.dispatchTouchEvent(ev)
+    }
 
     /** Which build is installed, so you can tell at a glance whether an update really went in. */
     @Suppress("DEPRECATION")
@@ -373,10 +409,51 @@ class MainActivity : Activity() {
 
     /** Ask the PC to take a screenshot (same text command as before). It arrives through the poller. */
     private fun requestScreenshot() {
-        send("screenshot", false) {
+        val seq = ++shotReqSeq
+        shotReqItem = null
+        shotFetchError = null
+        setShotStatus(SHOT_PENDING, "waiting for the PC to send the screenshot…")        // yellow
+        send("screenshot", false, onFail = { why ->
+            if (seq == shotReqSeq) setShotStatus(SHOT_FAILED, "the request was not sent ($why)")    // red
+        }) {
+            if (seq == shotReqSeq) shotReqItem = items.firstOrNull()
             shotInfo.text = "Screenshot requested, waiting for the PC…"
             if (landscapeMode) toastShort("Screenshot requested")
         }
+        ui.postDelayed({ shotTimeout(seq) }, SHOT_TIMEOUT_MS)
+    }
+
+    /** No screenshot arrived in time: red, with the most useful reason we can tell. */
+    private fun shotTimeout(seq: Int) {
+        if (seq != shotReqSeq || shotState != SHOT_PENDING) return
+        val reason = shotFetchError ?: when {
+            shotReqItem == null -> "the request may not have been sent"
+            shotReqItem?.received != true -> "the PC has not picked up the request - is the PC app running and online?"
+            else -> "the PC got the request but no screenshot came back"
+        }
+        setShotStatus(SHOT_FAILED, "no screenshot after ${SHOT_TIMEOUT_MS / 1000} s: $reason")
+    }
+
+    private fun setShotStatus(state: Int, detail: String) {
+        shotState = state
+        shotStateDetail = detail
+        val c = when (state) {
+            SHOT_PENDING -> Color.rgb(255, 193, 7)       // yellow
+            SHOT_OK -> Color.rgb(46, 184, 92)            // green
+            SHOT_FAILED -> Color.rgb(229, 57, 53)        // red
+            else -> Color.rgb(158, 158, 158)             // grey
+        }
+        dotPortrait.color = c
+        dotLandscape.color = c
+        val d = "Screenshot status: $detail"
+        dotPortrait.contentDescription = d
+        dotLandscape.contentDescription = d
+        if (state == SHOT_FAILED) shotInfo.text = "Screenshot failed - tap here for details"
+    }
+
+    private fun checkIdle() {
+        if (shotState != SHOT_IDLE && SystemClock.elapsedRealtime() - lastUseMs >= IDLE_MS)
+            setShotStatus(SHOT_IDLE, "the app has not been used for 5 minutes")
     }
 
     /** Click where the PC pointer currently is ("left" or "right"). Use Move first to put it somewhere. */
@@ -426,9 +503,16 @@ class MainActivity : Activity() {
                 if (r != room) return@runOnUiThread            // re-paired while downloading: drop it
                 lastShotId = id
                 showShot(bmp, w, h, now)
+                lastUseMs = SystemClock.elapsedRealtime()      // a screenshot arriving counts as activity
+                setShotStatus(SHOT_OK, "received at " + SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(now)))   // green
             }
         } catch (e: Exception) {
             Log.w(TAG, "screenshot fetch failed: ${e.message}")   // retried on the next tick
+            val msg = e.message ?: e.javaClass.simpleName
+            shotFetchError = "download problem: ${msg.take(80)}"
+            if (msg.contains("HTTP 404") || msg.contains("could not be decoded")) {   // retrying will not fix these: red right away
+                runOnUiThread { if (shotState == SHOT_PENDING) setShotStatus(SHOT_FAILED, shotFetchError ?: "download failed") }
+            }
             if (e.message?.contains("HTTP 404") == true && !upgradeHintShown) {
                 upgradeHintShown = true
                 runOnUiThread { shotInfo.text = "Server needs supabase/upgrade_screenshots.sql (see README)" }
@@ -462,6 +546,7 @@ class MainActivity : Activity() {
         moveBtnL.isEnabled = false
         shotInfo.text = "No screenshot yet"
         pointerInfo.text = "Tap the screenshot to place a pointer"
+        setShotStatus(SHOT_IDLE, "No screenshot requested yet")
     }
 
     // ---------------- landscape mode ----------------
@@ -617,10 +702,10 @@ class MainActivity : Activity() {
 
     // ---------------- messages ----------------
 
-    private fun send(text: String, clearOnSuccess: Boolean, label: String? = null, onSuccess: (() -> Unit)? = null) {
-        if (text.isBlank()) { toast("Type something first."); return }
-        if (text.length > MAX_BODY) { toast("That is too long (max $MAX_BODY characters)."); return }
-        if (room.isEmpty()) { toast("Pair with the PC first."); return }
+    private fun send(text: String, clearOnSuccess: Boolean, label: String? = null, onFail: ((String) -> Unit)? = null, onSuccess: (() -> Unit)? = null) {
+        if (text.isBlank()) { toast("Type something first."); onFail?.invoke("nothing to send"); return }
+        if (text.length > MAX_BODY) { toast("That is too long (max $MAX_BODY characters)."); onFail?.invoke("too long"); return }
+        if (room.isEmpty()) { toast("Pair with the PC first."); onFail?.invoke("not paired"); return }
         val r = room
         thread {
             try {
@@ -635,6 +720,7 @@ class MainActivity : Activity() {
                 Log.w(TAG, "send failed", e)
                 val oldLimit = e.message?.contains("HTTP 400") == true && text.length > 1000   // the 1000-character limit of the old database
                 runOnUiThread {
+                    onFail?.invoke(e.message?.take(60) ?: "network error")
                     toast(if (oldLimit) "Texts over 1000 characters need supabase/upgrade_clipboard.sql (run it once in Supabase)."
                           else "Send failed: ${e.message}")                  // message stays in the box so you can retry
                 }
@@ -691,7 +777,35 @@ class MainActivity : Activity() {
         const val SHOT_FILE = "last_screenshot.png"
         const val MAX_BODY = 20000                        // longest message; must match supabase/setup.sql
         const val MAX_PASTE = MAX_BODY - 6                // minus the "paste:" prefix
+        const val SHOT_IDLE = 0                           // screenshot status dot states
+        const val SHOT_PENDING = 1
+        const val SHOT_OK = 2
+        const val SHOT_FAILED = 3
+        const val SHOT_TIMEOUT_MS = 30_000L               // no screenshot after this long = failed (red)
+        const val IDLE_MS = 5 * 60 * 1000L                // no touch for this long = grey
         const val CLIP_PREVIEW_SP = 8f                    // font size of the tiny text preview (sp)
+    }
+
+    /** A tiny round status light: a coloured disc inside a thin white ring, so it shows on light and dark backgrounds. */
+    private class StatusDot(context: Context, private val sizePx: Int) : View(context) {
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; alpha = 230 }
+        private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 1f; color = Color.argb(90, 0, 0, 0)
+        }
+        private val disc = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(158, 158, 158) }
+        var color: Int
+            get() = disc.color
+            set(v) { disc.color = v; invalidate() }
+
+        override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(sizePx, sizePx)
+
+        override fun onDraw(canvas: Canvas) {
+            val c = sizePx / 2f
+            val r = c - 0.5f
+            canvas.drawCircle(c, c, r, ring)
+            canvas.drawCircle(c, c, r, edge)
+            canvas.drawCircle(c, c, r * 0.72f, disc)
+        }
     }
 
     /**

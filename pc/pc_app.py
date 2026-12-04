@@ -36,7 +36,7 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.6"
+APP_VERSION = "0.7"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
 FEATURES = "screenshot, volume, mouse move, click, right/double-click, select all, copy, paste, copied-text sharing, display info"
 
@@ -465,25 +465,32 @@ def _open_clipboard(owner=None):
     return False
 
 
-def clipboard_get_text():
-    """The text on the clipboard, or None if it holds no text (image, files, empty) or cannot be read right now."""
+def clipboard_read():
+    """Read the clipboard text. Returns (status, text): status is "ok", "none" (no text on it: image, files, empty)
+    or "busy" (another program is holding the clipboard right now - try again shortly)."""
     if not _open_clipboard():
-        return None
+        return "busy", None
     try:
         if not _user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
-            return None
+            return "none", None
         handle = _user32.GetClipboardData(CF_UNICODETEXT)
         if not handle:
-            return None
+            return "busy", None                  # text is listed but the owner has not produced it yet
         ptr = _kernel32.GlobalLock(handle)
         if not ptr:
-            return None
+            return "busy", None
         try:
-            return ctypes.wstring_at(ptr)
+            return "ok", ctypes.wstring_at(ptr)
         finally:
             _kernel32.GlobalUnlock(handle)
     finally:
         _user32.CloseClipboard()
+
+
+def clipboard_get_text():
+    """The text on the clipboard, or None if it holds no text or cannot be read right now."""
+    status, text = clipboard_read()
+    return text if status == "ok" else None
 
 
 def clipboard_is_private():
@@ -662,6 +669,7 @@ class App(tk.Tk):
         self.minsize(580, 360)
         self.cfg = load_cfg()
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
+        self.force_share = False                                    # set by the "Send clipboard now" button
         self.events = queue.Queue()
         self.last_id = 0        # highest message id displayed (de-duplication)
         self.acked_id = 0       # highest id acknowledged to the server
@@ -743,6 +751,9 @@ class App(tk.Tk):
         share_cb = ttk.Checkbutton(bar3, text="Share copied text with phone", variable=self.share_var, command=self.on_share_toggle)
         share_cb.pack(side="left", padx=10)
         Tooltip(share_cb, "Text you copy on this PC is sent to the phone (not text from password managers)")
+        now_b = ttk.Button(bar3, text="Send clipboard now", width=17, command=self.share_clipboard_now)
+        now_b.pack(side="left", padx=1)
+        Tooltip(now_b, "Send the text that is on this PC's clipboard to the phone right now (also a quick test)")
         self.countdown = ttk.Label(bar3, text="", foreground="#b60")
         self.countdown.pack(side="right", padx=4)
 
@@ -968,52 +979,77 @@ class App(tk.Tk):
             save_cfg(self.cfg)
         self.log(f"[{datetime.now():%H:%M:%S}] Sharing copied text with the phone: {'ON' if self.share_clip else 'OFF'}\n", "dim")
 
-    def _clipboard_loop(self):
-        """Watch the Windows clipboard. When text is copied (Ctrl+C anywhere, or the phone's Copy button), send it to the phone.
+    def share_clipboard_now(self):
+        """Button: send whatever is on the clipboard right now, even if sharing looks up to date. Also a quick self-test."""
+        self.force_share = True
+        self.log(f"[{datetime.now():%H:%M:%S}] Sending the current clipboard text to the phone...\n", "dim")
 
-        Only copies made AFTER the app started are shared. If the server is unreachable the newest copy is kept and
-        sent as soon as it is back. Nothing is sent while sharing is switched off.
+    def _clipboard_loop(self):
+        """Watch the Windows clipboard. When text is copied (Ctrl+C anywhere, or the phone's ^C button), send it to the phone.
+
+        Only copies made AFTER the app started are shared. A copy is never dropped silently: if the clipboard is busy it
+        is retried for a few seconds, if the server is unreachable it is kept and sent as soon as it is back, and every
+        reason for NOT sending (nothing but an image copied, private data, too long...) is written to the log.
+        Nothing is sent while sharing is switched off.
         """
         if not IS_WIN:
             return
         last_seq = clipboard_sequence()
         dirty = False
+        busy_tries = 0
         while True:
             time.sleep(0.3)
             try:
                 seq = clipboard_sequence()
                 if seq != last_seq:
-                    last_seq, dirty = seq, True
+                    last_seq, dirty, busy_tries = seq, True, 0
+                force = self.force_share
+                if force:
+                    self.force_share = False
+                    dirty = True
                 if not dirty:
                     continue
-                if not self.share_clip:
+                if not self.share_clip and not force:
                     dirty = False
                     continue
                 if not (self.online and self.pairing_string()):
-                    continue                                   # try again when connected
+                    if force:
+                        self.events.put(("clip_note", self.cfg.get("room"), "Not sent: the PC app is not connected / paired yet"))
+                        dirty = False
+                    continue                                   # a normal copy waits until connected
+                outcome = self._share_clipboard(force)
+                if outcome == "busy" and busy_tries < 10:      # ~3 s of retries
+                    busy_tries += 1
+                    continue
+                if outcome == "busy":
+                    self.events.put(("clip_note", self.cfg.get("room"), "Copied text could not be read (another program kept the clipboard locked)"))
                 dirty = False
-                self._share_clipboard()
             except Exception as e:                             # never let this thread die
                 dirty = False
                 self.events.put(("clip_note", self.cfg.get("room"), f"Clipboard sharing problem: {e}"))
 
-    def _share_clipboard(self):
+    def _share_clipboard(self, force=False):
+        """Returns "busy" if the clipboard could not be read yet (the caller retries); anything else means done."""
         room, url, key = self.cfg.get("room"), self.cfg.get("url"), self.cfg.get("key")
         if clipboard_is_private():
             self.events.put(("clip_note", room, "Copied text was marked private by its program (e.g. a password manager): not shared"))
-            return
-        text = clipboard_get_text()
+            return "private"
+        status, text = clipboard_read()
+        if status == "busy":
+            return "busy"
         if text is None:
-            return                                             # an image / files / nothing readable: nothing to show
+            self.events.put(("clip_note", room, "The clipboard changed but holds no text (an image or files?): nothing to share"))
+            return "none"
         text = norm_text(text)
         if not text.strip():
-            return
+            self.events.put(("clip_note", room, "The clipboard changed but the text is empty: nothing to share"))
+            return "empty"
         if len(text) > MAX_TEXT:
             self.events.put(("clip_note", room, f"Copied text is too long to share ({len(text)} characters, max {MAX_TEXT})"))
-            return
+            return "long"
         with ClipState.lock:
-            if text == ClipState.known:
-                return                                         # the phone already has exactly this text
+            if text == ClipState.known and not force:
+                return "known"                                 # the phone already has exactly this text
             ClipState.known = text
         try:
             rpc(url, key, "put_clipboard", {"p_room": room, "p_body": text})
@@ -1022,8 +1058,9 @@ class App(tk.Tk):
                 ClipState.known = None
             hint = " - run supabase/upgrade_clipboard.sql in Supabase first" if "404" in str(e) else ""
             self.events.put(("clip_note", room, f"Could not share copied text ({str(e)[:100]}){hint}"))
-            return
+            return "error"
         self.events.put(("clip_ok", room, text))
+        return "sent"
 
     def show_clip_event(self, kind, data):
         stamp = datetime.now().strftime("%H:%M:%S")

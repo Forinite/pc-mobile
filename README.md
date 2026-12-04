@@ -92,10 +92,24 @@ It is only applied in landscape mode (portrait always shows the big pointer) and
 Feel and sizes are constants at the bottom of `ScreenshotView` in `MainActivity.kt` (`MAX_SPEED_DP_PER_S`, `DEAD_ZONE`, `HOLD_MS`, `STICK_RADIUS_DP`, `DOT_*_DP`).
 
 ## Which version am I running?
-- PC: the window title and the first line of the log show `v0.6 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
-- Phone: "Version 0.6.N" under the title.
+- PC: the window title and the first line of the log show `v0.7 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
+- Phone: "Version 0.7.N" under the title.
 
 ## Updating the phone app without uninstalling
 Android only installs an APK over an existing app if it is signed with the **same key** and has a **higher versionCode**. The build now does both: it signs with the fixed key in `android/keystore/pcremote.jks` and sets versionCode from the GitHub run number.
 **One-time step:** the APK you have installed now was signed with a different (random) key, so uninstall it once, install the new APK, and from then on every newer APK installs as a normal update (data and pairing are kept).
 Security note: the keystore password is in `android/app/build.gradle.kts`. That is fine for a private repo and a personal phone; for a public repo, move the key to GitHub Secrets.
+
+## Screenshot status dot (phone)
+A tiny round light sits to the left of the "Screenshot ... received" line (portrait) and in the top-right corner of the screenshot (landscape; touches pass straight through it).
+- **Yellow** - you asked for a screenshot and it has not arrived yet.
+- **Green** - the phone received a screenshot.
+- **Red** - it failed: the request could not be sent, the download failed, or nothing arrived within 30 seconds. Tap the dot (portrait) or the line next to it to see the reason (for example "the PC has not picked up the request").
+- **Grey** - nothing requested yet, or the app has not been touched for 5 minutes.
+
+## If copied text does not reach the phone
+The PC app watches its clipboard and uploads every new text copy (Ctrl+C anywhere, or the phone's ^C). Check, in this order:
+1. Run `supabase/upgrade_clipboard.sql` in the Supabase SQL editor (once). Without it the PC log says "Could not share copied text ... run supabase/upgrade_clipboard.sql" and the phone shows a toast.
+2. The PC window must say **Connected**, and **Share copied text with phone** must be ticked.
+3. Press **Send clipboard now** on the PC (third toolbar row). The log then says either "Copied text sent to phone" or the exact reason it was not sent.
+4. Every reason for not sending is now written to the PC log (clipboard holds only an image, text marked private by a password manager, too long, clipboard locked by another program, ...). A locked clipboard is retried for about 3 seconds instead of the copy being dropped.
