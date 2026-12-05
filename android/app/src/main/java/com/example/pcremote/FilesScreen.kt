@@ -20,15 +20,19 @@ import android.text.style.RelativeSizeSpan
 import android.util.Log
 import android.view.Gravity
 import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -45,7 +49,7 @@ interface FilesHost {
     fun fetchFs(req: String): String
 }
 
-class FsFile(val name: String, val size: Long)
+class FsFile(val name: String, val size: Long, val mtime: Long)   // mtime = unix seconds, 0 = unknown
 
 /** One folder. children == null means "never read"; files == null means "file names never requested". */
 class FsNode(val name: String) {
@@ -53,6 +57,7 @@ class FsNode(val name: String) {
     var files: MutableList<FsFile>? = null
     var filesMs = 0L
     var unreadable = false
+    var mtime = 0L                                   // when the folder was last modified (unix seconds), 0 = unknown
 }
 
 /**
@@ -61,7 +66,9 @@ class FsNode(val name: String) {
  *    this screen picks it up by itself. Nothing above that folder is ever requested, and nothing is typed on the phone.
  *  - Tap a folder to open it as the next column. With 3 columns the last one takes the rest of the screen;
  *    older columns shrink to thin vertical strips (tap a strip to go back to it).
- *  - The refresh button at the top of a column asks the PC for the files (names + sizes) and folders of that one folder.
+ *  - The refresh button at the top of a column asks the PC for the files (names, sizes, dates) and folders of that one folder.
+ *  - Newest first everywhere (by modified date). The drop-down at the top filters the files shown (PDF, ZIP, videos, images, other).
+ *  - Tap a .zip file, pick one of the folders the PC has saved, tap Extract: the PC unzips it there (see act_extract on the PC).
  *  - Everything received is kept on the phone (a file in the app's private storage) and survives restarting the app.
  * Requests go to the PC as ordinary messages ("fs:..."), answers come back through the server and are polled for.
  */
@@ -80,9 +87,18 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     private var polling = false
     private var showHidden = false                                       // copied from what the PC sent ("Include hidden" on the PC)
     private var shown = false                                             // the Files tab is on screen -> look for folders pushed by the PC
+    private var filterIdx = prefs.getInt("fs_filter", 0)                  // index into FILTERS
+    private var selFile = ""                                              // full PC path of the file tapped (for Extract)
+    private var dests = listOf<Pair<String, String>>()                    // folders saved on the PC: (name, path)
+    private var shownDests: List<Pair<String, String>>? = null            // what the drop-down currently lists
+    private var destPick = prefs.getString("fs_dest_pick", "") ?: ""
     private val colScrolls = LinkedHashMap<String, ScrollView>()          // folder path -> its list, to keep scroll positions
     private val scrollMemo = HashMap<String, Int>()
     private lateinit var statusView: TextView
+    private lateinit var extractBar: LinearLayout
+    private lateinit var extractLabel: TextView
+    private lateinit var destSpinner: Spinner
+    private lateinit var extractBtn: Button
     private lateinit var columnsHost: LinearLayout
 
     init { buildUi() }
@@ -102,11 +118,51 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         statusView = TextView(activity).apply { textSize = 11f; setTextColor(Color.GRAY); maxLines = 2 }
         row1.addView(statusView, LinearLayout.LayoutParams(0, wrap, 1f))
+        val filterSpinner = Spinner(activity)
+        filterSpinner.adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, FILTERS).also {
+            it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        filterSpinner.setSelection(filterIdx)
+        filterSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position != filterIdx) {
+                    filterIdx = position
+                    prefs.edit().putInt("fs_filter", position).apply()
+                    rebuild()
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        row1.addView(filterSpinner)
         row1.addView(btn("Folders ▾") { pickRoot() })
         addView(row1, LinearLayout.LayoutParams(match, wrap))
 
         columnsHost = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         addView(columnsHost, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(4) })
+
+        // bottom bar: appears when a .zip file is tapped -> choose one of the PC's saved folders -> Extract
+        extractBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(4), 0)
+            visibility = View.GONE
+        }
+        extractLabel = TextView(activity).apply { textSize = 12f; setTextColor(Color.rgb(40, 40, 40)) }
+        extractBar.addView(extractLabel, LinearLayout.LayoutParams(match, wrap))
+        val extractRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        destSpinner = Spinner(activity)
+        destSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val d = dests.getOrNull(position) ?: return
+                destPick = d.second
+                prefs.edit().putString("fs_dest_pick", destPick).apply()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        extractRow.addView(destSpinner, LinearLayout.LayoutParams(0, wrap, 1f))
+        extractBtn = btn("Extract") { confirmExtract() }
+        extractRow.addView(extractBtn)
+        extractBar.addView(extractRow, LinearLayout.LayoutParams(match, wrap))
+        addView(extractBar, LinearLayout.LayoutParams(match, wrap))
         rebuild()
     }
 
@@ -163,6 +219,11 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         } catch (e: Exception) {
             Log.w(TAG, "could not read the open folders: ${e.message}")
         }
+        try {
+            dests = parseDests(JSONArray(prefs.getString("fs_dests", "[]") ?: "[]"))
+        } catch (e: Exception) {
+            Log.w(TAG, "could not read the saved folders list: ${e.message}")
+        }
         val last = prefs.getString("fs_last", "") ?: ""
         if (roots.containsKey(last)) switchRoot(last) else rebuild()
     }
@@ -171,7 +232,8 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     fun onRoomChanged() {
         pending.clear()
         roots.clear(); openByRoot.clear(); rootPath = ""; openNames = mutableListOf()
-        prefs.edit().remove("fs_last").remove("fs_open").remove("fs_push_stamp").apply()
+        prefs.edit().remove("fs_last").remove("fs_open").remove("fs_push_stamp").remove("fs_dests").remove("fs_dests_stamp").remove("fs_dest_pick").apply()
+        dests = listOf(); shownDests = null; selFile = ""; destPick = ""
         writer.execute { File(activity.filesDir, FILE).delete() }
         say("")
         rebuild()
@@ -241,7 +303,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             if (pending.isEmpty() && !shown) return
             if (busy.compareAndSet(false, true)) {
                 val reqs = pending.keys.toMutableList()
-                if (shown) reqs.add(PUSH)                                  // folders the PC sends on its own
+                if (shown) { reqs.add(PUSH); reqs.add(DESTS) }             // things the PC sends on its own: a folder, the saved folders
                 thread {
                     try {
                         for (req in reqs) {
@@ -274,16 +336,19 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun expire() {
         val now = SystemClock.elapsedRealtime()
-        val dead = pending.values.filter { now - it.startMs > TIMEOUT_MS }.map { it.req }
+        val dead = pending.values.filter { now - it.startMs > (if (it.op == "extract") EXTRACT_TIMEOUT_MS else TIMEOUT_MS) }.map { it.req }
         if (dead.isEmpty()) return
+        val wasExtract = dead.any { pending[it]?.op == "extract" }
         dead.forEach { pending.remove(it) }
-        say("No answer from the PC after ${TIMEOUT_MS / 1000} s - is the PC app running and online?")
+        say(if (wasExtract) "No answer about the extraction - check the PC's log (it may still be working)."
+            else "No answer from the PC after ${TIMEOUT_MS / 1000} s - is the PC app running and online?")
         rebuild()
     }
 
     private fun onAnswer(body: String) {
         val o = try { JSONObject(body) } catch (e: Exception) { say("The PC sent an answer that could not be read."); return }
         val reqId = o.optString("req")
+        if (reqId == DESTS) { applyDests(o); return }
         val p: Pending
         if (reqId == PUSH) {                                        // the PC pressed "Choose folder & send"
             if (!o.optBoolean("ok", false)) return
@@ -298,7 +363,19 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         } else {
             p = pending.remove(reqId) ?: return
         }
-        if (!o.optBoolean("ok", false)) { say("PC: " + o.optString("err", "request failed")); rebuild(); return }
+        if (!o.optBoolean("ok", false)) {
+            val why = "PC: " + o.optString("err", "request failed")
+            say(why)
+            if (p.op == "extract") toast(why)
+            rebuild()
+            return
+        }
+        if (p.op == "extract") {                                    // the PC finished unzipping
+            val done = o.optString("text", "Extracted.")
+            say(done)
+            toast(done)
+            return
+        }
         val now = System.currentTimeMillis()
         val clock = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(now))
         val cut = if (o.optBoolean("cut", false)) " (cut: too many items)" else ""
@@ -314,13 +391,16 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             val folders = o.optJSONArray("folders") ?: JSONArray()
             val old = node.children?.associateBy { it.name } ?: emptyMap()
             node.children = MutableList(folders.length()) { i ->
-                val nm = folders.getString(i)
-                old[nm] ?: FsNode(nm)                              // known folders keep what the phone already knows about them
+                val r = folders.getJSONArray(i)                    // [name, modified]
+                val nm = r.getString(0)
+                val n = old[nm] ?: FsNode(nm)                      // known folders keep what the phone already knows about them
+                n.mtime = r.optLong(1, 0L)
+                n
             }
             val fa = o.optJSONArray("files") ?: JSONArray()
             val fl = MutableList(fa.length()) { i ->
                 val r = fa.getJSONArray(i)
-                FsFile(r.getString(0), r.optLong(1, -1L))
+                FsFile(r.getString(0), r.optLong(1, -1L), r.optLong(2, 0L))      // [name, size, modified]
             }
             node.files = fl
             node.filesMs = now
@@ -340,6 +420,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             val j = arr.getJSONObject(i)
             val name = j.getString("n")
             val n = byName[name] ?: FsNode(name)
+            n.mtime = j.optLong("m", n.mtime)
             if (j.has("c")) {
                 n.children = mergeChildren(n.children, j.optJSONArray("c"))
                 n.unreadable = false
@@ -378,6 +459,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun nodeToJson(n: FsNode): JSONObject {
         val o = JSONObject().put("n", n.name)
+        if (n.mtime != 0L) o.put("m", n.mtime)
         val kids = n.children
         if (kids != null) {
             val a = JSONArray()
@@ -387,7 +469,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val fl = n.files
         if (fl != null) {
             val a = JSONArray()
-            for (f in fl) a.put(JSONArray().put(f.name).put(f.size))
+            for (f in fl) a.put(JSONArray().put(f.name).put(f.size).put(f.mtime))
             o.put("f", a)
             o.put("t", n.filesMs)
         }
@@ -397,11 +479,12 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun nodeFromJson(o: JSONObject): FsNode {
         val n = FsNode(o.getString("n"))
+        n.mtime = o.optLong("m", 0L)
         val c = o.optJSONArray("c")
         if (c != null) n.children = MutableList(c.length()) { nodeFromJson(c.getJSONObject(it)) }
         val f = o.optJSONArray("f")
         if (f != null) {
-            n.files = MutableList(f.length()) { val r = f.getJSONArray(it); FsFile(r.getString(0), r.optLong(1, -1L)) }
+            n.files = MutableList(f.length()) { val r = f.getJSONArray(it); FsFile(r.getString(0), r.optLong(1, -1L), r.optLong(2, 0L)) }
             n.filesMs = o.optLong("t", 0L)
         }
         n.unreadable = o.optInt("e", 0) == 1
@@ -435,6 +518,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     // ---------------- drawing the columns ----------------
 
     private fun rebuild() {
+        refreshExtractBar()
         for ((p, sv) in colScrolls) scrollMemo[p] = sv.scrollY
         colScrolls.clear()
         columnsHost.removeAllViews()
@@ -478,7 +562,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val match = LinearLayout.LayoutParams.MATCH_PARENT
         val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
         val path = pathOf(names)
-        val loading = pending.values.any { it.rootPath == rootPath && it.names == names }
+        val loading = pending.values.any { it.op != "extract" && it.rootPath == rootPath && it.names == names }
 
         val col = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -511,15 +595,24 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         var rows = 0
         if (loading) { list.addView(note("Loading…")); rows++ }
         if (node.unreadable) { list.addView(note("Not readable (access denied)")); rows++ }
-        node.children?.forEach { c ->
+        node.children?.sortedByDescending { it.mtime }?.forEach { c ->
             val selected = i < openNames.size && openNames[i] == c.name
             list.addView(row("📁 ${c.name}", selected) { openFolder(i, c.name) })
             rows++
         }
-        node.files?.forEach { f -> list.addView(fileRow(f)); rows++ }
+        val allFiles = node.files
+        allFiles?.filter { matchesFilter(it.name) }?.sortedByDescending { it.mtime }?.forEach { f ->
+            val full = join(path, f.name)
+            list.addView(fileRow(f, full == selFile) {
+                selFile = if (selFile == full) "" else full         // tap again to un-select
+                rebuild()
+            })
+            rows++
+        }
         if (rows == 0) {
             list.addView(note(
-                if (node.files != null) "Empty"
+                if (allFiles != null && allFiles.isNotEmpty()) "No ${FILTERS[filterIdx]} here"
+                else if (allFiles != null) "Empty"
                 else if (node.children == null) "Not read yet. Tap ↻"
                 else "No folders. Tap ↻ for files"
             ))
@@ -540,12 +633,12 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         setOnClickListener { onClick() }
     }
 
-    private fun fileRow(f: FsFile): View {
+    private fun fileRow(f: FsFile, selected: Boolean, onClick: () -> Unit): View {
         val sb = SpannableStringBuilder(fileIcon(f.name) + " " + f.name)
-        val size = fmtSize(f.size)
-        if (size.isNotEmpty()) {
+        val info = listOf(fmtSize(f.size), fmtDate(f.mtime)).filter { it.isNotEmpty() }.joinToString("  ·  ")
+        if (info.isNotEmpty()) {
             val start = sb.length
-            sb.append("\n").append(size)
+            sb.append("\n").append(info)
             sb.setSpan(RelativeSizeSpan(0.8f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             sb.setSpan(ForegroundColorSpan(Color.GRAY), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
@@ -553,7 +646,96 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             text = sb; textSize = 13f; maxLines = 3; ellipsize = TextUtils.TruncateAt.END
             setTextColor(Color.rgb(40, 40, 40))
             setPadding(dp(6), dp(6), dp(4), dp(6))
+            if (selected) setBackgroundColor(Color.rgb(207, 226, 255))
+            setOnClickListener { onClick() }
         }
+    }
+
+    private fun fmtDate(t: Long): String {
+        if (t <= 0L) return ""
+        val year = Calendar.getInstance().get(Calendar.YEAR)
+        val fileYear = Calendar.getInstance().apply { timeInMillis = t * 1000 }.get(Calendar.YEAR)
+        val pattern = if (year == fileYear) "d MMM HH:mm" else "d MMM yyyy"
+        return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(t * 1000))
+    }
+
+    /** 1 PDF, 2 ZIP, 3 video, 4 image, 5 anything else (matches the order of FILTERS). */
+    private fun category(name: String): Int = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+        "pdf" -> 1
+        "zip" -> 2
+        "mp4", "mkv", "avi", "mov", "wmv", "webm", "flv", "m4v", "3gp" -> 3
+        "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "svg" -> 4
+        else -> 5
+    }
+
+    private fun matchesFilter(name: String) = filterIdx == 0 || category(name) == filterIdx
+
+    // ---------------- extract a zip on the PC ----------------
+
+    private fun parseDests(a: JSONArray): List<Pair<String, String>> =
+        (0 until a.length()).map { i ->
+            val d = a.getJSONObject(i)
+            Pair(d.optString("n"), d.optString("p"))
+        }.filter { it.second.isNotEmpty() }
+
+    /** The PC tells us which folders it has saved (sent whenever they change). */
+    private fun applyDests(o: JSONObject) {
+        if (!o.optBoolean("ok", false)) return
+        val stamp = o.optLong("stamp", 0L)
+        if (stamp == prefs.getLong("fs_dests_stamp", -1L)) return
+        val arr = o.optJSONArray("dests") ?: JSONArray()
+        dests = parseDests(arr)
+        prefs.edit().putLong("fs_dests_stamp", stamp).putString("fs_dests", arr.toString()).apply()
+        refreshExtractBar()
+    }
+
+    private fun zipName() = selFile.substringAfterLast('\\').substringAfterLast('/')
+
+    private fun refreshExtractBar() {
+        if (!selFile.lowercase(Locale.ROOT).endsWith(".zip")) { extractBar.visibility = View.GONE; return }
+        extractBar.visibility = View.VISIBLE
+        if (dests.isEmpty()) {
+            extractLabel.text = "📦 ${zipName()}\nNo saved folders yet - add one on the PC (Files tab > Add folder...)."
+            destSpinner.visibility = View.GONE
+            extractBtn.isEnabled = false
+            return
+        }
+        extractLabel.text = "📦 ${zipName()}  →  extract into:"
+        destSpinner.visibility = View.VISIBLE
+        extractBtn.isEnabled = true
+        if (shownDests != dests) {
+            val names = dests.map { d -> if (dests.count { it.first == d.first } > 1) d.second else d.first }
+            destSpinner.adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, names).also {
+                it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            val keep = dests.indexOfFirst { it.second == destPick }
+            destSpinner.setSelection(if (keep >= 0) keep else 0)
+            shownDests = dests
+        }
+    }
+
+    private fun confirmExtract() {
+        val d = dests.getOrNull(destSpinner.selectedItemPosition) ?: return
+        val zip = selFile
+        AlertDialog.Builder(activity)
+            .setTitle("Extract on the PC?")
+            .setMessage("${zipName()}\n\ninto\n${d.second}\n\nFiles that already exist there are not overwritten.")
+            .setPositiveButton("Extract") { _, _ -> askExtract(d.second, zip) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Sends: extract:<request id>|<saved folder>|<zip file>   The PC answers when it has finished unzipping. */
+    private fun askExtract(dest: String, zip: String) {
+        if (host.roomId().isEmpty()) { toast("Pair with the PC first."); return }
+        val req = UUID.randomUUID().toString().replace("-", "").take(10)
+        val cmd = "extract:$req|$dest|$zip"
+        pending[req] = Pending(req, "extract", rootPath, emptyList(), SystemClock.elapsedRealtime())
+        say("Asking the PC to extract… it answers when it is finished.")
+        host.sendCommand(cmd, "extract " + zip.substringAfterLast('\\').substringAfterLast('/')) { err ->
+            if (err != null && pending.remove(req) != null) say("Not sent: $err")
+        }
+        ensurePolling()
     }
 
     private fun fileIcon(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
@@ -588,6 +770,9 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private companion object {
         const val TAG = "PCRemote"
+        const val DESTS = "dests"                               // request id the PC uses for the list of saved folders
+        const val EXTRACT_TIMEOUT_MS = 15 * 60_000L             // a big zip can take a while
+        val FILTERS = listOf("All files", "PDF", "ZIP", "Videos", "Images", "Other")
         const val PUSH = "push"                                 // request id the PC uses for folders it sends unasked
         const val FILE = "fs_tree.json"
         const val TIMEOUT_MS = 60_000L                          // no answer after this long = failed

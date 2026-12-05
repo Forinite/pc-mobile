@@ -3,7 +3,7 @@
 Shows text messages sent from the phone via Supabase and acknowledges them.
 
 Message text is NEVER run as a shell command. The only things that can happen are the fixed actions in
-ACTIONS below (screenshot, volume, mouse, click, enter, folder listing, display info). A message runs an action only if the whole message is
+ACTIONS below (screenshot, volume, mouse, click, enter, folder listing, zip extraction, display info). A message runs an action only if the whole message is
 exactly a known command such as "screenshot" or "volume:50". The GUI icons call the very same
 execute() function, so phone messages and PC buttons behave identically.
 """
@@ -36,9 +36,9 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.8"
+APP_VERSION = "0.9"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), display info"
+FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders, display info"
 
 
 # ======================================================================================
@@ -611,6 +611,17 @@ FS_MAX_LEVELS = 3
 FS_MAX_JSON = 3_500_000     # must stay under the limit in supabase/upgrade_fs.sql
 
 
+class CallState:
+    from_pc = False         # True while running a command that came from this PC's own buttons (set by the action worker)
+
+
+class ExtractState:
+    enabled = True          # the "Let the phone extract zip files" checkbox
+    dirs = []               # the saved destination folders: the ONLY places a zip is ever extracted to
+    busy = False
+    on_done = None          # set by the app: on_done(request id, ok, text); called from the extraction thread
+
+
 class FsState:
     enabled = True          # the "Let the phone browse folders" checkbox
     root = ""               # the one folder the PC user chose to share; nothing outside it is ever listed
@@ -645,6 +656,13 @@ def _fs_hidden(entry):
     return entry.name.startswith(".")
 
 
+def _fs_mtime(entry):
+    try:
+        return int(entry.stat().st_mtime)
+    except (OSError, ValueError, OverflowError):
+        return 0
+
+
 def _fs_entries(path):
     with os.scandir(path) as it:
         return sorted(it, key=lambda e: e.name.lower())
@@ -668,7 +686,7 @@ def _fs_folders(path, levels, hidden, budget):
             budget["cut"] = True
             break
         budget["left"] -= 1
-        node = {"n": e.name}
+        node = {"n": e.name, "m": _fs_mtime(e)}
         if levels > 1 and not (_fs_attrs(e) & 0x400):      # 0x400 = junction / link: listed, but not entered (avoids loops)
             kids = _fs_folders(e.path, levels - 1, hidden, budget)
             if kids is None:
@@ -677,6 +695,32 @@ def _fs_folders(path, levels, hidden, budget):
                 node["c"] = kids
         out.append(node)
     return out
+
+
+def _fs_list(path, hidden):
+    """Folders [name, modified] and files [name, size, modified] of ONE folder (modified = unix seconds). Raises OSError."""
+    entries = _fs_entries(path)
+    folders, files, cut = [], [], False
+    for e in entries:
+        try:
+            if not hidden and _fs_hidden(e):
+                continue
+            if e.is_dir():
+                if len(folders) < FS_MAX_FOLDERS:
+                    folders.append([e.name, _fs_mtime(e)])
+                else:
+                    cut = True
+            elif len(files) < FS_MAX_FILES:
+                try:
+                    size = e.stat().st_size
+                except OSError:
+                    size = -1
+                files.append([e.name, size, _fs_mtime(e)])
+            else:
+                cut = True
+        except OSError:
+            continue
+    return folders, files, cut
 
 
 def _fs_reply(req, **data):
@@ -699,7 +743,7 @@ def act_fs(arg):
     def fail(msg):
         return Result(False, "Folder request failed: " + msg, fs=(req, _fs_reply(req, ok=False, err=msg)))
 
-    if not FsState.enabled and req != "push":              # "push" = the PC user's own button, not the phone asking
+    if not FsState.enabled and not CallState.from_pc:      # the PC user's own buttons always work; the switch is for the phone
         return fail("folder browsing is switched off on the PC (see the settings)")
     if not path or len(path) > 600:
         return fail("bad folder path")
@@ -730,33 +774,101 @@ def act_fs(arg):
                       fs=(req, reply))
 
     try:
-        entries = _fs_entries(path)
+        folders, files, cut = _fs_list(path, hidden)
     except OSError:
         return fail("not readable (access denied?): " + path)
-    folders, files, cut = [], [], False
-    for e in entries:
-        try:
-            if not hidden and _fs_hidden(e):
-                continue
-            if e.is_dir():
-                if len(folders) < FS_MAX_FOLDERS:
-                    folders.append(e.name)
-                else:
-                    cut = True
-            elif len(files) < FS_MAX_FILES:
-                try:
-                    size = e.stat().st_size
-                except OSError:
-                    size = -1
-                files.append([e.name, size])
-            else:
-                cut = True
-        except OSError:
-            continue
     reply = _fs_reply(req, ok=True, op="list", path=path, folders=folders, files=files, cut=cut,
                       hid=1 if hidden else 0, stamp=int(time.time() * 1000))
     return Result(True, f"Folder contents of {path}: {len(folders)} folder(s), {len(files)} file(s)" + (" (cut: too many)" if cut else ""),
                   fs=(req, reply))
+
+
+
+# ======================================================================================
+# Extract a .zip into one of the SAVED folders. Safety rules (the phone can ask, but cannot widen them):
+#  - the zip must be inside the folder shared on the Files tab, and the target must be one of the saved folders
+#  - files are never overwritten, entries that would land outside the target folder are skipped
+#  - extract:<request id>|<saved folder>|<zip file>      (request id "local" = the PC's own button, no answer sent to the phone)
+# ======================================================================================
+EXTRACT_USAGE = "usage: extract:<request id>|<saved folder>|<zip file>"
+
+
+def _extract_zip(zpath, dest):
+    """Returns (ok, text). Extracts straight into dest."""
+    import shutil
+    import zipfile
+    try:
+        with zipfile.ZipFile(zpath) as zf:
+            infos = zf.infolist()
+            total = sum(i.file_size for i in infos if not i.is_dir())
+            if shutil.disk_usage(dest).free < total + 100 * 1024 * 1024:
+                return False, f"not enough free disk space (the zip needs {fmt_size(total)})"
+            done = skipped = unsafe = 0
+            for info in infos:
+                name = info.filename.replace("\\", "/").lstrip("/")
+                target = os.path.abspath(os.path.join(dest, name))
+                if not name or not _fs_inside(target, dest):
+                    unsafe += 1                                    # e.g. "../../x" or a drive letter: never written
+                    continue
+                if info.is_dir():
+                    os.makedirs(target, exist_ok=True)
+                    continue
+                if os.path.exists(target):
+                    skipped += 1                                   # never overwrite
+                    continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(info) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                done += 1
+    except zipfile.BadZipFile:
+        return False, "this is not a valid zip file"
+    except RuntimeError as e:
+        return False, "password-protected zips are not supported" if "password" in str(e).lower() else f"zip error: {e}"
+    note = (f", {skipped} skipped (already there)" if skipped else "") + (f", {unsafe} unsafe path(s) ignored" if unsafe else "")
+    return True, f"Extracted {done} file(s) ({fmt_size(total)}) into {dest}{note}"
+
+
+def act_extract(arg):
+    parts = [p.strip() for p in (arg or "").split("|", 2)]
+    if len(parts) != 3 or not parts[0].isalnum() or len(parts[0]) > 32:
+        return Result(False, EXTRACT_USAGE)
+    req, dest, zpath = parts
+    quiet = CallState.from_pc and req == "local"               # the PC's own button: nobody to answer
+
+    def fail(msg):
+        return Result(False, "Extract failed: " + msg, fs=None if quiet else (req, _fs_reply(req, ok=False, op="extract", err=msg)))
+
+    if not ExtractState.enabled and not CallState.from_pc:
+        return fail("extracting from the phone is switched off on the PC (see the settings)")
+    if not FsState.root:
+        return fail("no folder has been shared yet (PC: Files tab > Choose folder & send)")
+    zpath = os.path.abspath(zpath)
+    if not zpath.lower().endswith(".zip") or not os.path.isfile(zpath):
+        return fail("not a .zip file: " + zpath)
+    if not _fs_inside(zpath, FsState.root):
+        return fail("that zip is outside the folder shared from the PC")
+    want = os.path.normcase(os.path.abspath(dest))
+    if not any(os.path.normcase(os.path.abspath(d)) == want for d in ExtractState.dirs):
+        return fail("that folder is not in the PC's saved folders")
+    dest = os.path.abspath(dest)
+    if not os.path.isdir(dest):
+        return fail("the saved folder no longer exists: " + dest)
+    if ExtractState.busy:
+        return fail("another extraction is still running")
+    ExtractState.busy = True
+
+    def work():
+        try:
+            ok, text = _extract_zip(zpath, dest)
+        except Exception as e:
+            ok, text = False, f"error: {e}"
+        ExtractState.busy = False
+        cb = ExtractState.on_done
+        if cb:
+            cb(None if quiet else req, ok, text)
+
+    threading.Thread(target=work, daemon=True).start()
+    return Result(True, f"Extracting {os.path.basename(zpath)} into {dest} (running in the background)...")
 
 
 def act_display(arg):
@@ -774,7 +886,7 @@ def act_display(arg):
 
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
 ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "click": act_click, "display": act_display,
-           "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs}
+           "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract}
 
 
 def parse_command(text):
@@ -783,7 +895,7 @@ def parse_command(text):
     name = head.strip().lower()
     if name not in ACTIONS:
         return None
-    if name in ("paste", "fs"):
+    if name in ("paste", "fs", "extract"):
         return (name, rest) if sep else None               # pasted text and folder paths are kept EXACTLY as sent (case, spaces, newlines)
     return name, rest.strip().lower()
 
@@ -845,6 +957,9 @@ class App(tk.Tk):
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
         FsState.enabled = bool(self.cfg.get("allow_fs", True))     # folder browsing from the phone
         FsState.root = str(self.cfg.get("fs_root", "") or "")      # the folder chosen on this PC
+        ExtractState.enabled = bool(self.cfg.get("allow_extract", True))
+        ExtractState.dirs = [d for d in self.cfg.get("extract_dirs", []) if isinstance(d, str)]   # saved destination folders
+        ExtractState.on_done = self.extract_finished
         self.fs_path_of, self.fs_iid_of, self.fs_files = {}, {}, {}   # Files tab bookkeeping: iid->path, path->iid, path->file list
         self.force_share = False                                    # set by the "Send clipboard now" button
         self.events = queue.Queue()
@@ -960,8 +1075,12 @@ class App(tk.Tk):
         ttk.Checkbutton(self.settings, variable=self.fs_var, command=self.save_fs_setting,
                         text="Let the phone browse folders (sends folder and file NAMES only, never file contents)").grid(
             row=4, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+        self.extract_var = tk.BooleanVar(value=ExtractState.enabled)
+        ttk.Checkbutton(self.settings, variable=self.extract_var, command=self.save_extract_setting,
+                        text="Let the phone extract zip files (only into the saved folders, never overwriting)").grid(
+            row=5, column=0, columnspan=2, sticky="w", padx=6, pady=2)
         self.pair_label = ttk.Label(self.settings, text="", foreground="#555", justify="left")
-        self.pair_label.grid(row=5, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
+        self.pair_label.grid(row=6, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
 
         # ---- log ----
         self.notebook = ttk.Notebook(self)
@@ -988,6 +1107,7 @@ class App(tk.Tk):
         if IS_WIN:
             ClipState.owner = self.winfo_id()      # a real window must own clipboard data that we set
         self.after(200, self.drain)
+        self.after(4000, self.push_dests)
         self.after(POLL_MS, self.tick)
 
     # ---- small GUI helpers ----
@@ -1097,6 +1217,12 @@ class App(tk.Tk):
             save_cfg(self.cfg)
         self.log(f"[{datetime.now():%H:%M:%S}] Folder browsing from the phone: {'ON' if FsState.enabled else 'OFF'}\n", "dim")
 
+    def save_extract_setting(self):
+        ExtractState.enabled = bool(self.extract_var.get())
+        self.cfg["allow_extract"] = ExtractState.enabled
+        save_cfg(self.cfg)
+        self.log(f"[{datetime.now():%H:%M:%S}] Zip extraction from the phone: {'ON' if ExtractState.enabled else 'OFF'}\n", "dim")
+
     def regenerate(self):
         if not self.cfg.get("url"):
             return
@@ -1133,11 +1259,100 @@ class App(tk.Tk):
         self.fs_root_label.pack(fill="x", padx=6)
         box = ttk.Frame(tab)
         box.pack(fill="both", expand=True, padx=4, pady=4)
+        panel = ttk.LabelFrame(box, text="Extract a zip into a saved folder")
+        panel.pack(side="right", fill="y", padx=(6, 0))
+        ttk.Label(panel, text="1. Click a folder, then a .zip file\n2. Click a saved folder\n3. Extract", foreground="#555").pack(anchor="w", padx=6, pady=(4, 2))
+        self.dest_list = tk.Listbox(panel, height=8, width=34, exportselection=False)
+        self.dest_list.pack(fill="both", expand=True, padx=6, pady=2)
+        row = ttk.Frame(panel)
+        row.pack(fill="x", padx=6)
+        ttk.Button(row, text="Add folder...", command=self.dest_add).pack(side="left")
+        ttk.Button(row, text="Remove", command=self.dest_remove).pack(side="left", padx=4)
+        ttk.Button(panel, text="Extract selected zip", command=self.extract_selected).pack(fill="x", padx=6, pady=6)
+        for d in ExtractState.dirs:
+            self.dest_list.insert("end", d)
         self.fs_tree = ttk.Treeview(box, show="tree", selectmode="browse")
+        self.fs_tree.bind("<<TreeviewSelect>>", self.fs_on_select)
         sb = ttk.Scrollbar(box, command=self.fs_tree.yview)
         self.fs_tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.fs_tree.pack(side="left", fill="both", expand=True)
+
+    def fs_on_select(self, _event=None):
+        sel = self.fs_tree.selection()
+        if sel and "dir" in self.fs_tree.item(sel[0], "tags"):
+            self.fs_list_local(self.fs_path_of.get(sel[0], ""))          # clicking a folder lists its files here (not sent to the phone)
+
+    def fs_list_local(self, path):
+        if not path or not FsState.root or not _fs_inside(path, FsState.root):
+            return
+        try:
+            folders, files, cut = _fs_list(path, bool(self.fs_hidden_var.get()))
+        except OSError:
+            return
+        self.fs_apply({"ok": True, "op": "list", "path": path, "folders": folders, "files": files})
+
+    def dest_add(self):
+        path = filedialog.askdirectory(title="Folder to save as an extraction target", mustexist=True)
+        if not path:
+            return
+        path = os.path.normpath(path)
+        if path not in ExtractState.dirs:
+            ExtractState.dirs.append(path)
+            self.dest_list.insert("end", path)
+            self.dest_saved()
+
+    def dest_remove(self):
+        pick = self.dest_list.curselection()
+        if not pick:
+            return
+        del ExtractState.dirs[pick[0]]
+        self.dest_list.delete(pick[0])
+        self.dest_saved()
+
+    def dest_saved(self):
+        self.cfg["extract_dirs"] = list(ExtractState.dirs)        # permanent: kept in the config file
+        save_cfg(self.cfg)
+        self.push_dests()
+
+    def push_dests(self):
+        """Tell the phone which folders are saved (so it can offer them). Runs in the background."""
+        if not self.pairing_string():
+            return
+        dests = [{"n": os.path.basename(d.rstrip("\\/")) or d, "p": d} for d in ExtractState.dirs]
+        body = _fs_reply("dests", ok=True, op="dests", dests=dests, stamp=int(time.time() * 1000))
+        url, key, room = self.cfg.get("url"), self.cfg.get("key"), self.cfg.get("room")
+
+        def job():
+            try:
+                rpc(url, key, "put_fs", {"p_room": room, "p_req": "dests", "p_body": body}, timeout=20)
+            except Exception as e:
+                hint = " - run supabase/upgrade_fs.sql again" if "404" in str(e) else ""
+                self.events.put(("extract_done", room, (False, f"Could not send the saved folders to the phone ({str(e)[:80]}){hint}")))
+        threading.Thread(target=job, daemon=True).start()
+
+    def extract_selected(self):
+        sel = self.fs_tree.selection()
+        iid = sel[0] if sel else None
+        zpath = self.fs_path_of.get(iid, "") if iid else ""
+        if not iid or "file" not in self.fs_tree.item(iid, "tags") or not zpath.lower().endswith(".zip"):
+            messagebox.showinfo("PC Remote", "Click a .zip file in the tree first (click its folder to list its files).")
+            return
+        pick = self.dest_list.curselection()
+        if not pick:
+            messagebox.showinfo("PC Remote", "Click one of the saved folders first (use Add folder... to save one).")
+            return
+        self.run_action(f"extract:local|{ExtractState.dirs[pick[0]]}|{zpath}", "PC")
+
+    def extract_finished(self, req, ok, text):
+        """Called from the extraction thread when a zip is done: tell the phone (if it asked), then log it."""
+        if req and self.pairing_string():
+            body = _fs_reply(req, ok=True, op="extract", text=text) if ok else _fs_reply(req, ok=False, op="extract", err=text)
+            try:
+                rpc(self.cfg["url"], self.cfg["key"], "put_fs", {"p_room": self.cfg["room"], "p_req": req, "p_body": body}, timeout=30)
+            except Exception as e:
+                text += f" (could not tell the phone: {str(e)[:80]})"
+        self.events.put(("extract_done", self.cfg.get("room"), (ok, text)))
 
     def save_fs_hidden(self):
         self.cfg["fs_hidden"] = bool(self.fs_hidden_var.get())
@@ -1174,9 +1389,10 @@ class App(tk.Tk):
         return iid
 
     def _fs_add_files(self, iid, path):
-        for name, size in self.fs_files.get(path, []):
-            extra = fmt_size(size)
-            self.fs_tree.insert(iid, "end", text=name + (f"    ({extra})" if extra else ""), tags=("file",))
+        for item in self.fs_files.get(path, []):
+            name, extra = item[0], fmt_size(item[1])
+            fid = self.fs_tree.insert(iid, "end", text=name + (f"    ({extra})" if extra else ""), tags=("file",))
+            self.fs_path_of[fid] = os.path.join(path, name)
 
     def _fs_fill(self, iid, path, nodes):
         for n in nodes:
@@ -1210,8 +1426,8 @@ class App(tk.Tk):
                 iid = self.fs_iid_of.get(path)
                 if iid is None:
                     return
-                self.fs_files[path] = data.get("files", [])
-                names = set(data.get("folders", []))
+                self.fs_files[path] = sorted(data.get("files", []), key=lambda f: f[2] if len(f) > 2 else 0, reverse=True)   # newest first
+                names = {f[0] for f in data.get("folders", [])}
                 have = set()
                 for c in tv.get_children(iid):
                     base = os.path.basename(self.fs_path_of.get(c, ""))
@@ -1247,7 +1463,11 @@ class App(tk.Tk):
 
     def _action_worker(self, text, source, room):
         with self.action_lock:
-            res = execute(text)
+            CallState.from_pc = (source == "PC")
+            try:
+                res = execute(text)
+            finally:
+                CallState.from_pc = False
             delivery = None
             if res is not None and res.ok and res.file:
                 delivery = self.deliver_to_phone(res)
@@ -1415,6 +1635,10 @@ class App(tk.Tk):
                 kind, room, data = self.events.get_nowait()
                 if kind == "action":
                     self.show_action_result(*data)
+                    continue
+                if kind == "extract_done":
+                    mark = "\u2714" if data[0] else "\u2716"
+                    self.log(f"[{datetime.now():%H:%M:%S}] {mark} {data[1]}\n\n", "ok" if data[0] else "err")
                     continue
                 if kind in ("clip_ok", "clip_note"):
                     if room == self.cfg.get("room"):

@@ -2,7 +2,7 @@
 
 Phone sends text → Supabase → PC app displays it and acknowledges → phone shows "Received by PC".
 The PC app never runs message text as a command. The only things that can happen are a fixed list of actions
-(`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `click[:right|middle|double]`, `enter`, `select:all`, `copy`, `paste:<text>`, `display:info`, `fs:...` folder listing),
+(`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `click[:right|middle|double]`, `enter`, `select:all`, `copy`, `paste:<text>`, `display:info`, `fs:...` folder listing, `extract:...` unzip into a saved folder),
 and only when the **entire** message is exactly one of them. `paste:` text is only ever placed on the clipboard and pasted with Ctrl+V; it is never run as a command.
 
 ## 1. Supabase (2 minutes)
@@ -55,7 +55,7 @@ With no screenshot yet, tapping the box asks you to take one first. The last scr
 Run these once in the Supabase SQL editor (new installs: `setup.sql` already includes both), then rebuild/reinstall both apps:
 - `supabase/upgrade_screenshots.sql` (screenshots to the phone)
 - `supabase/upgrade_clipboard.sql` (copied-text sync, and messages up to 20,000 characters instead of 1,000 so long text can be pasted)
-- `supabase/upgrade_fs.sql` (the phone's **Files** screen: folder and file-name listings)
+- `supabase/upgrade_fs.sql` (the phone's **Files** screen: folder and file-name listings, saved extract folders). **Run it again if you ran an older version**: it is safe to repeat and the newer one also keeps the pushed folder and saved folders from being pruned
 
 All are safe to run again. Without the clipboard one, everything else keeps working; short pastes work, long ones are refused with a message saying what to run. Without `upgrade_fs.sql` only the Files screen is affected (it says what to run).
 
@@ -112,6 +112,21 @@ Switch the phone's follow-up requests off with "Let the phone browse folders" in
 3. Folders not read yet are fetched when you open them (always one level ahead, so the next tap is instant).
 4. **Files:** the **↻** at the top of a column asks the PC for the file names (with size) of that one folder, and its folder names again (in case new folders appeared). Files are never fetched automatically.
 
+**Filters and order (phone):** the drop-down at the top of the Files tab filters the *files* shown (All files / PDF / ZIP / Videos / Images / Other); folders always show. Everything is sorted by modified date, newest on top (folders first, then files; each file shows its size and date). The choice is remembered.
+
+## Extract a zip into a saved folder
+Only `.zip` files are supported (password-protected zips are refused). Files are extracted **straight into** the saved folder; files that already exist there are **never overwritten** (they are counted as skipped), and any entry whose path would land outside the target folder is ignored.
+
+**On the PC** (Files tab, panel on the right)
+1. **Add folder...** saves a destination folder. The list is kept permanently in the config file, so it is still there after restarting. **Remove** deletes one from the list.
+2. Click a folder in the tree: its files appear under it (newest first; this is a local look, nothing is sent to the phone). Click a `.zip`, click one of the saved folders, click **Extract selected zip**. It runs in the background; the Log says when it is done.
+
+**On the phone** (Files tab)
+1. The saved folders are sent from the PC by themselves (whenever you add/remove one, and each time the PC app starts).
+2. Open a folder, tap the **↻** to load its files, tap a `.zip` (it turns blue). A bar appears at the bottom: pick one of the saved folders in the drop-down and tap **Extract**, then confirm. The PC unzips it and the result ("Extracted 12 file(s) ... ") shows in the status line and a toast.
+
+**What is sent (plain text, like the other commands):** `extract:<request id>|<saved folder path>|<zip file path>`, e.g. `extract:a1b2c3d4e5|D:\Unzipped|C:\Users\Name\Downloads\photos.zip`. The PC accepts it only if the zip is inside the shared folder **and** the target is exactly one of the PC's saved folders, so the phone cannot make the PC write anywhere else. Switch phone-triggered extraction off with "Let the phone extract zip files" in the PC's settings (the PC's own button always works). The `|` is used instead of `:` because both paths contain colons.
+
 **Remembered:** everything the phone receives is kept in a private file in the app (`fs_tree.json`) with which folders you had open, so it all returns after restarting the app. Refreshing a folder keeps what the phone knows about unchanged subfolders. Pairing with a different PC clears it.
 
 **Limits:** at most 2,000 folders per tree answer and 2,000 folders / 3,000 files per ↻ (the status line says "cut"). Junctions/links are listed but not entered. A phone refresh takes a few seconds; no answer after 60 s shows a message.
@@ -125,8 +140,8 @@ Two ways around it:
 - Keep the exe but add an exception in your antivirus for it, or report it to the vendor as a false positive.
 
 ## Which version am I running?
-- PC: the window title and the first line of the log show `v0.8 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
-- Phone: "Version 0.8.N" under the title.
+- PC: the window title and the first line of the log show `v0.9 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
+- Phone: "Version 0.9.N" under the title.
 
 ## Updating the phone app without uninstalling
 Android only installs an APK over an existing app if it is signed with the **same key** and has a **higher versionCode**. The build now does both: it signs with the fixed key in `android/keystore/pcremote.jks` and sets versionCode from the GitHub run number.

@@ -27,7 +27,7 @@ android {
         minSdk = 24
         targetSdk = 34
         versionCode = 100 + runNumber
-        versionName = "0.8.$runNumber"
+        versionName = "0.9.$runNumber"
     }
     buildTypes {
         getByName("debug") { signingConfig = signingConfigs.getByName("shared") }
