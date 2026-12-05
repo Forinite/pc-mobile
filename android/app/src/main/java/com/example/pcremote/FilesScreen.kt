@@ -719,7 +719,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val zip = selFile
         AlertDialog.Builder(activity)
             .setTitle("Extract on the PC?")
-            .setMessage("${zipName()}\n\ninto\n${d.second}\n\nFiles that already exist there are not overwritten.")
+            .setMessage("${zipName()}\n\ninto\n${d.second}\n\nFiles that already exist there will be overwritten.")
             .setPositiveButton("Extract") { _, _ -> askExtract(d.second, zip) }
             .setNegativeButton("Cancel", null)
             .show()

@@ -92,6 +92,19 @@ It is only applied in landscape mode (portrait always shows the big pointer) and
 
 Feel and sizes are constants at the bottom of `ScreenshotView` in `MainActivity.kt` (`MAX_SPEED_DP_PER_S`, `DEAD_ZONE`, `HOLD_MS`, `STICK_RADIUS_DP`, `DOT_*_DP`).
 
+## Text templates (phone, in the full-screen text editor)
+Saved blocks of text with blanks. Open the editor (tap the text, or the ✎ button); it has two extra buttons under the top row:
+- **Save as template:** type the text (or paste it), write **`(var)`** wherever a value should be filled in later, tap **Save as template**, name it, **Save**. Saving under an existing name asks before replacing it.
+  ```
+  git add -A
+  git commit -m "(var)"
+  git push
+  ```
+  You can use as many `(var)` as you like. Optional: `(var:commit message)` shows that name in the form instead of "Variable 1 of 2", and the same name used twice is asked once and filled in everywhere.
+- **Templates:** lists the saved templates (with how many variables each has). Tap one: a form asks for every variable (it shows the line the blank is in, so you know what it is for). Tap **Paste** and the finished text is put into the text box at the cursor (replacing any selected text). Then use **Paste on PC** as usual. A template without variables is put in right away.
+- Press and hold a template for **Load into the text box (to edit it)** or **Delete**. To change one, load it, edit, and Save as template with the same name.
+Templates are kept in the app's private storage and survive restarting the app.
+
 ## Enter key
 `enter` presses the Enter key in whichever window has focus on the PC. Phone: the **Enter** button in the quick-button row (portrait) or the ⏎ icon in the second icon column (landscape).
 PC: an **Enter** button in the second toolbar row (3-second delay, like the other keyboard buttons, so you can click into the target window first).
@@ -115,7 +128,7 @@ Switch the phone's follow-up requests off with "Let the phone browse folders" in
 **Filters and order (phone):** the drop-down at the top of the Files tab filters the *files* shown (All files / PDF / ZIP / Videos / Images / Other); folders always show. Everything is sorted by modified date, newest on top (folders first, then files; each file shows its size and date). The choice is remembered.
 
 ## Extract a zip into a saved folder
-Only `.zip` files are supported (password-protected zips are refused). Files are extracted **straight into** the saved folder; files that already exist there are **never overwritten** (they are counted as skipped), and any entry whose path would land outside the target folder is ignored.
+Only `.zip` files are supported (password-protected zips are refused). Files are extracted **straight into** the saved folder and **overwrite** files that already exist there (that is how you update a folder). Each file is written to a temporary `.part` file and then swapped in, so a failure (for example a file that is open in another program) never leaves a half-written file; the result then says how many files could not be written. Any entry whose path would land outside the target folder is ignored.
 
 **On the PC** (Files tab, panel on the right)
 1. **Add folder...** saves a destination folder. The list is kept permanently in the config file, so it is still there after restarting. **Remove** deletes one from the list.
@@ -140,8 +153,8 @@ Two ways around it:
 - Keep the exe but add an exception in your antivirus for it, or report it to the vendor as a false positive.
 
 ## Which version am I running?
-- PC: the window title and the first line of the log show `v0.9 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
-- Phone: "Version 0.9.N" under the title.
+- PC: the window title and the first line of the log show `v0.10 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
+- Phone: "Version 0.10.N" under the title.
 
 ## Updating the phone app without uninstalling
 Android only installs an APK over an existing app if it is signed with the **same key** and has a **higher versionCode**. The build now does both: it signs with the fixed key in `android/keystore/pcremote.jks` and sets versionCode from the GitHub run number.

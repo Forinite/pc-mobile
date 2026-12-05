@@ -56,6 +56,8 @@ import kotlin.math.hypot
  * summons a see-through floating joystick that drives the pointer, and one icon switches the pointer to a small dot.
  * Text: a tiny fixed strip shows the text the PC just copied (or text you typed); edit it full screen, copy it to this
  * phone, or paste it on the PC. Select-all, copy and double-click are one tap each. "Enter" presses Enter on the PC.
+ * The full-screen text editor also has Templates / Save as template (Templates.kt): saved blocks of text whose (var)
+ * blanks are filled in through a form before the text is put into the box.
  * A second tab, "Files" (see FilesScreen.kt), browses the PC's folders and file names.
  */
 class MainActivity : Activity() {
@@ -82,6 +84,7 @@ class MainActivity : Activity() {
     private lateinit var editorOverlay: LinearLayout     // full-screen editor, shown only while editing
     private lateinit var editorInput: EditText
     private lateinit var editorCount: TextView
+    private val templateUi by lazy { TemplateUi(this, prefs, editorInput) }     // saved text templates with (var) blanks
     private var clipText = ""
     private var editorOpen = false
     @Volatile private var lastClipVer = 0L               // version of the PC's copied text that this phone has already seen
@@ -375,6 +378,10 @@ class MainActivity : Activity() {
         editorBar.addView(editorCount, LinearLayout.LayoutParams(0, wrap, 1f))
         editorBar.addView(smallButton("Paste on PC") { if (pasteOnPc(editorInput.text.toString())) closeEditor() })
         editorOverlay.addView(editorBar, LinearLayout.LayoutParams(match, wrap))
+        val templateBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        templateBar.addView(smallButton("Templates") { templateUi.openList() })
+        templateBar.addView(smallButton("Save as template") { templateUi.saveCurrent() })
+        editorOverlay.addView(templateBar, LinearLayout.LayoutParams(match, wrap))
         editorInput = EditText(this).apply {
             gravity = Gravity.TOP or Gravity.START
             textSize = 16f

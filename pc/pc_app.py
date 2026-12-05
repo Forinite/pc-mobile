@@ -36,7 +36,7 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.9"
+APP_VERSION = "0.10"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
 FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders, display info"
 
@@ -787,7 +787,9 @@ def act_fs(arg):
 # ======================================================================================
 # Extract a .zip into one of the SAVED folders. Safety rules (the phone can ask, but cannot widen them):
 #  - the zip must be inside the folder shared on the Files tab, and the target must be one of the saved folders
-#  - files are never overwritten, entries that would land outside the target folder are skipped
+#  - files that already exist ARE overwritten (this is how a folder gets updated); each file is written to a temporary
+#    ".part" file first and then swapped in, so a failure never leaves a half-written file behind
+#  - entries that would land outside the target folder are ignored
 #  - extract:<request id>|<saved folder>|<zip file>      (request id "local" = the PC's own button, no answer sent to the phone)
 # ======================================================================================
 EXTRACT_USAGE = "usage: extract:<request id>|<saved folder>|<zip file>"
@@ -803,7 +805,8 @@ def _extract_zip(zpath, dest):
             total = sum(i.file_size for i in infos if not i.is_dir())
             if shutil.disk_usage(dest).free < total + 100 * 1024 * 1024:
                 return False, f"not enough free disk space (the zip needs {fmt_size(total)})"
-            done = skipped = unsafe = 0
+            done = replaced = failed = unsafe = 0
+            first_error = ""
             for info in infos:
                 name = info.filename.replace("\\", "/").lstrip("/")
                 target = os.path.abspath(os.path.join(dest, name))
@@ -813,18 +816,33 @@ def _extract_zip(zpath, dest):
                 if info.is_dir():
                     os.makedirs(target, exist_ok=True)
                     continue
-                if os.path.exists(target):
-                    skipped += 1                                   # never overwrite
+                existed = os.path.exists(target)
+                tmp = target + ".part"
+                try:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with zf.open(info) as src, open(tmp, "wb") as out:
+                        shutil.copyfileobj(src, out, 1024 * 1024)
+                    os.replace(tmp, target)                        # overwrites an existing file
+                except RuntimeError:
+                    raise                                          # password-protected: handled below
+                except OSError as e:                               # e.g. the file is open in another program, or a folder has that name
+                    failed += 1
+                    first_error = first_error or f"{name}: {e.strerror or e}"
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
                     continue
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                with zf.open(info) as src, open(target, "wb") as out:
-                    shutil.copyfileobj(src, out, 1024 * 1024)
                 done += 1
+                if existed:
+                    replaced += 1
     except zipfile.BadZipFile:
         return False, "this is not a valid zip file"
     except RuntimeError as e:
         return False, "password-protected zips are not supported" if "password" in str(e).lower() else f"zip error: {e}"
-    note = (f", {skipped} skipped (already there)" if skipped else "") + (f", {unsafe} unsafe path(s) ignored" if unsafe else "")
+    note = (f", {replaced} of them replaced an existing file" if replaced else "") + (f", {unsafe} unsafe path(s) ignored" if unsafe else "")
+    if failed:
+        return False, f"Extracted {done} file(s) into {dest}{note}, but {failed} could not be written (first problem: {first_error})"
     return True, f"Extracted {done} file(s) ({fmt_size(total)}) into {dest}{note}"
 
 
@@ -1077,7 +1095,7 @@ class App(tk.Tk):
             row=4, column=0, columnspan=2, sticky="w", padx=6, pady=2)
         self.extract_var = tk.BooleanVar(value=ExtractState.enabled)
         ttk.Checkbutton(self.settings, variable=self.extract_var, command=self.save_extract_setting,
-                        text="Let the phone extract zip files (only into the saved folders, never overwriting)").grid(
+                        text="Let the phone extract zip files (only into the saved folders; existing files are overwritten)").grid(
             row=5, column=0, columnspan=2, sticky="w", padx=6, pady=2)
         self.pair_label = ttk.Label(self.settings, text="", foreground="#555", justify="left")
         self.pair_label.grid(row=6, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
