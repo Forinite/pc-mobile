@@ -25,7 +25,7 @@ from array import array
 from dataclasses import dataclass
 from operator import itemgetter
 from datetime import datetime
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PCRemoteMVP")
@@ -38,7 +38,7 @@ MAX_TEXT = 20000                                # longest text that can be paste
 IS_WIN = sys.platform == "win32"
 APP_VERSION = "0.8"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder browsing (Files screen), display info"
+FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), display info"
 
 
 # ======================================================================================
@@ -599,6 +599,8 @@ def act_paste(arg):
 # ======================================================================================
 # Folder browsing for the phone's "Files" screen. Only NAMES (and file sizes) are ever read: no file is opened,
 # copied or sent, and nothing is run. The phone asks, the PC answers through Supabase (put_fs / fetch_fs).
+# The PC user picks ONE folder with the "Choose folder & send" button (Files tab); the phone can only ever browse inside it.
+#   fs:tree:push:<levels>:<hidden 0/1>:<folder>   (from the PC's own button) folder tree below <folder>, sent to the phone unasked
 #   fs:tree:<id>:<levels>:<hidden 0/1>:<folder>   folders below <folder>, <levels> deep (1-3)  -> {"tree": {...}}
 #   fs:list:<id>:1:<hidden 0/1>:<folder>          folders AND files of just that folder        -> {"folders": [...], "files": [...]}
 # ======================================================================================
@@ -611,6 +613,23 @@ FS_MAX_JSON = 3_500_000     # must stay under the limit in supabase/upgrade_fs.s
 
 class FsState:
     enabled = True          # the "Let the phone browse folders" checkbox
+    root = ""               # the one folder the PC user chose to share; nothing outside it is ever listed
+
+
+def _fs_inside(path, root):
+    a = os.path.normcase(os.path.abspath(path))
+    b = os.path.normcase(os.path.abspath(root))
+    return a == b or a.startswith(b.rstrip("\\/") + os.sep)
+
+
+def fmt_size(n):
+    if n is None or n < 0:
+        return ""
+    if n < 1024:
+        return f"{n} B"
+    for unit, div in (("KB", 1024), ("MB", 1024 ** 2), ("GB", 1024 ** 3)):
+        if n < div * 1024 or unit == "GB":
+            return f"{n / div:.1f} {unit}"
 
 
 def _fs_attrs(entry):
@@ -680,7 +699,7 @@ def act_fs(arg):
     def fail(msg):
         return Result(False, "Folder request failed: " + msg, fs=(req, _fs_reply(req, ok=False, err=msg)))
 
-    if not FsState.enabled:
+    if not FsState.enabled and req != "push":              # "push" = the PC user's own button, not the phone asking
         return fail("folder browsing is switched off on the PC (see the settings)")
     if not path or len(path) > 600:
         return fail("bad folder path")
@@ -691,6 +710,10 @@ def act_fs(arg):
     path = os.path.abspath(path)
     if not os.path.isdir(path):
         return fail("folder not found: " + path)
+    if not FsState.root:
+        return fail("no folder has been shared yet - on the PC use Files tab > Choose folder & send")
+    if not _fs_inside(path, FsState.root):
+        return fail("that folder is outside the folder shared from the PC")
     hidden = hid_s == "1"
     budget = {"left": FS_MAX_FOLDERS, "cut": False}
 
@@ -701,7 +724,8 @@ def act_fs(arg):
             return fail("not readable (access denied?): " + path)
         name = os.path.basename(path.rstrip("\\/")) or path
         found = FS_MAX_FOLDERS - budget["left"]
-        reply = _fs_reply(req, ok=True, op="tree", path=path, tree={"n": name, "c": kids}, cut=budget["cut"])
+        reply = _fs_reply(req, ok=True, op="tree", path=path, tree={"n": name, "c": kids}, cut=budget["cut"],
+                          hid=1 if hidden else 0, stamp=int(time.time() * 1000))
         return Result(True, f"Folder structure of {path}: {found} folder(s), {levels} level(s)" + (" (cut: too many)" if budget["cut"] else ""),
                       fs=(req, reply))
 
@@ -729,7 +753,8 @@ def act_fs(arg):
                 cut = True
         except OSError:
             continue
-    reply = _fs_reply(req, ok=True, op="list", path=path, folders=folders, files=files, cut=cut)
+    reply = _fs_reply(req, ok=True, op="list", path=path, folders=folders, files=files, cut=cut,
+                      hid=1 if hidden else 0, stamp=int(time.time() * 1000))
     return Result(True, f"Folder contents of {path}: {len(folders)} folder(s), {len(files)} file(s)" + (" (cut: too many)" if cut else ""),
                   fs=(req, reply))
 
@@ -819,6 +844,8 @@ class App(tk.Tk):
         self.cfg = load_cfg()
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
         FsState.enabled = bool(self.cfg.get("allow_fs", True))     # folder browsing from the phone
+        FsState.root = str(self.cfg.get("fs_root", "") or "")      # the folder chosen on this PC
+        self.fs_path_of, self.fs_iid_of, self.fs_files = {}, {}, {}   # Files tab bookkeeping: iid->path, path->iid, path->file list
         self.force_share = False                                    # set by the "Send clipboard now" button
         self.events = queue.Queue()
         self.last_id = 0        # highest message id displayed (de-duplication)
@@ -937,8 +964,11 @@ class App(tk.Tk):
         self.pair_label.grid(row=5, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
 
         # ---- log ----
-        frame = ttk.Frame(self)
-        frame.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        frame = ttk.Frame(self.notebook)
+        self.notebook.add(frame, text="Log")
+        self.build_files_tab()
         self.text = tk.Text(frame, state="disabled", wrap="word", font=("Consolas", 11))
         sb = ttk.Scrollbar(frame, command=self.text.yview)
         self.text.configure(yscrollcommand=sb.set)
@@ -1008,7 +1038,7 @@ class App(tk.Tk):
         if self.settings.winfo_manager():
             self.settings.pack_forget()
         else:
-            self.settings.pack(fill="x", padx=8, pady=(0, 4), before=self.text.master)
+            self.settings.pack(fill="x", padx=8, pady=(0, 4), before=self.notebook)
 
     def log(self, msg, tag=None):
         self.text.config(state="normal")
@@ -1086,6 +1116,115 @@ class App(tk.Tk):
             self.clipboard_clear()
             self.clipboard_append(s)
             self.status.config(text="Pairing string copied to clipboard", foreground="#06c")
+
+    # ---- Files tab: choose a folder, send its structure to the phone, show it here ----
+    def build_files_tab(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Files")
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", padx=4, pady=4)
+        ttk.Button(bar, text="Choose folder & send to phone", command=self.fs_choose).pack(side="left")
+        self.fs_again_b = ttk.Button(bar, text="Send again", command=self.fs_send_again)
+        self.fs_again_b.pack(side="left", padx=(6, 0))
+        self.fs_hidden_var = tk.BooleanVar(value=bool(self.cfg.get("fs_hidden", False)))
+        ttk.Checkbutton(bar, text="Include hidden", variable=self.fs_hidden_var, command=self.save_fs_hidden).pack(side="left", padx=10)
+        self.fs_root_label = ttk.Label(tab, text=FsState.root or "No folder shared yet. Click the button, pick a folder, and it is sent to the phone.",
+                                       foreground="#555")
+        self.fs_root_label.pack(fill="x", padx=6)
+        box = ttk.Frame(tab)
+        box.pack(fill="both", expand=True, padx=4, pady=4)
+        self.fs_tree = ttk.Treeview(box, show="tree", selectmode="browse")
+        sb = ttk.Scrollbar(box, command=self.fs_tree.yview)
+        self.fs_tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.fs_tree.pack(side="left", fill="both", expand=True)
+
+    def save_fs_hidden(self):
+        self.cfg["fs_hidden"] = bool(self.fs_hidden_var.get())
+        if self.cfg.get("url"):
+            save_cfg(self.cfg)
+
+    def fs_choose(self):
+        if not self.pairing_string():
+            messagebox.showinfo("PC Remote", "Pair with the phone first (settings).")
+            return
+        path = filedialog.askdirectory(title="Folder to share with the phone", mustexist=True, initialdir=FsState.root or None)
+        if not path:
+            return
+        path = os.path.normpath(path)
+        FsState.root = path
+        self.cfg["fs_root"] = path
+        save_cfg(self.cfg)
+        self.fs_root_label.config(text=path)
+        self.fs_send_again()
+
+    def fs_send_again(self):
+        if not FsState.root:
+            self.fs_choose()
+            return
+        hid = "1" if self.fs_hidden_var.get() else "0"
+        self.run_action(f"fs:tree:push:2:{hid}:{FsState.root}", "PC")        # goes through the same safe code as a phone request
+        self.notebook.select(self.notebook.index("end") - 1)
+
+    def _fs_insert(self, parent, path, name, folder):
+        iid = self.fs_tree.insert(parent, "end", text=name, tags=("dir" if folder else "file",))
+        self.fs_path_of[iid] = path
+        if folder:
+            self.fs_iid_of[path] = iid
+        return iid
+
+    def _fs_add_files(self, iid, path):
+        for name, size in self.fs_files.get(path, []):
+            extra = fmt_size(size)
+            self.fs_tree.insert(iid, "end", text=name + (f"    ({extra})" if extra else ""), tags=("file",))
+
+    def _fs_fill(self, iid, path, nodes):
+        for n in nodes:
+            p = os.path.join(path, n["n"])
+            child = self._fs_insert(iid, p, "\U0001F4C1 " + n["n"], True)
+            if "c" in n:
+                self._fs_fill(child, p, n["c"])
+            elif n.get("e"):
+                self.fs_tree.insert(child, "end", text="(not readable)")
+        self._fs_add_files(iid, path)
+
+    def fs_apply(self, data):
+        """Show what was just sent to the phone (a pushed tree, or a folder the phone refreshed) in the Files tab."""
+        if not data.get("ok"):
+            return
+        tv, path, op = self.fs_tree, data.get("path", ""), data.get("op")
+        try:
+            if op == "tree":
+                if data.get("req") == "push":
+                    tv.delete(*tv.get_children())
+                    self.fs_path_of.clear(); self.fs_iid_of.clear(); self.fs_files.clear()
+                    iid = self._fs_insert("", path, "\U0001F4C1 " + (os.path.basename(path.rstrip("\\/")) or path), True)
+                else:
+                    iid = self.fs_iid_of.get(path)
+                    if iid is None:
+                        return
+                    tv.delete(*tv.get_children(iid))
+                self._fs_fill(iid, path, data["tree"].get("c") or [])
+                tv.item(iid, open=True)
+            elif op == "list":
+                iid = self.fs_iid_of.get(path)
+                if iid is None:
+                    return
+                self.fs_files[path] = data.get("files", [])
+                names = set(data.get("folders", []))
+                have = set()
+                for c in tv.get_children(iid):
+                    base = os.path.basename(self.fs_path_of.get(c, ""))
+                    if "file" in tv.item(c, "tags") or base not in names:
+                        tv.delete(c)                      # old file rows and folders that no longer exist
+                    else:
+                        have.add(base)
+                for nm in sorted(names - have, key=str.lower):
+                    self._fs_insert(iid, os.path.join(path, nm), "\U0001F4C1 " + nm, True)
+                self._fs_add_files(iid, path)
+                tv.item(iid, open=True)
+        except tk.TclError:
+            pass
 
     # ---- running actions (shared by phone messages and GUI icons) ----
     def run_action(self, text, source):
@@ -1322,6 +1461,11 @@ class App(tk.Tk):
             return
         mark = "\u2714" if res.ok else "\u2716"      # (no backslashes inside f-string braces: Python 3.11 in CI)
         self.log(f"   {mark} {res.text}\n", "ok" if res.ok else "err")
+        if res.fs and res.ok:
+            try:
+                self.fs_apply(json.loads(res.fs[1]))
+            except Exception:
+                pass
         if res.ok and res.value is not None:
             self.vol_var.set(res.value)                            # slider follows commands sent from the phone
             self.vol_label.config(text=f"{res.value}%")

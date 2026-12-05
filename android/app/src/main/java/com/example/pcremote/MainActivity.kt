@@ -410,6 +410,7 @@ class MainActivity : Activity() {
         }
         portraitRoot.visibility = if (i == 0) View.VISIBLE else View.GONE
         files.visibility = if (i == 1) View.VISIBLE else View.GONE
+        files.onShown(i == 1)
         tabRemote.alpha = if (i == 0) 1f else 0.5f
         tabFiles.alpha = if (i == 1) 1f else 0.5f
     }

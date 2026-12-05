@@ -96,24 +96,33 @@ Feel and sizes are constants at the bottom of `ScreenshotView` in `MainActivity.
 `enter` presses the Enter key in whichever window has focus on the PC. Phone: the **Enter** button in the quick-button row (portrait) or the ⏎ icon in the second icon column (landscape).
 PC: an **Enter** button in the second toolbar row (3-second delay, like the other keyboard buttons, so you can click into the target window first).
 
-## Files screen (phone) - browse the PC's folders
-The phone app now has two tabs at the top: **Remote** (everything above) and **Files**.
-The PC reads folder and file **names** (plus file sizes) with plain `os.scandir`; it never opens, copies or sends a file, and never runs anything in a terminal. Switch it off with
-"Let the phone browse folders" in the PC's settings (⚙).
+## Files: share a folder from the PC, browse it on the phone
+The folder structure is **sent from the PC**; nobody types a path on the phone.
+The PC reads folder and file **names** (plus file sizes) with Python's `os.scandir`. It never opens, copies or sends a file, and it never starts a terminal or runs any command for this.
+Switch the phone's follow-up requests off with "Let the phone browse folders" in the PC's settings (⚙).
 
-**How to use it**
-1. Files tab → type a starting folder (e.g. `C:\Users\Name`) → **Load**. The PC sends that folder's sub-folders, two levels deep. Nothing above the starting folder is ever requested or shown.
-2. Tap a folder to open it as the next column to the right. Column 1 and 2 are "sidebars", column 3 takes the rest of the screen. A 4th column squeezes the oldest one into a thin vertical strip with the folder name written upwards; tap a strip to jump back to it. The Back button closes the newest column.
-3. Folders whose contents have not been read yet are fetched automatically when you open them (always one level ahead, so the next tap is instant).
-4. **Files:** the **↻** button at the top of a column asks the PC for the file names (with size) of that one folder, and for its folder names again (in case new folders appeared). Files are never fetched automatically.
-5. **Hidden** (tick box) includes hidden/system folders and files in the *next* requests (AppData, `$Recycle.Bin`... stay out by default).
-6. **▾** lists every starting folder you have loaded before.
+**On the PC** - new **Files** tab next to **Log**
+1. Click **Choose folder & send to phone** and pick a folder (e.g. `C:\Users\Name`). The PC reads the folder tree below it (2 levels deep) and sends it to the phone.
+2. The same tree is shown in the Files tab (folders; files appear under a folder once the phone has refreshed it). **Send again** re-sends it; **Include hidden** adds hidden/system folders (AppData, `$Recycle.Bin`... stay out by default).
+3. That one folder is the only place the phone can ever look: requests for anything outside it are refused by the PC. The choice is remembered, so it still applies after restarting the PC app.
 
-**Remembered:** everything the phone receives is kept in a private file in the app (`fs_tree.json`), together with which folders you had open, so it all comes back after restarting the app. Refreshing a folder updates what the phone knows and keeps what it knows about unchanged sub-folders. Pairing with a different PC clears it.
+**On the phone** - Files tab (next to Remote)
+1. Open the Files tab: the folder the PC sent appears by itself within a few seconds. **Folders ▾** lists every folder received so far.
+2. Tap a folder to open it as the next column to the right. Columns 1 and 2 are sidebars, column 3 takes the rest of the screen. A 4th column squeezes the oldest into a thin vertical strip with the folder name written upwards; tap a strip to jump back. The Back button closes the newest column.
+3. Folders not read yet are fetched when you open them (always one level ahead, so the next tap is instant).
+4. **Files:** the **↻** at the top of a column asks the PC for the file names (with size) of that one folder, and its folder names again (in case new folders appeared). Files are never fetched automatically.
 
-**Limits:** at most 2,000 folders per tree answer and 2,000 folders / 3,000 files per ↻ (the status line says "cut" when it happens). Junctions/links are listed but not entered. Answers take a few seconds (the PC checks for messages every 2 s, the phone checks for the answer every ~1 s); no answer after 60 s shows a message.
+**Remembered:** everything the phone receives is kept in a private file in the app (`fs_tree.json`) with which folders you had open, so it all returns after restarting the app. Refreshing a folder keeps what the phone knows about unchanged subfolders. Pairing with a different PC clears it.
 
-**Protocol (for reference):** `fs:tree|list:<id>:<levels>:<hidden 0/1>:<folder>` goes to the PC as an ordinary message; the PC stores the JSON answer with `put_fs`, the phone reads it with `fetch_fs`. Only the newest 20 answers per pairing are kept on the server.
+**Limits:** at most 2,000 folders per tree answer and 2,000 folders / 3,000 files per ↻ (the status line says "cut"). Junctions/links are listed but not entered. A phone refresh takes a few seconds; no answer after 60 s shows a message.
+
+**Protocol (for reference):** the PC button sends the tree under the fixed request id `push` (`put_fs`); the phone checks `fetch_fs('push')` while the Files tab is open and ignores one it already has (by its `stamp`). Phone refreshes use `fs:tree|list:<id>:<levels>:<hidden>:<folder>` as an ordinary message, answered under that id. Only the newest 20 answers per pairing are kept on the server.
+
+## Antivirus flags the PC exe
+Folder sharing adds nothing that antivirus tools look for (no terminal, no commands, no file contents). If the exe is flagged, the usual reasons are that it is an unsigned PyInstaller one-file exe (a very common false positive) and that the app presses keys, moves the mouse, takes screenshots and reads the clipboard (it has to, that is what it is for).
+Two ways around it:
+- **Run from source:** install Python 3.10+ (with tcl/tk), then double-click `pc/run_from_source.bat`. No exe, no pip packages.
+- Keep the exe but add an exception in your antivirus for it, or report it to the vendor as a false positive.
 
 ## Which version am I running?
 - PC: the window title and the first line of the log show `v0.8 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.

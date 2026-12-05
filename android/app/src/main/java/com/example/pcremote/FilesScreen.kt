@@ -11,7 +11,6 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
@@ -21,10 +20,7 @@ import android.text.style.RelativeSizeSpan
 import android.util.Log
 import android.view.Gravity
 import android.view.View
-import android.view.inputmethod.EditorInfo
 import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -61,7 +57,8 @@ class FsNode(val name: String) {
 
 /**
  * The "Files" screen: browse the PC's folders in side-by-side columns (like a file manager's column view).
- *  - Type a starting folder and tap Load: the PC sends the folder tree below it (2 levels), nothing above it.
+ *  - On the PC, "Choose folder & send" shares one folder: the PC pushes the folder tree below it (2 levels) and
+ *    this screen picks it up by itself. Nothing above that folder is ever requested, and nothing is typed on the phone.
  *  - Tap a folder to open it as the next column. With 3 columns the last one takes the rest of the screen;
  *    older columns shrink to thin vertical strips (tap a strip to go back to it).
  *  - The refresh button at the top of a column asks the PC for the files (names + sizes) and folders of that one folder.
@@ -81,11 +78,10 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     private val pending = LinkedHashMap<String, Pending>()                // requests waiting for the PC's answer (UI thread only)
     private val busy = AtomicBoolean(false)
     private var polling = false
-    private var showHidden = false
+    private var showHidden = false                                       // copied from what the PC sent ("Include hidden" on the PC)
+    private var shown = false                                             // the Files tab is on screen -> look for folders pushed by the PC
     private val colScrolls = LinkedHashMap<String, ScrollView>()          // folder path -> its list, to keep scroll positions
     private val scrollMemo = HashMap<String, Int>()
-    private lateinit var pathInput: EditText
-    private lateinit var hiddenBox: CheckBox
     private lateinit var statusView: TextView
     private lateinit var columnsHost: LinearLayout
 
@@ -104,33 +100,10 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         }
 
         val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        pathInput = EditText(activity).apply {
-            hint = "Folder on the PC, e.g. C:\\Users\\Name"
-            textSize = 14f
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            imeOptions = EditorInfo.IME_ACTION_GO
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_GO) { loadRoot(); true } else false
-            }
-        }
-        row1.addView(pathInput, LinearLayout.LayoutParams(0, wrap, 1f))
-        row1.addView(btn("▾") { pickRoot() })
-        row1.addView(btn("Load") { loadRoot() })
-        addView(row1, LinearLayout.LayoutParams(match, wrap))
-
-        val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        hiddenBox = CheckBox(activity).apply {
-            text = "Hidden"; textSize = 12f
-            setOnCheckedChangeListener { _, checked ->
-                showHidden = checked
-                prefs.edit().putBoolean("fs_hidden", checked).apply()
-            }
-        }
-        row2.addView(hiddenBox)
         statusView = TextView(activity).apply { textSize = 11f; setTextColor(Color.GRAY); maxLines = 2 }
-        row2.addView(statusView, LinearLayout.LayoutParams(0, wrap, 1f))
-        addView(row2, LinearLayout.LayoutParams(match, wrap))
+        row1.addView(statusView, LinearLayout.LayoutParams(0, wrap, 1f))
+        row1.addView(btn("Folders ▾") { pickRoot() })
+        addView(row1, LinearLayout.LayoutParams(match, wrap))
 
         columnsHost = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         addView(columnsHost, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(4) })
@@ -143,7 +116,13 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     // ---------------- lifecycle hooks (called by MainActivity) ----------------
 
-    fun onResume() { if (pending.isNotEmpty()) ensurePolling() }
+    fun onResume() { if (pending.isNotEmpty() || shown) ensurePolling() }
+
+    /** MainActivity tells us when the Files tab is visible: only then do we look for folders the PC pushed. */
+    fun onShown(visible: Boolean) {
+        shown = visible
+        if (visible) ensurePolling()
+    }
     fun onPause() { ui.removeCallbacks(pollTick); polling = false }
 
     /** Back button: close the newest column first. Returns true if it did something. */
@@ -159,7 +138,6 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     fun restore() {
         roots.clear(); openByRoot.clear(); rootPath = ""; openNames = mutableListOf()
         showHidden = prefs.getBoolean("fs_hidden", false)
-        hiddenBox.isChecked = showHidden
         val room = host.roomId()
         val f = File(activity.filesDir, FILE)
         if (room.isNotEmpty() && f.exists()) {
@@ -186,34 +164,24 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             Log.w(TAG, "could not read the open folders: ${e.message}")
         }
         val last = prefs.getString("fs_last", "") ?: ""
-        if (roots.containsKey(last)) switchRoot(last) else { pathInput.setText(last); rebuild() }
+        if (roots.containsKey(last)) switchRoot(last) else rebuild()
     }
 
     /** Paired with a different PC: its folders are not this PC's, so forget everything. */
     fun onRoomChanged() {
         pending.clear()
         roots.clear(); openByRoot.clear(); rootPath = ""; openNames = mutableListOf()
-        prefs.edit().remove("fs_last").remove("fs_open").apply()
+        prefs.edit().remove("fs_last").remove("fs_open").remove("fs_push_stamp").apply()
         writer.execute { File(activity.filesDir, FILE).delete() }
-        pathInput.setText("")
         say("")
         rebuild()
     }
 
     // ---------------- actions ----------------
 
-    private fun loadRoot() {
-        val p = pathInput.text.toString().trim().trim('"')      // "Copy as path" in Explorer adds quotes
-        if (p.isEmpty()) { toast("Type a folder path first."); return }
-        if (host.roomId().isEmpty()) { toast("Pair with the PC first."); return }
-        switchRoot(p)
-        askPc("tree", emptyList(), 2)
-    }
-
     private fun switchRoot(p: String) {
         rootPath = p
         openNames = openByRoot.getOrPut(p) { mutableListOf() }
-        pathInput.setText(p)
         prefs.edit().putString("fs_last", p).apply()
         persistOpen()
         rebuild()
@@ -221,9 +189,9 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun pickRoot() {
         val paths = roots.keys.toList()
-        if (paths.isEmpty()) { toast("No folder has been loaded yet."); return }
+        if (paths.isEmpty()) { toast("The PC has not sent a folder yet."); return }
         AlertDialog.Builder(activity)
-            .setTitle("Loaded folders")
+            .setTitle("Folders received from the PC")
             .setItems(paths.toTypedArray()) { _, i -> switchRoot(paths[i]) }
             .show()
     }
@@ -270,9 +238,10 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         override fun run() {
             polling = false
             expire()
-            if (pending.isEmpty()) return
+            if (pending.isEmpty() && !shown) return
             if (busy.compareAndSet(false, true)) {
-                val reqs = pending.keys.toList()
+                val reqs = pending.keys.toMutableList()
+                if (shown) reqs.add(PUSH)                                  // folders the PC sends on its own
                 thread {
                     try {
                         for (req in reqs) {
@@ -300,7 +269,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     private fun ensurePolling() {
         if (polling) return
         polling = true
-        ui.postDelayed(pollTick, 1200)
+        ui.postDelayed(pollTick, if (pending.isEmpty()) 2500L else 1200L)
     }
 
     private fun expire() {
@@ -314,7 +283,21 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun onAnswer(body: String) {
         val o = try { JSONObject(body) } catch (e: Exception) { say("The PC sent an answer that could not be read."); return }
-        val p = pending.remove(o.optString("req")) ?: return
+        val reqId = o.optString("req")
+        val p: Pending
+        if (reqId == PUSH) {                                        // the PC pressed "Choose folder & send"
+            if (!o.optBoolean("ok", false)) return
+            val stamp = o.optLong("stamp", 0L)
+            if (stamp == prefs.getLong("fs_push_stamp", -1L)) return   // already received
+            val path = o.optString("path")
+            if (path.isEmpty()) return
+            prefs.edit().putLong("fs_push_stamp", stamp).putBoolean("fs_hidden", o.optInt("hid", 0) == 1).apply()
+            showHidden = o.optInt("hid", 0) == 1
+            switchRoot(path)
+            p = Pending(PUSH, "tree", path, emptyList(), 0L)
+        } else {
+            p = pending.remove(reqId) ?: return
+        }
         if (!o.optBoolean("ok", false)) { say("PC: " + o.optString("err", "request failed")); rebuild(); return }
         val now = System.currentTimeMillis()
         val clock = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(now))
@@ -325,7 +308,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             val node = nodeUnder(rootNode, p.names) ?: run { say("That folder is no longer in the list."); rebuild(); return }
             node.children = mergeChildren(node.children, tree.optJSONArray("c"))
             node.unreadable = false
-            say("Folders updated $clock$cut")
+            say((if (reqId == PUSH) "Folders received from the PC " else "Folders updated ") + clock + cut)
         } else {
             val node = nodeAt(p.rootPath, p.names) ?: run { say("That folder is no longer in the list."); rebuild(); return }
             val folders = o.optJSONArray("folders") ?: JSONArray()
@@ -458,7 +441,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val rootNode = roots[rootPath]
         if (rootNode == null) {
             val msg = if (pending.isNotEmpty()) "Waiting for the PC…"
-                else "Type a folder path above and tap Load.\n\nExample: C:\\Users\\Name\n\nThe phone remembers everything it receives."
+                else "Nothing here yet.\n\nOn the PC: open the Files tab, click \"Choose folder & send to phone\" and pick a folder. It appears here by itself.\n\nThe phone remembers everything it receives."
             columnsHost.addView(TextView(activity).apply {
                 text = msg; textSize = 13f; setTextColor(Color.GRAY); setPadding(dp(8), dp(16), dp(8), 0)
             }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
@@ -605,6 +588,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private companion object {
         const val TAG = "PCRemote"
+        const val PUSH = "push"                                 // request id the PC uses for folders it sends unasked
         const val FILE = "fs_tree.json"
         const val TIMEOUT_MS = 60_000L                          // no answer after this long = failed
     }
