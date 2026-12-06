@@ -105,9 +105,27 @@ Saved blocks of text with blanks. Open the editor (tap the text, or the ✎ butt
 - Press and hold a template for **Load into the text box (to edit it)** or **Delete**. To change one, load it, edit, and Save as template with the same name.
 Templates are kept in the app's private storage and survive restarting the app.
 
+## Look and feel (v0.11)
+**Phone, portrait** - one thumb-friendly screen:
+- **Top:** app name and whether you are paired (green/red dot), plus *Landscape* and *Pairing* (the pairing form opens in a card and also shows the app version).
+- **Middle:** the screen in a rounded box that takes all spare height. Floating on it: the screenshot status light with the size and time of the last screenshot (tap it for details), the pointer position, and the blue **Screenshot** button. Tap the screen to place the pointer.
+- **Under it:** **Move PC mouse here** and **Click**, then a row of chips you can swipe sideways: Right-click, Double-click, Enter, Select all, Copy on PC, **Volume** (a slider; the PC changes when you let go), Display info.
+- **Clipboard card:** text copied on the PC (or typed here). **Edit**, **Copy to phone**, **Paste on PC**.
+- **Activity line:** the last thing sent (✔ sent, ✔✔ received by the PC). Tap it for the raw message box and the full log, which no longer take space on the main screen.
+- **Bottom navigation:** Remote | Files.
+- Follows the phone's **light or dark** mode (including the status and navigation bars).
+**Phone, text editor and Files screen** use the same buttons and colours; in the Files screen the file filter and the zip target are drop-down menus instead of fixed boxes.
+**PC window** - flat light theme with four blocks: the header (name, version, connection status, Settings), cards for *Screen and sound*, *Mouse* and *Keyboard and clipboard* with labelled buttons (the blue one is the main action of each card), and the tabs *Activity log* (with a Clear button) and *Files*. The 3-second countdown for delayed clicks and keys appears as an orange banner in the header only while it counts. Settings are grouped into *Connection* and *What the phone may do*.
+
+## App icon
+A blue rounded square with a monitor and a mouse pointer on it.
+- **Phone:** launcher icon in all sizes. On Android 8+ it is an *adaptive* icon (so it takes the shape your launcher uses), and on Android 13+ there is also a one-colour version for themed icons. Android 7 uses the plain pictures in `res/mipmap-*`.
+- **PC:** the same picture in the window's title bar and taskbar and as a small logo in the header (embedded in `pc/app_icon.py`, so the exe needs no extra file). The exe file itself gets `pc/icon.ico` (both build scripts pass `--icon`).
+- `assets/icon-512.png` is the full-size picture, e.g. for a store listing or a shortcut.
+
 ## Enter key
-`enter` presses the Enter key in whichever window has focus on the PC. Phone: the **Enter** button in the quick-button row (portrait) or the ⏎ icon in the second icon column (landscape).
-PC: an **Enter** button in the second toolbar row (3-second delay, like the other keyboard buttons, so you can click into the target window first).
+`enter` presses the Enter key in whichever window has focus on the PC. Phone: the **Enter ⏎** chip in the row of chips under the Move / Click buttons (portrait), or the ⏎ icon in the second icon column (landscape).
+PC: an **Enter** button in the *Keyboard and clipboard* card (3-second delay, like the other keyboard buttons, so you can click into the target window first).
 
 ## Files: share a folder from the PC, browse it on the phone
 The folder structure is **sent from the PC**; nobody types a path on the phone.
@@ -153,8 +171,8 @@ Two ways around it:
 - Keep the exe but add an exception in your antivirus for it, or report it to the vendor as a false positive.
 
 ## Which version am I running?
-- PC: the window title and the first line of the log show `v0.10 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
-- Phone: "Version 0.10.N" under the title.
+- PC: the window title and the first line of the log show `v0.12 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
+- Phone: "Version 0.12.N" under the title.
 
 ## Updating the phone app without uninstalling
 Android only installs an APK over an existing app if it is signed with the **same key** and has a **higher versionCode**. The build now does both: it signs with the fixed key in `android/keystore/pcremote.jks` and sets versionCode from the GitHub run number.

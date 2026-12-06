@@ -1,6 +1,7 @@
 package com.example.pcremote
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -11,6 +12,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
@@ -19,8 +21,12 @@ import android.os.SystemClock
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.util.Base64
 import android.util.Log
 import android.view.Gravity
@@ -32,8 +38,10 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
@@ -93,8 +101,11 @@ class MainActivity : Activity() {
     private lateinit var portraitRoot: LinearLayout
     private lateinit var appRoot: LinearLayout            // tab bar + (Remote | Files); hidden as a whole in landscape mode
     private lateinit var files: FilesScreen
-    private lateinit var tabRemote: Button
-    private lateinit var tabFiles: Button
+    private lateinit var tabRemote: TextView
+    private lateinit var tabFiles: TextView
+    private lateinit var screenCard: FrameLayout          // the rounded box that holds the screenshot and its overlay chips
+    private lateinit var activityLine: TextView           // portrait: last thing sent to the PC
+    private lateinit var activityPanel: LinearLayout      // raw-message box + log, shown in a dialog
     private var currentTab = 0
     private lateinit var landscapeRoot: LinearLayout
     private lateinit var shotParams: LinearLayout.LayoutParams   // where the screenshot box sits in portrait
@@ -152,9 +163,10 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Ui.init(this)
         val pad = dp(12)
-        // Not scrollable on purpose: the screenshot box stays fixed in the middle and always visible.
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+        // Not scrollable on purpose: the screenshot box stays in the middle and takes whatever height the controls leave.
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, dp(4), pad, dp(8)) }
         files = FilesScreen(this, object : FilesHost {
             override fun roomId(): String = room
             override fun sendCommand(text: String, label: String, onDone: (String?) -> Unit) {
@@ -166,128 +178,174 @@ class MainActivity : Activity() {
             }
         })
 
-        fun label(t: String, size: Float = 14f) = TextView(this).apply { text = t; textSize = size }
-        fun smallButton(t: String, onClick: () -> Unit) = Button(this).apply {
-            text = t; isAllCaps = false; setOnClickListener { onClick() }
+        fun label(t: String, size: Float = 14f) = TextView(this).apply { text = t; textSize = size; setTextColor(Ui.text) }
+        fun smallButton(t: String, onClick: () -> Unit) = UiButton(this, UiKind.TONAL, compact = true).apply {
+            text = t; setOnClickListener { onClick() }
         }
         val match = LinearLayout.LayoutParams.MATCH_PARENT
         val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
 
-        // ---- header: title, pairing status, and a button that shows/hides the pairing form ----
-        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        header.addView(label("PC Remote", 20f), LinearLayout.LayoutParams(0, wrap, 1f))
-        pairStatus = label("", 12f)
-        header.addView(pairStatus)
-        header.addView(smallButton("Landscape") { enterLandscape() })
-        header.addView(smallButton("Pair") {
-            pairBox.visibility = if (pairBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        // ---- app bar: title + pairing state on the left, Landscape and Pairing on the right ----
+        val appBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titles.addView(label("PC Remote", 20f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+        pairStatus = label("", 12f).apply { setTextColor(Ui.muted) }
+        titles.addView(pairStatus)
+        appBar.addView(titles, LinearLayout.LayoutParams(0, wrap, 1f))
+        appBar.addView(UiButton(this, UiKind.TEXT, compact = true).apply {
+            text = "Landscape"; contentDescription = "Full-screen landscape mode"; setOnClickListener { enterLandscape() }
         })
-        root.addView(header)
-        root.addView(label("Version ${versionName()}", 11f).apply { setTextColor(Color.GRAY) })
+        appBar.addView(UiButton(this, UiKind.TEXT, compact = true).apply {
+            text = "Pairing"
+            setOnClickListener { pairBox.visibility = if (pairBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+        })
+        root.addView(appBar, LinearLayout.LayoutParams(match, dp(52)))
 
-        pairBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        pairBox = Ui.card(this).apply { visibility = View.GONE }
+        pairBox.addView(label("Pair with your PC", 15f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
+        pairBox.addView(label("On the PC open Settings, tap \"Copy pairing string\", then paste it here.", 12f).apply { setTextColor(Ui.muted) })
         val pairInput = EditText(this).apply {
-            hint = "Paste the pairing string from the PC app"
+            hint = "Pairing string"
             minLines = 2
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         }
-        pairBox.addView(pairInput)
-        pairBox.addView(smallButton("Save pairing") {
-            val before = room
-            if (applyPairing(pairInput.text.toString())) {
-                prefs.edit().putString("pairing", pairInput.text.toString().trim()).apply()
-                pairInput.setText("")
-                if (room != before) { resetShot(); resetClip(); files.onRoomChanged() }   // a different PC: its screenshots/text are not this PC's
-                updatePairStatus()
-                pairBox.visibility = View.GONE
-            } else toast("That is not a valid pairing string.")
-        })
-        root.addView(pairBox)
+        Ui.styleField(pairInput)
+        pairBox.addView(pairInput, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+        pairBox.addView(UiButton(this, UiKind.PRIMARY).apply {
+            text = "Save pairing"
+            setOnClickListener {
+                val before = room
+                if (applyPairing(pairInput.text.toString())) {
+                    prefs.edit().putString("pairing", pairInput.text.toString().trim()).apply()
+                    pairInput.setText("")
+                    if (room != before) { resetShot(); resetClip(); files.onRoomChanged() }   // a different PC: its screenshots/text are not this PC's
+                    updatePairStatus()
+                    pairBox.visibility = View.GONE
+                } else toast("That is not a valid pairing string.")
+            }
+        }, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+        pairBox.addView(label("App version ${versionName()}", 11f).apply { setTextColor(Ui.muted); setPadding(0, dp(8), 0, 0) })
+        root.addView(pairBox, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
 
-        // ---- the screenshot box: fixed, takes all spare height, always visible ----
+        // ---- the screen: a rounded box that takes all spare height. Status, pointer and the Screenshot button float on it. ----
+        screenCard = FrameLayout(this)
+        Ui.clipRounded(screenCard, Ui.dpf(this, 16))
         shotView = ScreenshotView(this).apply {
             minimumHeight = dp(160)
             onPointerChanged = { fx, fy -> updatePointerInfo(fx, fy) }
             onEmptyTap = { toast("Take a screenshot first (Screenshot button).") }
         }
-        shotParams = LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(6) }
-        root.addView(shotView, shotParams)
-        shotIndex = root.indexOfChild(shotView)
-        shotInfo = label("No screenshot yet", 12f)
+        screenCard.addView(shotView, FrameLayout.LayoutParams(match, match))
+        shotInfo = TextView(this).apply {
+            text = "No screenshot yet"; textSize = 11f; setTextColor(Color.WHITE)
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(200)
+        }
         dotPortrait = StatusDot(this, dp(10))
-        val shotInfoRow = LinearLayout(this).apply {
+        val statusChip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setOnClickListener { toast("Screenshot status: $shotStateDetail") }   // tap the dot or the line for the details
+            background = Ui.shape(Ui.scrim, Ui.dpf(this@MainActivity, 14))
+            setPadding(dp(8), dp(5), dp(10), dp(5))
+            setOnClickListener { toast("Screenshot status: $shotStateDetail") }   // tap for the details
         }
-        shotInfoRow.addView(dotPortrait, LinearLayout.LayoutParams(dp(10), dp(10)).apply { setMargins(0, 0, dp(6), 0) })
-        shotInfoRow.addView(shotInfo, LinearLayout.LayoutParams(0, wrap, 1f))
-        root.addView(shotInfoRow)
-
-        // ---- pointer readout + the two main buttons ----
-        pointerInfo = label("Tap the screenshot to place a pointer", 12f)
-        root.addView(pointerInfo)
-        val main = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        main.addView(smallButton("Screenshot") { requestScreenshot() }, LinearLayout.LayoutParams(0, wrap, 1f))
-        moveBtn = smallButton("Move PC mouse here") { moveMouse() }.apply { isEnabled = false }
-        main.addView(moveBtn, LinearLayout.LayoutParams(0, wrap, 1.4f))
-        main.addView(smallButton("Click") { clickMouse("left") }, LinearLayout.LayoutParams(0, wrap, 0.8f))
-        root.addView(main)
-
-        // ---- quick presets ----
-        val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for ((name, command) in listOf("vol 50" to "volume:50", "mute" to "volume:mute",
-                "display" to "display:info", "right-click" to "click:right", "Enter" to "enter")) {
-            quick.addView(smallButton(name) { send(command, false) }, LinearLayout.LayoutParams(0, wrap, 1f))
+        statusChip.addView(dotPortrait, LinearLayout.LayoutParams(dp(10), dp(10)).apply { setMargins(0, 0, dp(6), 0) })
+        statusChip.addView(shotInfo)
+        screenCard.addView(statusChip, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START).apply { setMargins(dp(10), dp(10), 0, 0) })
+        pointerInfo = TextView(this).apply {
+            text = "Tap the screen to place the pointer"; textSize = 11f; setTextColor(Color.WHITE)
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(190)
+            background = Ui.shape(Ui.scrim, Ui.dpf(this@MainActivity, 14))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
         }
-        root.addView(quick)
+        screenCard.addView(pointerInfo, FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(10), 0, 0, dp(10)) })
+        screenCard.addView(UiButton(this, UiKind.PRIMARY, radiusDp = 22).apply {
+            text = "📷  Screenshot"
+            contentDescription = "Take a new screenshot"
+            elevation = Ui.dpf(this@MainActivity, 3)
+            setOnClickListener { requestScreenshot() }
+        }, FrameLayout.LayoutParams(wrap, dp(44), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(10), dp(10)) })
+        root.addView(screenCard, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(2) })
 
-        // ---- text row, one slim line: [^A][^C][x2] [tiny preview of the copied text] [edit][Copy][Paste] ----
-        fun tiny(t: String, description: String, widthDp: Int, onClick: () -> Unit) = Button(this).apply {
-            text = t; textSize = 11f; isAllCaps = false; contentDescription = description
-            minWidth = 0; minHeight = 0; minimumWidth = 0; minimumHeight = 0
-            setPadding(0, 0, 0, 0)
-            setOnClickListener { onClick() }
-        }.let { b -> b to LinearLayout.LayoutParams(dp(widthDp), dp(36)) }
-        val clipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        for ((b, lp) in listOf(
-            tiny("^A", "Select all on the PC (Ctrl+A)", 34) { pcAction("select:all", "Select all sent") },
-            tiny("^C", "Copy on the PC (Ctrl+C); the copied text appears here", 34) { pcAction("copy", "Copy sent") },
-            tiny("×2", "Double-click", 34) { pcAction("click:double", "Double-click sent") },
-        )) clipRow.addView(b, lp)
+        // ---- main actions: put the pointer on the screenshot, then Move / Click ----
+        val rowA = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        moveBtn = UiButton(this, UiKind.PRIMARY).apply {
+            text = "Move PC mouse here"; isEnabled = false; setOnClickListener { moveMouse() }
+        }
+        rowA.addView(moveBtn, LinearLayout.LayoutParams(0, dp(44), 1.5f))
+        rowA.addView(UiButton(this, UiKind.TONAL).apply { text = "Click"; setOnClickListener { clickMouse("left") } },
+            LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(8), 0, 0, 0) })
+        root.addView(rowA, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
+
+        // ---- everything else as a row of chips you can swipe sideways ----
+        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun chip(t: String, description: String, onClick: () -> Unit) {
+            chips.addView(UiButton(this, UiKind.OUTLINE, compact = true, radiusDp = 18).apply {
+                text = t; contentDescription = description; setOnClickListener { onClick() }
+            }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(0, 0, dp(6), 0) })
+        }
+        chip("Right-click", "Right-click at the pointer") { clickMouse("right") }
+        chip("Double-click", "Double-click at the pointer") { pcAction("click:double", "Double-click sent") }
+        chip("Enter ⏎", "Press Enter on the PC") { pcAction("enter", "Enter sent") }
+        chip("Select all", "Select all on the PC (Ctrl+A)") { pcAction("select:all", "Select all sent") }
+        chip("Copy on PC", "Copy on the PC (Ctrl+C); the copied text appears in the clipboard box below") { pcAction("copy", "Copy sent") }
+        chip("Volume", "Change the PC volume") { showVolume() }
+        chip("Display info", "Ask the PC for its screen size") { send("display:info", false) }
+        root.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(chips) },
+            LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+
+        // ---- clipboard: text copied on the PC (or typed here). Edit it, keep it on the phone, or paste it on the PC. ----
+        val clipCard = Ui.card(this, radiusDp = 16, padDp = 8)
         clipPreview = TextView(this).apply {
-            textSize = CLIP_PREVIEW_SP                       // deliberately tiny so it barely takes any room
+            textSize = 13f
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            hint = "Copied or typed text shows here"
-            setHintTextColor(Color.GRAY)
-            setTextColor(Color.DKGRAY)
-            background = GradientDrawable().apply { setColor(Color.rgb(238, 238, 238)); cornerRadius = dp(6).toFloat() }
+            hint = "Text copied on the PC (or typed here) appears here"
+            setHintTextColor(Ui.muted)
+            setTextColor(Ui.text)
+            gravity = Gravity.CENTER_VERTICAL
+            minHeight = dp(38)
             setPadding(dp(6), dp(2), dp(6), dp(2))
             setOnClickListener { openEditor() }              // tapping the text also opens the editor
         }
-        clipRow.addView(clipPreview, LinearLayout.LayoutParams(0, dp(36), 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
-        for ((b, lp) in listOf(
-            tiny("✎", "Edit the text full screen", 34) { openEditor() },
-            tiny("Copy", "Copy this text to the phone clipboard", 42) { copyToPhone() },
-            tiny("Paste", "Paste this text on the PC", 46) { pasteOnPc(clipText) },
-        )) clipRow.addView(b, lp)
-        root.addView(clipRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(2) })
+        clipCard.addView(clipPreview, LinearLayout.LayoutParams(match, wrap))
+        val clipBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        clipBtns.addView(UiButton(this, UiKind.TONAL, compact = true).apply { text = "✎ Edit"; setOnClickListener { openEditor() } },
+            LinearLayout.LayoutParams(0, dp(36), 1f))
+        clipBtns.addView(UiButton(this, UiKind.OUTLINE, compact = true).apply { text = "Copy to phone"; setOnClickListener { copyToPhone() } },
+            LinearLayout.LayoutParams(0, dp(36), 1.3f).apply { setMargins(dp(6), 0, 0, 0) })
+        clipBtns.addView(UiButton(this, UiKind.PRIMARY, compact = true).apply { text = "Paste on PC"; setOnClickListener { pasteOnPc(clipText) } },
+            LinearLayout.LayoutParams(0, dp(36), 1.3f).apply { setMargins(dp(6), 0, 0, 0) })
+        clipCard.addView(clipBtns, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(4) })
+        root.addView(clipCard, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
 
-        // ---- message box ----
-        val sendRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        // ---- activity: one slim line with the last thing sent; tap for the raw message box and the full log ----
         input = EditText(this).apply {
-            hint = "Type any text"
+            hint = "Type a message or command for the PC"
             maxLines = 3
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         }
+        Ui.styleField(input)
+        logView = label("", 12f)
+        activityPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        val sendRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         sendRow.addView(input, LinearLayout.LayoutParams(0, wrap, 1f))
-        sendRow.addView(smallButton("Send") { send(input.text.toString(), true) })
-        root.addView(sendRow)
-
-        // ---- small fixed-height log ----
-        logView = label("")
-        root.addView(ScrollView(this).apply { addView(logView) }, LinearLayout.LayoutParams(match, dp(80)))
+        sendRow.addView(UiButton(this, UiKind.PRIMARY).apply { text = "Send"; setOnClickListener { send(input.text.toString(), true) } },
+            LinearLayout.LayoutParams(wrap, wrap).apply { setMargins(dp(8), 0, 0, 0) })
+        activityPanel.addView(sendRow, LinearLayout.LayoutParams(match, wrap))
+        activityPanel.addView(ScrollView(this).apply { addView(logView) }, LinearLayout.LayoutParams(match, dp(220)).apply { topMargin = dp(12) })
+        activityLine = TextView(this).apply {
+            textSize = 12f; setTextColor(Ui.muted); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+        }
+        val activityStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Ui.ripple(Ui.shape(Ui.surface, Ui.dpf(this@MainActivity, 12), Ui.line, dp(1)), Ui.dpf(this@MainActivity, 12))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnClickListener { showActivity() }
+        }
+        activityStrip.addView(activityLine, LinearLayout.LayoutParams(0, wrap, 1f))
+        activityStrip.addView(label("Activity ▸", 11f).apply { setTextColor(Ui.primary) })
+        root.addView(activityStrip, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
         portraitRoot = root
 
         // ---- landscape mode: just the screenshot (inserted at index 0 when entered) + a slim icon column ----
@@ -297,12 +355,10 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-        fun iconButton(glyph: String, description: String, textSz: Float = 18f, onClick: () -> Unit) = Button(this).apply {
+        fun iconButton(glyph: String, description: String, textSz: Float = 18f, onClick: () -> Unit) = UiButton(this, UiKind.TONAL).apply {
             text = glyph
             textSize = textSz
             contentDescription = description
-            isAllCaps = false
-            minWidth = 0; minHeight = 0; minimumWidth = 0; minimumHeight = 0
             setPadding(0, 0, 0, 0)
             setOnClickListener { onClick() }
         }
@@ -348,39 +404,57 @@ class MainActivity : Activity() {
         landscapeRoot.addView(column2, LinearLayout.LayoutParams(wrap, match))
 
         val container = FrameLayout(this)
-        // ---- tab bar: Remote (everything above) | Files (browse the PC's folders). Landscape mode hides the whole appRoot. ----
-        tabRemote = smallButton("Remote") { selectTab(0) }
-        tabFiles = smallButton("Files") { selectTab(1) }
-        val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        tabs.addView(tabRemote, LinearLayout.LayoutParams(0, wrap, 1f))
-        tabs.addView(tabFiles, LinearLayout.LayoutParams(0, wrap, 1f))
+        // ---- bottom navigation: Remote | Files (thumb reach). Landscape mode hides the whole appRoot. ----
+        fun navItem(icon: String, name: String, onClick: () -> Unit) = TextView(this).apply {
+            val sp = SpannableString("$icon\n$name")
+            sp.setSpan(RelativeSizeSpan(1.45f), 0, icon.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            text = sp
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(4))
+            setOnClickListener { onClick() }
+        }
+        tabRemote = navItem("🖥", "Remote") { selectTab(0) }
+        tabFiles = navItem("📁", "Files") { selectTab(1) }
+        val nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Ui.surface)
+            setPadding(dp(24), dp(6), dp(24), dp(6))
+        }
+        nav.addView(tabRemote, LinearLayout.LayoutParams(0, match, 1f).apply { setMargins(dp(6), 0, dp(6), 0) })
+        nav.addView(tabFiles, LinearLayout.LayoutParams(0, match, 1f).apply { setMargins(dp(6), 0, dp(6), 0) })
         val body = FrameLayout(this)
         body.addView(portraitRoot, FrameLayout.LayoutParams(match, match))
         body.addView(files, FrameLayout.LayoutParams(match, match))
-        appRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        appRoot.addView(tabs, LinearLayout.LayoutParams(match, wrap))
+        appRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Ui.bg) }
         appRoot.addView(body, LinearLayout.LayoutParams(match, 0, 1f))
+        appRoot.addView(View(this).apply { setBackgroundColor(Ui.line) }, LinearLayout.LayoutParams(match, dp(1)))
+        appRoot.addView(nav, LinearLayout.LayoutParams(match, dp(60)))
         container.addView(appRoot, FrameLayout.LayoutParams(match, match))
         container.addView(landscapeRoot, FrameLayout.LayoutParams(match, match))
 
         // ---- full-screen text editor: hidden until you tap edit; covers everything so the whole text is visible ----
         editorOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setBackgroundColor(Ui.bg)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             isClickable = true                               // swallow touches so nothing underneath reacts
             visibility = View.GONE
         }
         val editorBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        editorBar.addView(smallButton("Done") { closeEditor() })
-        editorBar.addView(smallButton("Clear") { editorInput.setText("") })
-        editorCount = label("", 12f).apply { gravity = Gravity.CENTER }
+        editorBar.addView(UiButton(this, UiKind.TEXT).apply { text = "Done"; setOnClickListener { closeEditor() } })
+        editorCount = label("", 12f).apply { gravity = Gravity.CENTER; setTextColor(Ui.muted) }
         editorBar.addView(editorCount, LinearLayout.LayoutParams(0, wrap, 1f))
-        editorBar.addView(smallButton("Paste on PC") { if (pasteOnPc(editorInput.text.toString())) closeEditor() })
+        editorBar.addView(UiButton(this, UiKind.PRIMARY).apply {
+            text = "Paste on PC"
+            setOnClickListener { if (pasteOnPc(editorInput.text.toString())) closeEditor() }
+        })
         editorOverlay.addView(editorBar, LinearLayout.LayoutParams(match, wrap))
         val templateBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        templateBar.addView(smallButton("Templates") { templateUi.openList() })
-        templateBar.addView(smallButton("Save as template") { templateUi.saveCurrent() })
+        val barLp = { LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(0, dp(6), dp(8), dp(6)) } }
+        templateBar.addView(UiButton(this, UiKind.TONAL, compact = true).apply { text = "Templates"; setOnClickListener { templateUi.openList() } }, barLp())
+        templateBar.addView(UiButton(this, UiKind.TONAL, compact = true).apply { text = "Save as template"; setOnClickListener { templateUi.saveCurrent() } }, barLp())
+        templateBar.addView(UiButton(this, UiKind.TEXT, compact = true).apply { text = "Clear"; setOnClickListener { editorInput.setText("") } }, barLp())
         editorOverlay.addView(templateBar, LinearLayout.LayoutParams(match, wrap))
         editorInput = EditText(this).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -395,6 +469,7 @@ class MainActivity : Activity() {
                 override fun afterTextChanged(s: Editable?) { editorCount.text = "${s?.length ?: 0} / $MAX_PASTE" }
             })
         }
+        Ui.styleField(editorInput)
         editorOverlay.addView(editorInput, LinearLayout.LayoutParams(match, 0, 1f))
         container.addView(editorOverlay, FrameLayout.LayoutParams(match, match))
         setContentView(container)
@@ -407,6 +482,7 @@ class MainActivity : Activity() {
         render()
         files.restore()
         selectTab(0)
+        showSystemBars()
     }
 
     /** 0 = Remote, 1 = Files. */
@@ -418,8 +494,42 @@ class MainActivity : Activity() {
         portraitRoot.visibility = if (i == 0) View.VISIBLE else View.GONE
         files.visibility = if (i == 1) View.VISIBLE else View.GONE
         files.onShown(i == 1)
-        tabRemote.alpha = if (i == 0) 1f else 0.5f
-        tabFiles.alpha = if (i == 1) 1f else 0.5f
+        styleNav(tabRemote, i == 0)
+        styleNav(tabFiles, i == 1)
+    }
+
+    private fun styleNav(v: TextView, active: Boolean) {
+        v.setTextColor(if (active) Ui.onSoft else Ui.muted)
+        v.background = if (active) Ui.shape(Ui.soft, Ui.dpf(this, 16)) else null
+    }
+
+    /** Volume slider: the PC changes when you let go. */
+    private fun showVolume() {
+        val match = LinearLayout.LayoutParams.MATCH_PARENT
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        var level = prefs.getInt("volume", 50)
+        val value = TextView(this).apply { textSize = 28f; gravity = Gravity.CENTER; setTextColor(Ui.text); text = "$level%" }
+        val bar = SeekBar(this).apply { max = 100; progress = level }
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) { level = p; value.text = "$p%" }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {
+                prefs.edit().putInt("volume", level).apply()
+                send("volume:$level", false)
+            }
+        })
+        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(8), dp(24), 0) }
+        panel.addView(value, LinearLayout.LayoutParams(match, wrap))
+        panel.addView(bar, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
+        panel.addView(UiButton(this, UiKind.TONAL).apply { text = "Mute / unmute"; setOnClickListener { send("volume:mute", false) } },
+            LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(16) })
+        AlertDialog.Builder(this).setTitle("PC volume").setView(panel).setPositiveButton("Close", null).show()
+    }
+
+    /** The raw message box and the full log (rarely needed, so it lives in a dialog instead of taking screen space). */
+    private fun showActivity() {
+        (activityPanel.parent as? ViewGroup)?.removeView(activityPanel)
+        AlertDialog.Builder(this).setTitle("Activity").setView(activityPanel).setPositiveButton("Close", null).show()
     }
 
     override fun onResume() {
@@ -459,7 +569,10 @@ class MainActivity : Activity() {
     }
 
     private fun updatePairStatus() {
-        pairStatus.text = if (room.isEmpty()) "Not paired" else "Paired (…${room.takeLast(4)})  "
+        val paired = room.isNotEmpty()
+        val s = SpannableString(if (paired) "●  Paired · …${room.takeLast(4)}" else "●  Not paired - tap Pairing")
+        s.setSpan(ForegroundColorSpan(if (paired) Ui.ok else Ui.danger), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        pairStatus.text = s
     }
 
     // ---------------- screenshots ----------------
@@ -474,7 +587,7 @@ class MainActivity : Activity() {
             if (seq == shotReqSeq) setShotStatus(SHOT_FAILED, "the request was not sent ($why)")    // red
         }) {
             if (seq == shotReqSeq) shotReqItem = items.firstOrNull()
-            shotInfo.text = "Screenshot requested, waiting for the PC…"
+            shotInfo.text = "Waiting for the PC…"
             if (landscapeMode) toastShort("Screenshot requested")
         }
         ui.postDelayed({ shotTimeout(seq) }, SHOT_TIMEOUT_MS)
@@ -505,7 +618,7 @@ class MainActivity : Activity() {
         val d = "Screenshot status: $detail"
         dotPortrait.contentDescription = d
         dotLandscape.contentDescription = d
-        if (state == SHOT_FAILED) shotInfo.text = "Screenshot failed - tap here for details"
+        if (state == SHOT_FAILED) shotInfo.text = "Failed - tap for details"
     }
 
     private fun checkIdle() {
@@ -572,7 +685,7 @@ class MainActivity : Activity() {
             }
             if (e.message?.contains("HTTP 404") == true && !upgradeHintShown) {
                 upgradeHintShown = true
-                runOnUiThread { shotInfo.text = "Server needs supabase/upgrade_screenshots.sql (see README)" }
+                runOnUiThread { shotInfo.text = "Needs upgrade_screenshots.sql" }
             }
         }
     }
@@ -580,7 +693,7 @@ class MainActivity : Activity() {
     private fun showShot(bmp: Bitmap, w: Int, h: Int, ms: Long) {
         screenW = w; screenH = h
         shotView.setShot(bmp)
-        shotInfo.text = "Screenshot ${w}x$h, received " + SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ms))
+        shotInfo.text = "${w}×$h · " + SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ms))
         if (shotView.pointerX >= 0f) updatePointerInfo(shotView.pointerX, shotView.pointerY)   // refresh the px readout
     }
 
@@ -631,7 +744,7 @@ class MainActivity : Activity() {
         shotView.joystickEnabled = false                 // portrait goes back to tap-to-place
         shotView.compactPointer = false
         shotHolder.removeView(shotView)
-        portraitRoot.addView(shotView, shotIndex, shotParams)
+        screenCard.addView(shotView, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         if (shotView.pointerX >= 0f) updatePointerInfo(shotView.pointerX, shotView.pointerY)   // pointer may have moved
         landscapeRoot.visibility = View.GONE
         appRoot.visibility = View.VISIBLE
@@ -648,7 +761,9 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun showSystemBars() {
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        var flags = View.SYSTEM_UI_FLAG_VISIBLE
+        if (!Ui.dark) flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR   // dark icons on the light bars
+        window.decorView.systemUiVisibility = flags
     }
 
     @Suppress("DEPRECATION")
@@ -805,6 +920,9 @@ class MainActivity : Activity() {
         logView.text = if (items.isEmpty()) "Nothing sent yet." else items.take(30).joinToString("\n\n") {
             (if (it.received) "✔✔ Received by PC" else "✔ Sent, waiting for PC") + "  #${it.id}\n" + it.shown
         }
+        val last = items.firstOrNull()
+        activityLine.text = if (last == null) "Nothing sent yet"
+            else (if (last.received) "✔✔ " else "✔ ") + last.shown.replace("\n", " ")
     }
 
     /** POST to a Supabase SQL function. Call from a background thread only. */

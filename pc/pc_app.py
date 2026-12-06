@@ -36,7 +36,11 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.10"
+APP_VERSION = "0.12"
+# ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
+PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
+           accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
+UI_FONT = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
 FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders, display info"
 
@@ -969,8 +973,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"PC Remote MVP v{APP_VERSION} (build {BUILD})")
-        self.geometry("680x520")
-        self.minsize(580, 360)
+        self.geometry("860x720")
+        self.minsize(720, 520)
         self.cfg = load_cfg()
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
         FsState.enabled = bool(self.cfg.get("allow_fs", True))     # folder browsing from the phone
@@ -993,129 +997,136 @@ class App(tk.Tk):
         threading.Thread(target=self._action_loop, daemon=True).start()
         threading.Thread(target=self._clipboard_loop, daemon=True).start()
 
-        style = ttk.Style(self)
-        style.configure("Icon.TButton", font=("Segoe UI Emoji", 12), padding=(2, 1))
+        self.apply_theme()
+        self.logo = None
+        try:                                                        # the app icon: window + taskbar, and a small logo in the header
+            from app_icon import ICON_PNG_B64
+            icon = tk.PhotoImage(data="".join(ICON_PNG_B64))
+            self.iconphoto(True, icon)
+            self.logo = icon.subsample(2, 2)
+        except Exception:
+            pass
 
-        # ---- compact toolbar: quick actions on the left, connection status on the right ----
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", padx=8, pady=(8, 4))
-        self.icon_button(bar, "\U0001F4F7", "Take screenshot", lambda: self.run_action("screenshot", "PC"))
-        self.icon_button(bar, "\U0001F5A5", "Display info", lambda: self.run_action("display:info", "PC"))
-        self.icon_button(bar, "\U0001F4C1", "Open screenshots folder", self.open_shots_folder)
-        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
-        self.icon_button(bar, "\U0001F507", "Mute / unmute", lambda: self.run_action("volume:mute", "PC"))
+        # ---- header: name + version on the left, connection status and settings on the right ----
+        header = ttk.Frame(self)
+        header.pack(fill="x", padx=16, pady=(12, 6))
+        if self.logo is not None:
+            ttk.Label(header, image=self.logo).pack(side="left", padx=(0, 10))
+        titles = ttk.Frame(header)
+        titles.pack(side="left")
+        ttk.Label(titles, text="PC Remote", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(titles, text=f"v{APP_VERSION}  \u00B7  build {BUILD}", style="Muted.TLabel").pack(anchor="w")
+        self.settings_btn = ttk.Button(header, text="\u2699  Settings", command=self.toggle_settings)
+        self.settings_btn.pack(side="right")
+        Tooltip(self.settings_btn, "Connection and permissions")
+        self.status = ttk.Label(header, text="Not configured", foreground=PAL["err"], style="Status.TLabel")
+        self.status.pack(side="right", padx=10)
+        self.countdown = ttk.Label(header, text="", style="Alert.TLabel")      # "Click in 3..." banner: only shown while a delayed action counts down
+
+        # ---- card 1: screen and sound ----
+        c1 = self.card("Screen and sound")
+        self.tool_button(c1, "\U0001F4F7  Screenshot", "Take a screenshot now", lambda: self.run_action("screenshot", "PC"), accent=True)
+        self.tool_button(c1, "\U0001F5A5  Display info", "Show screen size and scaling", lambda: self.run_action("display:info", "PC"))
+        self.tool_button(c1, "\U0001F4C1  Screenshots", "Open the screenshots folder", self.open_shots_folder)
+        ttk.Separator(c1, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
+        self.tool_button(c1, "\U0001F507  Mute", "Mute / unmute", lambda: self.run_action("volume:mute", "PC"))
         self.vol_var = tk.IntVar(value=self.cfg.get("volume", 50))
-        self.vol_label = ttk.Label(bar, width=4, anchor="e", text=f"{self.vol_var.get()}%")
-        scale = ttk.Scale(bar, from_=0, to=100, length=110, variable=self.vol_var, command=self.on_volume_drag)
-        scale.pack(side="left", padx=(2, 0))
-        self.vol_label.pack(side="left")
+        scale = ttk.Scale(c1, from_=0, to=100, length=150, variable=self.vol_var, command=self.on_volume_drag, style="Card.Horizontal.TScale")
+        scale.pack(side="left", padx=(8, 0))
+        self.vol_label = ttk.Label(c1, width=5, anchor="w", text=f"{self.vol_var.get()}%", style="Card.TLabel")
+        self.vol_label.pack(side="left", padx=(6, 0))
         scale.bind("<ButtonRelease-1>", self.on_volume_release)
         Tooltip(scale, "Volume (release to apply)")
 
-        self.settings_btn = ttk.Button(bar, text="\u2699", width=3, style="Icon.TButton", command=self.toggle_settings)
-        self.settings_btn.pack(side="right")
-        Tooltip(self.settings_btn, "Connection settings")
-        self.status = ttk.Label(bar, text="Not configured", foreground="#a00")
-        self.status.pack(side="right", padx=8)
-
-        # ---- second compact row: move the mouse to X, Y (percent of screen, or pixels) ----
-        bar2 = ttk.Frame(self)
-        bar2.pack(fill="x", padx=8, pady=(0, 4))
-        mouse_icon = ttk.Label(bar2, text="\U0001F5B1", font=("Segoe UI Emoji", 12))
-        mouse_icon.pack(side="left", padx=(2, 0))
-        Tooltip(mouse_icon, "Move the mouse pointer")
+        # ---- card 2: mouse. X/Y are a percent of the screen, or pixels ----
+        c2 = self.card("Mouse")
         self.mx_var, self.my_var, self.munit = tk.StringVar(value="50"), tk.StringVar(value="50"), tk.StringVar(value="%")
         for lbl, var in (("X", self.mx_var), ("Y", self.my_var)):
-            ttk.Label(bar2, text=lbl).pack(side="left", padx=(6, 1))
-            entry = ttk.Entry(bar2, textvariable=var, width=6)
-            entry.pack(side="left")
+            ttk.Label(c2, text=lbl, style="Card.TLabel").pack(side="left", padx=(0, 4))
+            entry = ttk.Entry(c2, textvariable=var, width=6)
+            entry.pack(side="left", padx=(0, 10))
             entry.bind("<Return>", lambda _e: self.go_mouse())
-        unit_btn = ttk.Button(bar2, width=3, textvariable=self.munit, command=self.toggle_unit)
-        unit_btn.pack(side="left", padx=(6, 1))
+        unit_btn = ttk.Button(c2, width=3, textvariable=self.munit, command=self.toggle_unit)
+        unit_btn.pack(side="left", padx=(0, 6))
         Tooltip(unit_btn, "Click to switch between % of screen and pixels")
-        self.icon_button(bar2, "\u25B6", "Move mouse to X, Y", self.go_mouse)
-        ttk.Separator(bar2, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
-        ttk.Separator(bar2, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
-        click_b = ttk.Button(bar2, text="Click", width=7, command=lambda: self.delayed_click("left"))
-        click_b.pack(side="left", padx=1)
-        Tooltip(click_b, "Left-click at the pointer's position, after a 3 second delay")
-        rclick_b = ttk.Button(bar2, text="Right-click", width=10, command=lambda: self.delayed_click("right"))
-        rclick_b.pack(side="left", padx=1)
-        Tooltip(rclick_b, "Right-click at the pointer's position, after a 3 second delay")
-        dclick_b = ttk.Button(bar2, text="Double-click", width=11, command=lambda: self.delayed_click("double"))
-        dclick_b.pack(side="left", padx=1)
-        Tooltip(dclick_b, "Double-click at the pointer's position, after a 3 second delay")
-        enter_b = ttk.Button(bar2, text="Enter", width=6,
-                             command=lambda: self.delayed_action("enter", "Enter", "click into the window first"))
-        enter_b.pack(side="left", padx=1)
-        Tooltip(enter_b, "Press the Enter key in the window you click into, after a 3 second delay")
+        self.tool_button(c2, "Move  \u25B6", "Move the mouse pointer to X, Y", self.go_mouse, accent=True)
+        ttk.Separator(c2, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
+        self.tool_button(c2, "Click", "Left-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("left"))
+        self.tool_button(c2, "Right-click", "Right-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("right"))
+        self.tool_button(c2, "Double-click", "Double-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("double"))
 
-        # ---- third compact row: text shortcuts + the switch for sharing copied text with the phone ----
-        bar3 = ttk.Frame(self)
-        bar3.pack(fill="x", padx=8, pady=(0, 4))
-        sel_b = ttk.Button(bar3, text="Select all", width=9,
-                           command=lambda: self.delayed_action("select:all", "Select all (Ctrl+A)", "click into the window first"))
-        sel_b.pack(side="left", padx=(2, 1))
-        Tooltip(sel_b, "Ctrl+A in the window you click into, after a 3 second delay")
-        copy_b = ttk.Button(bar3, text="Copy", width=6,
-                            command=lambda: self.delayed_action("copy", "Copy (Ctrl+C)", "click into the window first"))
-        copy_b.pack(side="left", padx=1)
-        Tooltip(copy_b, "Ctrl+C in the window you click into, after a 3 second delay")
+        # ---- card 3: keyboard shortcuts + sharing copied text with the phone ----
+        c3 = self.card("Keyboard and clipboard")
+        self.tool_button(c3, "\u23CE  Enter", "Press Enter in the window you click into, after a 3 second delay",
+                         lambda: self.delayed_action("enter", "Enter", "click into the window first"))
+        self.tool_button(c3, "Select all", "Ctrl+A in the window you click into, after a 3 second delay",
+                         lambda: self.delayed_action("select:all", "Select all (Ctrl+A)", "click into the window first"))
+        self.tool_button(c3, "Copy", "Ctrl+C in the window you click into, after a 3 second delay",
+                         lambda: self.delayed_action("copy", "Copy (Ctrl+C)", "click into the window first"))
+        ttk.Separator(c3, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
         self.share_var = tk.BooleanVar(value=self.share_clip)
-        share_cb = ttk.Checkbutton(bar3, text="Share copied text with phone", variable=self.share_var, command=self.on_share_toggle)
-        share_cb.pack(side="left", padx=10)
+        share_cb = ttk.Checkbutton(c3, text="Share copied text with phone", variable=self.share_var, command=self.on_share_toggle,
+                                   style="Card.TCheckbutton")
+        share_cb.pack(side="left", padx=(0, 8))
         Tooltip(share_cb, "Text you copy on this PC is sent to the phone (not text from password managers)")
-        now_b = ttk.Button(bar3, text="Send clipboard now", width=17, command=self.share_clipboard_now)
-        now_b.pack(side="left", padx=1)
-        Tooltip(now_b, "Send the text that is on this PC's clipboard to the phone right now (also a quick test)")
-        self.countdown = ttk.Label(bar3, text="", foreground="#b60")
-        self.countdown.pack(side="right", padx=4)
+        self.tool_button(c3, "Send clipboard now", "Send the text that is on this PC's clipboard to the phone right now (also a quick test)",
+                         self.share_clipboard_now)
 
-        # ---- connection settings (hidden once configured, to save space) ----
-        self.settings = ttk.LabelFrame(self, text="Connection")
-        ttk.Label(self.settings, text="Supabase URL").grid(row=0, column=0, sticky="w", padx=6, pady=2)
-        self.url_var = tk.StringVar(value=self.cfg.get("url", ""))
-        ttk.Entry(self.settings, textvariable=self.url_var).grid(row=0, column=1, sticky="ew", padx=6, pady=2)
-        ttk.Label(self.settings, text="Anon / publishable key").grid(row=1, column=0, sticky="w", padx=6, pady=2)
-        self.key_var = tk.StringVar(value=self.cfg.get("key", ""))
-        ttk.Entry(self.settings, textvariable=self.key_var, show="•").grid(row=1, column=1, sticky="ew", padx=6, pady=2)
+        # ---- settings (hidden once configured, to save space) ----
+        self.settings = ttk.LabelFrame(self, text="Settings", style="Card.TLabelframe", padding=(12, 8))
         self.settings.columnconfigure(1, weight=1)
-        row = ttk.Frame(self.settings)
-        row.grid(row=2, column=0, columnspan=2, sticky="w", padx=6, pady=2)
-        ttk.Button(row, text="Save and create pairing string", command=self.save).pack(side="left")
-        ttk.Button(row, text="New code (unpairs phone)", command=self.regenerate).pack(side="left", padx=6)
-        ttk.Button(row, text="Copy pairing string", command=self.copy_pairing).pack(side="left")
+        ttk.Label(self.settings, text="Connection", style="CardHead.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        ttk.Label(self.settings, text="Supabase URL", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=2)
+        self.url_var = tk.StringVar(value=self.cfg.get("url", ""))
+        ttk.Entry(self.settings, textvariable=self.url_var).grid(row=1, column=1, sticky="ew", pady=2)
+        ttk.Label(self.settings, text="Anon / publishable key", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=2)
+        self.key_var = tk.StringVar(value=self.cfg.get("key", ""))
+        ttk.Entry(self.settings, textvariable=self.key_var, show="\u2022").grid(row=2, column=1, sticky="ew", pady=2)
+        row = ttk.Frame(self.settings, style="Card.TFrame")
+        row.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 2))
+        ttk.Button(row, text="Save and create pairing string", style="Accent.TButton", command=self.save).pack(side="left")
+        ttk.Button(row, text="Copy pairing string", command=self.copy_pairing).pack(side="left", padx=6)
+        ttk.Button(row, text="New code (unpairs phone)", command=self.regenerate).pack(side="left")
+        self.pair_label = ttk.Label(self.settings, text="", style="CardMuted.TLabel", justify="left")
+        self.pair_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 6))
+        ttk.Separator(self.settings, orient="horizontal").grid(row=5, column=0, columnspan=2, sticky="ew", pady=4)
+        ttk.Label(self.settings, text="What the phone may do", style="CardHead.TLabel").grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 4))
         self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
-        ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting,
-                        text="Run commands from phone (screenshot, volume, mouse, click, enter, select all, copy, paste, display:info)").grid(
-            row=3, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+        ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting, style="Card.TCheckbutton",
+                        text="Run commands (screenshot, volume, mouse, click, enter, select all, copy, paste, display info)").grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=1)
         self.fs_var = tk.BooleanVar(value=FsState.enabled)
-        ttk.Checkbutton(self.settings, variable=self.fs_var, command=self.save_fs_setting,
-                        text="Let the phone browse folders (sends folder and file NAMES only, never file contents)").grid(
-            row=4, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+        ttk.Checkbutton(self.settings, variable=self.fs_var, command=self.save_fs_setting, style="Card.TCheckbutton",
+                        text="Browse the shared folder (folder and file NAMES only, never file contents)").grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=1)
         self.extract_var = tk.BooleanVar(value=ExtractState.enabled)
-        ttk.Checkbutton(self.settings, variable=self.extract_var, command=self.save_extract_setting,
-                        text="Let the phone extract zip files (only into the saved folders; existing files are overwritten)").grid(
-            row=5, column=0, columnspan=2, sticky="w", padx=6, pady=2)
-        self.pair_label = ttk.Label(self.settings, text="", foreground="#555", justify="left")
-        self.pair_label.grid(row=6, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
+        ttk.Checkbutton(self.settings, variable=self.extract_var, command=self.save_extract_setting, style="Card.TCheckbutton",
+                        text="Extract zip files (only into the saved folders; existing files are overwritten)").grid(
+            row=9, column=0, columnspan=2, sticky="w", pady=1)
 
-        # ---- log ----
+        # ---- tabs: Log | Files ----
         self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill="both", expand=True, padx=8, pady=(4, 8))
-        frame = ttk.Frame(self.notebook)
-        self.notebook.add(frame, text="Log")
+        self.notebook.pack(fill="both", expand=True, padx=16, pady=(2, 14))
+        frame = ttk.Frame(self.notebook, style="Card.TFrame")
+        self.notebook.add(frame, text="  Activity log  ")
         self.build_files_tab()
-        self.text = tk.Text(frame, state="disabled", wrap="word", font=("Consolas", 11))
+        logbar = ttk.Frame(frame, style="Card.TFrame")
+        logbar.pack(side="top", fill="x", padx=8, pady=(6, 0))
+        ttk.Label(logbar, text="What the phone asked for, and what happened", style="CardMuted.TLabel").pack(side="left")
+        clear_b = ttk.Button(logbar, text="Clear", command=self.clear_log)
+        clear_b.pack(side="right")
+        self.text = tk.Text(frame, state="disabled", wrap="word", font=("Consolas", 10), relief="flat", borderwidth=0,
+                            background=PAL["card"], foreground=PAL["text"], padx=12, pady=8, spacing1=1, spacing3=1,
+                            highlightthickness=0, insertbackground=PAL["text"])
         sb = ttk.Scrollbar(frame, command=self.text.yview)
         self.text.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.text.pack(side="left", fill="both", expand=True)
-        self.text.tag_configure("head", foreground="#666")
-        self.text.tag_configure("ok", foreground="#080")
-        self.text.tag_configure("warn", foreground="#b60")
-        self.text.tag_configure("err", foreground="#c00")
-        self.text.tag_configure("dim", foreground="#888")
+        self.text.tag_configure("head", foreground=PAL["muted"])
+        self.text.tag_configure("ok", foreground=PAL["ok"])
+        self.text.tag_configure("warn", foreground=PAL["warn"])
+        self.text.tag_configure("err", foreground=PAL["err"])
+        self.text.tag_configure("dim", foreground=PAL["muted"])
 
         self.log(f"PC Remote MVP v{APP_VERSION} (build {BUILD})\nFeatures: {FEATURES}\n", "dim")
         self.log(f"Copied-text sharing with the phone: {'ON' if self.share_clip else 'OFF'} (checkbox under the toolbar)\n\n", "dim")
@@ -1129,8 +1140,77 @@ class App(tk.Tk):
         self.after(POLL_MS, self.tick)
 
     # ---- small GUI helpers ----
+    def apply_theme(self):
+        """One flat, light look for the whole window (the 'clam' theme lets every colour be set)."""
+        P = PAL
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        self.configure(background=P["bg"])
+        style.configure(".", background=P["bg"], foreground=P["text"], font=(UI_FONT, 10), bordercolor=P["line"],
+                        focuscolor=P["bg"], troughcolor=P["line"])
+        style.configure("TFrame", background=P["bg"])
+        style.configure("Card.TFrame", background=P["card"])
+        style.configure("TLabel", background=P["bg"], foreground=P["text"])
+        style.configure("Card.TLabel", background=P["card"])
+        style.configure("CardHead.TLabel", background=P["card"], font=(UI_FONT, 10, "bold"))
+        style.configure("CardMuted.TLabel", background=P["card"], foreground=P["muted"])
+        style.configure("Muted.TLabel", foreground=P["muted"], font=(UI_FONT, 9))
+        style.configure("Title.TLabel", font=(UI_FONT, 17, "bold"))
+        style.configure("Status.TLabel", background=P["card"], padding=(12, 5), relief="solid", borderwidth=1, bordercolor=P["line"])
+        style.configure("Alert.TLabel", background="#FEF3C7", foreground="#92400E", padding=(10, 5), font=(UI_FONT, 10, "bold"))
+        style.configure("TButton", background=P["card"], foreground=P["text"], padding=(12, 6), relief="flat", borderwidth=1, bordercolor=P["line"])
+        style.map("TButton", background=[("pressed", "#E5E7EB"), ("active", "#F3F4F6")], bordercolor=[("active", "#D1D5DB")])
+        style.configure("Accent.TButton", background=P["accent"], foreground="#FFFFFF", bordercolor=P["accent"])
+        style.map("Accent.TButton", background=[("pressed", P["accent_dark"]), ("active", P["accent_dark"])],
+                  bordercolor=[("active", P["accent_dark"])], foreground=[("disabled", "#BFDBFE")])
+        style.configure("TCheckbutton", background=P["bg"])
+        style.configure("Card.TCheckbutton", background=P["card"])
+        style.map("Card.TCheckbutton", background=[("active", P["card"])])
+        style.configure("TEntry", padding=5, fieldbackground="#FFFFFF", bordercolor=P["line"])
+        style.configure("Card.Horizontal.TScale", background=P["card"], troughcolor=P["line"])
+        style.configure("TSeparator", background=P["line"])
+        style.configure("TLabelframe", background=P["bg"], bordercolor=P["line"], relief="solid")
+        style.configure("Card.TLabelframe", background=P["card"], bordercolor=P["line"], relief="solid")
+        style.configure("Card.TLabelframe.Label", background=P["card"], foreground=P["muted"], font=(UI_FONT, 9, "bold"))
+        style.configure("TNotebook", background=P["bg"], borderwidth=0)
+        style.configure("TNotebook.Tab", background=P["bg"], foreground=P["muted"], padding=(16, 8), borderwidth=0)
+        style.map("TNotebook.Tab", background=[("selected", P["card"])], foreground=[("selected", P["accent"])])
+        style.configure("Treeview", background="#FFFFFF", fieldbackground="#FFFFFF", rowheight=26, borderwidth=0)
+        style.map("Treeview", background=[("selected", P["accent_soft"])], foreground=[("selected", P["text"])])
+        style.configure("TScrollbar", background="#D1D5DB", troughcolor=P["card"], bordercolor=P["card"], arrowcolor=P["muted"])
+
+    def card(self, title):
+        """A white rounded-looking panel with a small heading; returns the frame the buttons go into."""
+        lf = ttk.LabelFrame(self, text=title, style="Card.TLabelframe", padding=(12, 8))
+        lf.pack(fill="x", padx=16, pady=(0, 8))
+        inner = ttk.Frame(lf, style="Card.TFrame")
+        inner.pack(fill="x")
+        return inner
+
+    def tool_button(self, parent, text, tip, command, accent=False):
+        b = ttk.Button(parent, text=text, command=command, style="Accent.TButton" if accent else "TButton")
+        b.pack(side="left", padx=(0, 6))
+        Tooltip(b, tip)
+        return b
+
+    def set_countdown(self, text):
+        if text:
+            self.countdown.config(text=text)
+            if not self.countdown.winfo_manager():
+                self.countdown.pack(side="right", padx=6)
+        else:
+            self.countdown.pack_forget()
+
+    def clear_log(self):
+        self.text.config(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.config(state="disabled")
+
     def icon_button(self, parent, glyph, tip, command):
-        b = ttk.Button(parent, text=glyph, width=3, style="Icon.TButton", command=command)
+        b = ttk.Button(parent, text=glyph, width=3, command=command)
         b.pack(side="left", padx=1)
         Tooltip(b, tip)
         return b
@@ -1164,10 +1244,10 @@ class App(tk.Tk):
 
     def _countdown(self, n, command, name, hint):
         if n > 0:
-            self.countdown.config(text=f"{name} in {n}...  {hint}")
+            self.set_countdown(f"{name} in {n}...  {hint}")
             self.after(1000, self._countdown, n - 1, command, name, hint)
             return
-        self.countdown.config(text="")
+        self.set_countdown("")
         self.click_pending = False
         self.click_block_until = time.time() + 2.0
         self.run_action(command, "PC")
@@ -1176,7 +1256,7 @@ class App(tk.Tk):
         if self.settings.winfo_manager():
             self.settings.pack_forget()
         else:
-            self.settings.pack(fill="x", padx=8, pady=(0, 4), before=self.notebook)
+            self.settings.pack(fill="x", padx=16, pady=(0, 8), before=self.notebook)
 
     def log(self, msg, tag=None):
         self.text.config(state="normal")
@@ -1259,34 +1339,37 @@ class App(tk.Tk):
         if s:
             self.clipboard_clear()
             self.clipboard_append(s)
-            self.status.config(text="Pairing string copied to clipboard", foreground="#06c")
+            self.status.config(text="Pairing string copied to clipboard", foreground=PAL["accent"])
 
     # ---- Files tab: choose a folder, send its structure to the phone, show it here ----
     def build_files_tab(self):
-        tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="Files")
-        bar = ttk.Frame(tab)
-        bar.pack(fill="x", padx=4, pady=4)
-        ttk.Button(bar, text="Choose folder & send to phone", command=self.fs_choose).pack(side="left")
+        tab = ttk.Frame(self.notebook, style="Card.TFrame")
+        self.notebook.add(tab, text="  Files  ")
+        bar = ttk.Frame(tab, style="Card.TFrame")
+        bar.pack(fill="x", padx=10, pady=(10, 4))
+        ttk.Button(bar, text="\U0001F4C2  Choose folder & send to phone", style="Accent.TButton", command=self.fs_choose).pack(side="left")
         self.fs_again_b = ttk.Button(bar, text="Send again", command=self.fs_send_again)
         self.fs_again_b.pack(side="left", padx=(6, 0))
         self.fs_hidden_var = tk.BooleanVar(value=bool(self.cfg.get("fs_hidden", False)))
-        ttk.Checkbutton(bar, text="Include hidden", variable=self.fs_hidden_var, command=self.save_fs_hidden).pack(side="left", padx=10)
-        self.fs_root_label = ttk.Label(tab, text=FsState.root or "No folder shared yet. Click the button, pick a folder, and it is sent to the phone.",
-                                       foreground="#555")
-        self.fs_root_label.pack(fill="x", padx=6)
-        box = ttk.Frame(tab)
-        box.pack(fill="both", expand=True, padx=4, pady=4)
-        panel = ttk.LabelFrame(box, text="Extract a zip into a saved folder")
-        panel.pack(side="right", fill="y", padx=(6, 0))
-        ttk.Label(panel, text="1. Click a folder, then a .zip file\n2. Click a saved folder\n3. Extract", foreground="#555").pack(anchor="w", padx=6, pady=(4, 2))
-        self.dest_list = tk.Listbox(panel, height=8, width=34, exportselection=False)
-        self.dest_list.pack(fill="both", expand=True, padx=6, pady=2)
-        row = ttk.Frame(panel)
-        row.pack(fill="x", padx=6)
+        ttk.Checkbutton(bar, text="Include hidden", variable=self.fs_hidden_var, command=self.save_fs_hidden,
+                        style="Card.TCheckbutton").pack(side="left", padx=14)
+        self.fs_root_label = ttk.Label(tab, text=FsState.root or "No folder shared yet. Click the blue button, pick a folder, and it is sent to the phone.",
+                                       style="CardMuted.TLabel")
+        self.fs_root_label.pack(fill="x", padx=12, pady=(0, 4))
+        box = ttk.Frame(tab, style="Card.TFrame")
+        box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        panel = ttk.LabelFrame(box, text="Extract a zip into a saved folder", style="Card.TLabelframe", padding=8)
+        panel.pack(side="right", fill="y", padx=(10, 0))
+        ttk.Label(panel, text="1  Click a folder, then a .zip file\n2  Click a saved folder\n3  Extract", style="CardMuted.TLabel").pack(anchor="w", pady=(0, 6))
+        self.dest_list = tk.Listbox(panel, height=8, width=32, exportselection=False, relief="flat", borderwidth=0, highlightthickness=1,
+                                    highlightbackground=PAL["line"], highlightcolor=PAL["accent"], selectbackground=PAL["accent_soft"],
+                                    selectforeground=PAL["text"], activestyle="none", font=(UI_FONT, 10))
+        self.dest_list.pack(fill="both", expand=True, pady=2)
+        row = ttk.Frame(panel, style="Card.TFrame")
+        row.pack(fill="x", pady=(4, 0))
         ttk.Button(row, text="Add folder...", command=self.dest_add).pack(side="left")
-        ttk.Button(row, text="Remove", command=self.dest_remove).pack(side="left", padx=4)
-        ttk.Button(panel, text="Extract selected zip", command=self.extract_selected).pack(fill="x", padx=6, pady=6)
+        ttk.Button(row, text="Remove", command=self.dest_remove).pack(side="left", padx=6)
+        ttk.Button(panel, text="Extract selected zip", style="Accent.TButton", command=self.extract_selected).pack(fill="x", pady=(8, 0))
         for d in ExtractState.dirs:
             self.dest_list.insert("end", d)
         self.fs_tree = ttk.Treeview(box, show="tree", selectmode="browse")
@@ -1666,10 +1749,10 @@ class App(tk.Tk):
                     continue                                       # result from an old code
                 if kind == "err":
                     self.online = False
-                    self.status.config(text=f"Offline: {data}", foreground="#a00")
+                    self.status.config(text=f"Offline: {data}", foreground=PAL["err"])
                     continue
                 self.online = True
-                self.status.config(text=f"Connected - last check {datetime.now():%H:%M:%S}", foreground="#080")
+                self.status.config(text=f"Connected - last check {datetime.now():%H:%M:%S}", foreground=PAL["ok"])
                 self.handle_messages(data)
         except queue.Empty:
             pass

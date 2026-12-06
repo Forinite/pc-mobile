@@ -20,12 +20,11 @@ import android.text.style.RelativeSizeSpan
 import android.util.Log
 import android.view.Gravity
 import android.view.View
-import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Spinner
+import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
@@ -90,15 +89,15 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     private var filterIdx = prefs.getInt("fs_filter", 0)                  // index into FILTERS
     private var selFile = ""                                              // full PC path of the file tapped (for Extract)
     private var dests = listOf<Pair<String, String>>()                    // folders saved on the PC: (name, path)
-    private var shownDests: List<Pair<String, String>>? = null            // what the drop-down currently lists
     private var destPick = prefs.getString("fs_dest_pick", "") ?: ""
     private val colScrolls = LinkedHashMap<String, ScrollView>()          // folder path -> its list, to keep scroll positions
     private val scrollMemo = HashMap<String, Int>()
     private lateinit var statusView: TextView
     private lateinit var extractBar: LinearLayout
     private lateinit var extractLabel: TextView
-    private lateinit var destSpinner: Spinner
-    private lateinit var extractBtn: Button
+    private lateinit var destChip: UiButton                               // shows the chosen saved folder; tap to change it
+    private lateinit var filterChip: UiButton                             // shows the file filter; tap for the drop-down menu
+    private lateinit var extractBtn: UiButton
     private lateinit var columnsHost: LinearLayout
 
     init { buildUi() }
@@ -107,62 +106,41 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun buildUi() {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(8), dp(8), dp(8), dp(8))
+        setPadding(dp(12), dp(4), dp(12), dp(8))
         val match = LinearLayout.LayoutParams.MATCH_PARENT
         val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
-        fun btn(t: String, onClick: () -> Unit) = Button(activity).apply {
-            text = t; isAllCaps = false; minWidth = 0; minimumWidth = 0
+        fun btn(t: String, kind: UiKind = UiKind.TONAL, onClick: () -> Unit) = UiButton(activity, kind, compact = true, radiusDp = 18).apply {
+            text = t
             setOnClickListener { onClick() }
         }
 
+        // top row: what is happening (left), then the file filter and the list of received folders
         val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        statusView = TextView(activity).apply { textSize = 11f; setTextColor(Color.GRAY); maxLines = 2 }
+        statusView = TextView(activity).apply { textSize = 11f; setTextColor(Ui.muted); maxLines = 2 }
         row1.addView(statusView, LinearLayout.LayoutParams(0, wrap, 1f))
-        val filterSpinner = Spinner(activity)
-        filterSpinner.adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, FILTERS).also {
-            it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        }
-        filterSpinner.setSelection(filterIdx)
-        filterSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (position != filterIdx) {
-                    filterIdx = position
-                    prefs.edit().putInt("fs_filter", position).apply()
-                    rebuild()
-                }
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
-        row1.addView(filterSpinner)
-        row1.addView(btn("Folders ▾") { pickRoot() })
+        filterChip = btn(FILTERS[filterIdx] + " ▾", UiKind.OUTLINE) { pickFilter() }
+        row1.addView(filterChip, LinearLayout.LayoutParams(wrap, dp(34)).apply { setMargins(dp(6), 0, 0, 0) })
+        row1.addView(btn("Folders ▾") { pickRoot() }, LinearLayout.LayoutParams(wrap, dp(34)).apply { setMargins(dp(6), 0, 0, 0) })
         addView(row1, LinearLayout.LayoutParams(match, wrap))
 
         columnsHost = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        addView(columnsHost, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(4) })
+        addView(columnsHost, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(6) })
 
-        // bottom bar: appears when a .zip file is tapped -> choose one of the PC's saved folders -> Extract
-        extractBar = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(4), dp(4), 0)
-            visibility = View.GONE
-        }
-        extractLabel = TextView(activity).apply { textSize = 12f; setTextColor(Color.rgb(40, 40, 40)) }
+        // bottom card: appears when a .zip file is tapped -> choose one of the PC's saved folders -> Extract
+        extractBar = Ui.card(activity, radiusDp = 16, padDp = 10).apply { visibility = View.GONE }
+        extractLabel = TextView(activity).apply { textSize = 13f; setTextColor(Ui.text) }
         extractBar.addView(extractLabel, LinearLayout.LayoutParams(match, wrap))
         val extractRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        destSpinner = Spinner(activity)
-        destSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val d = dests.getOrNull(position) ?: return
-                destPick = d.second
-                prefs.edit().putString("fs_dest_pick", destPick).apply()
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        destChip = UiButton(activity, UiKind.OUTLINE, compact = true, radiusDp = 12).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            ellipsize = TextUtils.TruncateAt.END
+            setOnClickListener { pickDest() }
         }
-        extractRow.addView(destSpinner, LinearLayout.LayoutParams(0, wrap, 1f))
-        extractBtn = btn("Extract") { confirmExtract() }
-        extractRow.addView(extractBtn)
-        extractBar.addView(extractRow, LinearLayout.LayoutParams(match, wrap))
-        addView(extractBar, LinearLayout.LayoutParams(match, wrap))
+        extractRow.addView(destChip, LinearLayout.LayoutParams(0, dp(40), 1f))
+        extractBtn = UiButton(activity, UiKind.PRIMARY).apply { text = "Extract"; setOnClickListener { confirmExtract() } }
+        extractRow.addView(extractBtn, LinearLayout.LayoutParams(wrap, dp(40)).apply { setMargins(dp(8), 0, 0, 0) })
+        extractBar.addView(extractRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+        addView(extractBar, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
         rebuild()
     }
 
@@ -233,7 +211,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         pending.clear()
         roots.clear(); openByRoot.clear(); rootPath = ""; openNames = mutableListOf()
         prefs.edit().remove("fs_last").remove("fs_open").remove("fs_push_stamp").remove("fs_dests").remove("fs_dests_stamp").remove("fs_dest_pick").apply()
-        dests = listOf(); shownDests = null; selFile = ""; destPick = ""
+        dests = listOf(); selFile = ""; destPick = ""
         writer.execute { File(activity.filesDir, FILE).delete() }
         say("")
         rebuild()
@@ -247,6 +225,36 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         prefs.edit().putString("fs_last", p).apply()
         persistOpen()
         rebuild()
+    }
+
+    /** The filter as a small drop-down menu, so it does not take screen space. */
+    private fun pickFilter() {
+        val menu = PopupMenu(activity, filterChip)
+        FILTERS.forEachIndexed { i, name -> menu.menu.add(0, i, i, name).apply { isCheckable = true; isChecked = i == filterIdx } }
+        menu.menu.setGroupCheckable(0, true, true)
+        menu.setOnMenuItemClickListener { item ->
+            filterIdx = item.itemId
+            prefs.edit().putInt("fs_filter", filterIdx).apply()
+            filterChip.text = FILTERS[filterIdx] + " ▾"
+            rebuild()
+            true
+        }
+        menu.show()
+    }
+
+    private fun destName(d: Pair<String, String>) = if (dests.count { it.first == d.first } > 1) d.second else d.first
+
+    private fun pickDest() {
+        if (dests.isEmpty()) return
+        val menu = PopupMenu(activity, destChip)
+        dests.forEachIndexed { i, d -> menu.menu.add(0, i, i, destName(d)) }
+        menu.setOnMenuItemClickListener { item ->
+            destPick = dests[item.itemId].second
+            prefs.edit().putString("fs_dest_pick", destPick).apply()
+            refreshExtractBar()
+            true
+        }
+        menu.show()
     }
 
     private fun pickRoot() {
@@ -525,9 +533,10 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val rootNode = roots[rootPath]
         if (rootNode == null) {
             val msg = if (pending.isNotEmpty()) "Waiting for the PC…"
-                else "Nothing here yet.\n\nOn the PC: open the Files tab, click \"Choose folder & send to phone\" and pick a folder. It appears here by itself.\n\nThe phone remembers everything it receives."
+                else "📂\n\nNo folder yet\n\nOn the PC open the Files tab, click \"Choose folder & send to phone\" and pick a folder. It shows up here by itself, and the phone remembers it."
             columnsHost.addView(TextView(activity).apply {
-                text = msg; textSize = 13f; setTextColor(Color.GRAY); setPadding(dp(8), dp(16), dp(8), 0)
+                text = msg; textSize = 14f; setTextColor(Ui.muted); gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(24), dp(48), dp(24), 0); setLineSpacing(0f, 1.15f)
             }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
             return
         }
@@ -552,7 +561,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun addStrip(i: Int, label: String) {
         val strip = VerticalLabel(activity, label, 11f * activity.resources.displayMetrics.density, dp(6).toFloat())
-        strip.background = GradientDrawable().apply { setColor(Color.rgb(236, 239, 244)); setStroke(dp(1), Color.LTGRAY) }
+        strip.background = Ui.ripple(Ui.shape(Ui.chip, Ui.dpf(activity, 10), Ui.line, dp(1)), Ui.dpf(activity, 10))
         strip.contentDescription = "Go back to $label"
         strip.setOnClickListener { jumpTo(i) }
         columnsHost.addView(strip, LinearLayout.LayoutParams(dp(26), LinearLayout.LayoutParams.MATCH_PARENT).apply { setMargins(0, 0, dp(3), 0) })
@@ -566,12 +575,12 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
         val col = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply { setColor(Color.WHITE); setStroke(dp(1), Color.LTGRAY) }
+            background = Ui.shape(Ui.surface, Ui.dpf(activity, 12), Ui.line, dp(1))
         }
         val head = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.rgb(236, 239, 244))
+            setBackgroundColor(Ui.chip)
         }
         head.addView(TextView(activity).apply {
             text = label; textSize = 12f; setTypeface(typeface, Typeface.BOLD)
@@ -579,7 +588,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             setPadding(dp(6), 0, dp(2), 0)
         }, LinearLayout.LayoutParams(0, wrap, 1f))
         head.addView(TextView(activity).apply {
-            text = "↻"; textSize = 17f; gravity = Gravity.CENTER; setTextColor(Color.rgb(30, 90, 190))
+            text = "↻"; textSize = 18f; gravity = Gravity.CENTER; setTextColor(Ui.primary)
             contentDescription = "Refresh: ask the PC for the folders and files in $label"
             setOnClickListener { askPc("list", names, 1) }
         }, LinearLayout.LayoutParams(dp(30), dp(30)))
@@ -622,14 +631,14 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     }
 
     private fun note(t: String) = TextView(activity).apply {
-        text = t; textSize = 12f; setTextColor(Color.GRAY); setPadding(dp(6), dp(8), dp(4), dp(8))
+        text = t; textSize = 12f; setTextColor(Ui.muted); setPadding(dp(6), dp(8), dp(4), dp(8))
     }
 
     private fun row(t: String, selected: Boolean, onClick: () -> Unit) = TextView(activity).apply {
         text = t; textSize = 13f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
-        setTextColor(Color.BLACK)
-        setPadding(dp(6), dp(8), dp(4), dp(8))
-        if (selected) setBackgroundColor(Color.rgb(207, 226, 255))
+        setTextColor(Ui.text)
+        setPadding(dp(6), dp(9), dp(4), dp(9))
+        if (selected) setBackgroundColor(Ui.soft)
         setOnClickListener { onClick() }
     }
 
@@ -640,13 +649,13 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             val start = sb.length
             sb.append("\n").append(info)
             sb.setSpan(RelativeSizeSpan(0.8f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.setSpan(ForegroundColorSpan(Color.GRAY), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(ForegroundColorSpan(Ui.muted), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         return TextView(activity).apply {
             text = sb; textSize = 13f; maxLines = 3; ellipsize = TextUtils.TruncateAt.END
-            setTextColor(Color.rgb(40, 40, 40))
-            setPadding(dp(6), dp(6), dp(4), dp(6))
-            if (selected) setBackgroundColor(Color.rgb(207, 226, 255))
+            setTextColor(Ui.text)
+            setPadding(dp(6), dp(7), dp(4), dp(7))
+            if (selected) setBackgroundColor(Ui.soft)
             setOnClickListener { onClick() }
         }
     }
@@ -695,27 +704,21 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         if (!selFile.lowercase(Locale.ROOT).endsWith(".zip")) { extractBar.visibility = View.GONE; return }
         extractBar.visibility = View.VISIBLE
         if (dests.isEmpty()) {
-            extractLabel.text = "📦 ${zipName()}\nNo saved folders yet - add one on the PC (Files tab > Add folder...)."
-            destSpinner.visibility = View.GONE
+            extractLabel.text = "📦 ${zipName()}\nNo saved folders yet. On the PC: Files tab > Add folder..."
+            destChip.visibility = View.GONE
             extractBtn.isEnabled = false
             return
         }
-        extractLabel.text = "📦 ${zipName()}  →  extract into:"
-        destSpinner.visibility = View.VISIBLE
+        extractLabel.text = "📦 ${zipName()}"
+        destChip.visibility = View.VISIBLE
         extractBtn.isEnabled = true
-        if (shownDests != dests) {
-            val names = dests.map { d -> if (dests.count { it.first == d.first } > 1) d.second else d.first }
-            destSpinner.adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, names).also {
-                it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
-            val keep = dests.indexOfFirst { it.second == destPick }
-            destSpinner.setSelection(if (keep >= 0) keep else 0)
-            shownDests = dests
-        }
+        val d = dests.firstOrNull { it.second == destPick } ?: dests[0]
+        destPick = d.second
+        destChip.text = "Into: " + destName(d) + "  ▾"
     }
 
     private fun confirmExtract() {
-        val d = dests.getOrNull(destSpinner.selectedItemPosition) ?: return
+        val d = dests.firstOrNull { it.second == destPick } ?: dests.firstOrNull() ?: return
         val zip = selFile
         AlertDialog.Builder(activity)
             .setTitle("Extract on the PC?")
@@ -755,7 +758,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     /** A thin strip with the folder name written upwards: what an older column shrinks to. */
     private class VerticalLabel(context: Context, private val label: String, textPx: Float, private val padPx: Float) : View(context) {
-        private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(60, 60, 60); textSize = textPx }
+        private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Ui.text; textSize = textPx }
 
         override fun onDraw(canvas: Canvas) {
             val avail = (height - 2 * padPx).coerceAtLeast(1f)
