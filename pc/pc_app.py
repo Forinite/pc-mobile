@@ -3,15 +3,17 @@
 Shows text messages sent from the phone via Supabase and acknowledges them.
 
 Message text is NEVER run as a shell command. The only things that can happen are the fixed actions in
-ACTIONS below (screenshot, volume, mouse, click, enter, folder listing, zip extraction, display info). A message runs an action only if the whole message is
+ACTIONS below (screenshot, volume, mouse, click, enter, folder listing, zip extraction, idle overlay, keep-awake, zip download, display info). A message runs an action only if the whole message is
 exactly a known command such as "screenshot" or "volume:50". The GUI icons call the very same
 execute() function, so phone messages and PC buttons behave identically.
 """
 import base64
+import hashlib
 import json
 import math
 import os
 import queue
+import re
 import secrets
 import sys
 import threading
@@ -36,13 +38,13 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.12"
+APP_VERSION = "0.13"
 # ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
 PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders, display info"
+FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders, idle overlay wallpaper, keep-awake, online/charging indicators, zip upload from phone (download button or zip:download command), display info"
 
 
 # ======================================================================================
@@ -168,6 +170,22 @@ if IS_WIN:
     _gdi32.DeleteObject.restype = wintypes.BOOL
     _gdi32.DeleteDC.argtypes = [wintypes.HDC]
     _gdi32.DeleteDC.restype = wintypes.BOOL
+
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+    class _SYSTEM_POWER_STATUS(ctypes.Structure):
+        _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte), ("BatteryLifePercent", ctypes.c_ubyte),     # unsigned: 255 means "unknown"
+                    ("SystemStatusFlag", ctypes.c_ubyte), ("BatteryLifeTime", wintypes.DWORD), ("BatteryFullLifeTime", wintypes.DWORD)]
+
+    _user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+    _user32.GetLastInputInfo.restype = wintypes.BOOL
+    _kernel32.GetTickCount.argtypes = []
+    _kernel32.GetTickCount.restype = wintypes.DWORD
+    _kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(_SYSTEM_POWER_STATUS)]
+    _kernel32.GetSystemPowerStatus.restype = wintypes.BOOL
+    _kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+    _kernel32.SetThreadExecutionState.restype = wintypes.DWORD
 
     class _BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
@@ -893,6 +911,163 @@ def act_extract(arg):
     return Result(True, f"Extracting {os.path.basename(zpath)} into {dest} (running in the background)...")
 
 
+# ======================================================================================
+# Idle overlay, keep-awake, PC status and zip downloads (v0.13)
+# ======================================================================================
+OVERLAY_MIN_S, OVERLAY_MAX_S, OVERLAY_DEFAULT_S = 5, 3600, 15
+HEARTBEAT_S = 5                       # the PC reports its status this often; the phone calls it "online" while the last report is < 20 s old
+OVERLAY_SETTLE_S = 0.3                # after the overlay is cleared for a phone command, wait this long so the real screen is on show (screenshots!)
+# Phone commands that mean "I am about to look at / use the screen": they clear the overlay first.
+SCREEN_COMMANDS = {"screenshot", "mouse", "click", "select", "copy", "paste", "enter"}
+OVERLAY_USAGE = f"usage: overlay:on, overlay:off, overlay:show, overlay:hide or overlay:delay:<{OVERLAY_MIN_S}-{OVERLAY_MAX_S} seconds>"
+AWAKE_USAGE = "usage: awake:on, awake:off, awake:screen:on or awake:screen:off"
+ZIP_USAGE = "usage: zip:download:<id> or zip:download:all"
+
+
+def idle_ms():
+    """Milliseconds since the last keyboard/mouse input in this Windows session (real or injected). None if unknown."""
+    if not IS_WIN:
+        return None
+    info = _LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+    if not _user32.GetLastInputInfo(ctypes.byref(info)):
+        return None
+    return (int(_kernel32.GetTickCount()) - int(info.dwTime)) & 0xFFFFFFFF      # both are 32-bit tick counts that wrap around
+
+
+def power_status():
+    """{'has_battery': bool|None, 'ac': bool|None, 'charging': bool, 'percent': int|None}, or None if Windows won't say."""
+    if not IS_WIN:
+        return None
+    st = _SYSTEM_POWER_STATUS()
+    if not _kernel32.GetSystemPowerStatus(ctypes.byref(st)):
+        return None
+    flag = int(st.BatteryFlag)
+    pct = int(st.BatteryLifePercent)
+    return {"has_battery": None if flag == 255 else not bool(flag & 128),
+            "ac": {0: False, 1: True}.get(int(st.ACLineStatus)),
+            "charging": flag != 255 and bool(flag & 8),
+            "percent": pct if 0 <= pct <= 100 else None}
+
+
+class KeepAwake:
+    """Stops Windows from going to sleep by itself (the idle timer), using SetThreadExecutionState.
+
+    This is the cleanest way: no extra process, no fake key presses, nothing to clean up. Windows ties the request to the
+    thread that made it, so a small thread holds it and waits; when the thread ends (switch off, or the app is closed or
+    crashes) the request vanishes by itself and the PC sleeps normally again.
+    It does NOT stop a sleep that the user asks for (Start menu > Sleep, the power button, closing a laptop lid).
+    """
+    _stop = None
+
+    @classmethod
+    def apply(cls, on, keep_screen=False):
+        cls.stop()
+        if not (on and IS_WIN):
+            return
+        evt = threading.Event()
+        cls._stop = evt
+        flags = 0x80000000 | 0x00000001 | (0x00000002 if keep_screen else 0)     # ES_CONTINUOUS | ES_SYSTEM_REQUIRED [| ES_DISPLAY_REQUIRED]
+
+        def hold():
+            _kernel32.SetThreadExecutionState(flags)
+            evt.wait()
+            _kernel32.SetThreadExecutionState(0x80000000)                      # ES_CONTINUOUS alone = "I no longer need it"
+
+        threading.Thread(target=hold, daemon=True).start()
+
+    @classmethod
+    def stop(cls):
+        if cls._stop is not None:
+            cls._stop.set()
+            cls._stop = None
+
+
+class ControlState:
+    post = None             # set by the app: post(name, value) hands a settings change to the window thread (Tk is not thread-safe)
+
+
+def act_overlay(arg):
+    """overlay:on|off|show|hide|delay:<seconds>. The check happens here; the change itself is made by the window thread."""
+    if not IS_WIN:
+        return Result(False, "the idle overlay is only supported on Windows")
+    arg = (arg or "").strip()
+    texts = {"on": "Overlay switched ON", "off": "Overlay switched OFF", "show": "Overlay shown now (clears on the next key or mouse move)",
+             "hide": "Overlay cleared (it comes back after the idle time)"}
+    if arg in texts:
+        ControlState.post("overlay", arg)
+        return Result(True, texts[arg])
+    if arg.startswith("delay:"):
+        n = arg[6:]
+        if n.isdigit() and OVERLAY_MIN_S <= int(n) <= OVERLAY_MAX_S:
+            ControlState.post("overlay", "delay:" + n)
+            return Result(True, f"Overlay idle time set to {int(n)} seconds")
+    return Result(False, OVERLAY_USAGE)
+
+
+def act_awake(arg):
+    """awake:on|off|screen:on|screen:off"""
+    if not IS_WIN:
+        return Result(False, "keep-awake is only supported on Windows")
+    arg = (arg or "").strip()
+    texts = {"on": "Keep-awake ON: the PC will not go to sleep by itself", "off": "Keep-awake OFF: the PC may sleep again",
+             "screen:on": "The screen is kept on too", "screen:off": "The screen may turn off again"}
+    if arg in texts:
+        ControlState.post("awake", arg)
+        return Result(True, texts[arg])
+    return Result(False, AWAKE_USAGE)
+
+
+# ---- zip files uploaded from the phone ----
+class ZipState:
+    enabled = True          # the "Let the phone download uploaded zip files" checkbox
+    start = None            # set by the app: start(target) -> (ok, text); target is "all" or an upload id
+
+
+def act_zip(arg):
+    """zip:download:<id> / zip:download:all -> download uploaded zip file(s) into the PC's zip folder. Never opens or extracts them."""
+    parts = [p.strip() for p in (arg or "").split(":")]
+    if len(parts) != 2 or parts[0] != "download" or not (parts[1] == "all" or (parts[1].isdigit() and len(parts[1]) < 15)):
+        return Result(False, ZIP_USAGE)
+    if not ZipState.enabled and not CallState.from_pc:
+        return Result(False, "downloading uploaded zips from the phone is switched off on the PC (see the settings)")
+    if ZipState.start is None:
+        return Result(False, "zip downloads are not ready yet")
+    ok, text = ZipState.start(parts[1])
+    return Result(ok, text)
+
+
+_WIN_RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+
+
+def safe_zip_name(name):
+    """A file name that is safe to create on Windows: no folders, no odd characters, no reserved names, always ends in .zip."""
+    base = (name or "").replace("\\", "/").split("/")[-1]
+    base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base).strip(" .")
+    stem = base[:-4] if base.lower().endswith(".zip") else base
+    stem = stem.rstrip(" .")[:100].rstrip(" .") or "upload"
+    if stem.lower() in _WIN_RESERVED:
+        stem = "_" + stem
+    return stem + ".zip"
+
+
+def unique_path(folder, filename):
+    """folder\\filename, or folder\\filename (2) ... if that already exists: a download never overwrites anything."""
+    stem, ext = os.path.splitext(filename)
+    path, n = os.path.join(folder, filename), 1
+    while os.path.exists(path):
+        n += 1
+        path = os.path.join(folder, f"{stem} ({n}){ext}")
+    return path
+
+
+def local_stamp(iso):
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%d %b %H:%M")
+    except (ValueError, AttributeError):
+        return str(iso)
+
+
 def act_display(arg):
     """Report screen size(s) and monitor count."""
     if arg != "info":
@@ -908,7 +1083,8 @@ def act_display(arg):
 
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
 ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "click": act_click, "display": act_display,
-           "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract}
+           "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
+           "overlay": act_overlay, "awake": act_awake, "zip": act_zip}
 
 
 def parse_command(text):
@@ -973,8 +1149,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"PC Remote MVP v{APP_VERSION} (build {BUILD})")
-        self.geometry("860x720")
-        self.minsize(720, 520)
+        self.geometry("860x860")
+        self.minsize(720, 560)
         self.cfg = load_cfg()
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
         FsState.enabled = bool(self.cfg.get("allow_fs", True))     # folder browsing from the phone
@@ -982,6 +1158,29 @@ class App(tk.Tk):
         ExtractState.enabled = bool(self.cfg.get("allow_extract", True))
         ExtractState.dirs = [d for d in self.cfg.get("extract_dirs", []) if isinstance(d, str)]   # saved destination folders
         ExtractState.on_done = self.extract_finished
+        # idle overlay / keep-awake / status report / zip uploads (v0.13)
+        self.overlay_on = bool(self.cfg.get("overlay_on", False))
+        try:
+            self.overlay_delay = max(OVERLAY_MIN_S, min(OVERLAY_MAX_S, int(self.cfg.get("overlay_delay", OVERLAY_DEFAULT_S))))
+        except (TypeError, ValueError):
+            self.overlay_delay = OVERLAY_DEFAULT_S
+        self.overlay_image = str(self.cfg.get("overlay_image", "") or "")
+        self.awake_on = bool(self.cfg.get("awake_on", False))
+        self.awake_screen = bool(self.cfg.get("awake_screen", False))
+        self.overlay_win = self.overlay_canvas = self.overlay_img = self.ov_clock_item = self.ov_date_item = None
+        self.overlay_job = None
+        self.overlay_shown_at = self.overlay_hidden_at = 0.0
+        self.last_remote = time.time()          # last phone command that needed the screen (restarts the idle count)
+        self.hb_next, self.hb_force, self.hb_busy, self.hb_err_shown, self.hk_err_shown = 0.0, True, False, False, False
+        self.power = None
+        self.banner_job = None
+        ControlState.post = lambda name, val: self.events.put(("ctl", None, (name, val)))
+        ZipState.enabled = bool(self.cfg.get("allow_zip", True))
+        ZipState.start = self.zip_request
+        self.zip_dir = str(self.cfg.get("zip_dir") or os.path.join(os.path.expanduser("~"), "Downloads", "PC Remote uploads"))
+        self.zip_rows, self.zip_seen, self.zip_progress, self.zip_active = [], None, {}, set()
+        self.zip_q = queue.Queue()
+        self.zip_busy, self.zip_err_shown, self.tick_n = False, False, 0
         self.fs_path_of, self.fs_iid_of, self.fs_files = {}, {}, {}   # Files tab bookkeeping: iid->path, path->iid, path->file list
         self.force_share = False                                    # set by the "Send clipboard now" button
         self.events = queue.Queue()
@@ -996,6 +1195,7 @@ class App(tk.Tk):
         self.click_pending = False
         threading.Thread(target=self._action_loop, daemon=True).start()
         threading.Thread(target=self._clipboard_loop, daemon=True).start()
+        threading.Thread(target=self._zip_loop, daemon=True).start()
 
         self.apply_theme()
         self.logo = None
@@ -1022,6 +1222,16 @@ class App(tk.Tk):
         self.status = ttk.Label(header, text="Not configured", foreground=PAL["err"], style="Status.TLabel")
         self.status.pack(side="right", padx=10)
         self.countdown = ttk.Label(header, text="", style="Alert.TLabel")      # "Click in 3..." banner: only shown while a delayed action counts down
+        # small indicators: is the PC online (reaching the server / phone), is it charging. Banner on the right: new zip / download finished.
+        info = ttk.Frame(self)
+        info.pack(fill="x", padx=16, pady=(0, 6))
+        self.online_lbl = ttk.Label(info, text="\u25CF Offline", style="Ind.TLabel", foreground=PAL["err"])
+        self.online_lbl.pack(side="left", padx=(0, 14))
+        Tooltip(self.online_lbl, "Online = this PC can reach the server, so the phone can control it")
+        self.power_lbl = ttk.Label(info, text="Power: ...", style="Ind.TLabel", foreground=PAL["muted"])
+        self.power_lbl.pack(side="left")
+        Tooltip(self.power_lbl, "Charging / plugged in / on battery (this is also what the phone shows)")
+        self.banner = ttk.Label(info, text="", style="BannerOk.TLabel")
 
         # ---- card 1: screen and sound ----
         c1 = self.card("Screen and sound")
@@ -1072,6 +1282,40 @@ class App(tk.Tk):
         self.tool_button(c3, "Send clipboard now", "Send the text that is on this PC's clipboard to the phone right now (also a quick test)",
                          self.share_clipboard_now)
 
+        # ---- card 4: idle overlay wallpaper + keep the PC awake ----
+        c4 = self.card("Idle overlay and sleep")
+        r1 = ttk.Frame(c4, style="Card.TFrame")
+        r1.pack(fill="x", pady=(0, 6))
+        self.ov_var = tk.BooleanVar(value=self.overlay_on)
+        ttk.Checkbutton(r1, text="Cover the whole screen with a wallpaper after", variable=self.ov_var, command=self.on_overlay_toggle,
+                        style="Card.TCheckbutton").pack(side="left")
+        self.ov_delay_var = tk.StringVar(value=str(self.overlay_delay))
+        spin = ttk.Spinbox(r1, from_=OVERLAY_MIN_S, to=OVERLAY_MAX_S, increment=5, width=5, textvariable=self.ov_delay_var, command=self.on_delay_change)
+        spin.pack(side="left", padx=6)
+        spin.bind("<Return>", self.on_delay_change)
+        spin.bind("<FocusOut>", self.on_delay_change)
+        ttk.Label(r1, text="seconds without activity", style="Card.TLabel").pack(side="left", padx=(0, 10))
+        self.tool_button(r1, "Preview", "Show the overlay in 2 seconds (keep the mouse still; it clears on the next move)", self.preview_overlay)
+        Tooltip(spin, "Seconds of no keyboard/mouse use (and no phone command) before the overlay comes back")
+        r2 = ttk.Frame(c4, style="Card.TFrame")
+        r2.pack(fill="x", pady=(0, 6))
+        ttk.Label(r2, text="Wallpaper:", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.ov_img_label = ttk.Label(r2, text=os.path.basename(self.overlay_image) if self.overlay_image else "built-in (dark, with a clock)",
+                                      style="CardMuted.TLabel")
+        self.ov_img_label.pack(side="left", padx=(0, 10))
+        self.tool_button(r2, "Choose image...", "Pick a PNG or GIF picture", self.choose_wallpaper)
+        self.tool_button(r2, "Use built-in", "Go back to the built-in wallpaper", self.default_wallpaper)
+        r3 = ttk.Frame(c4, style="Card.TFrame")
+        r3.pack(fill="x")
+        self.aw_var = tk.BooleanVar(value=self.awake_on)
+        aw_cb = ttk.Checkbutton(r3, text="Prevent the PC from going to sleep", variable=self.aw_var, command=self.on_awake_toggle, style="Card.TCheckbutton")
+        aw_cb.pack(side="left", padx=(0, 16))
+        Tooltip(aw_cb, "Stops Windows' automatic sleep timer. Nothing runs in the background; closing this app ends it.")
+        self.aws_var = tk.BooleanVar(value=self.awake_screen)
+        aws_cb = ttk.Checkbutton(r3, text="Keep the screen on too", variable=self.aws_var, command=self.on_awake_toggle, style="Card.TCheckbutton")
+        aws_cb.pack(side="left")
+        Tooltip(aws_cb, "Also stops the screen from turning off (otherwise it may turn off, and a locked screen cannot be captured)")
+
         # ---- settings (hidden once configured, to save space) ----
         self.settings = ttk.LabelFrame(self, text="Settings", style="Card.TLabelframe", padding=(12, 8))
         self.settings.columnconfigure(1, weight=1)
@@ -1093,7 +1337,7 @@ class App(tk.Tk):
         ttk.Label(self.settings, text="What the phone may do", style="CardHead.TLabel").grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 4))
         self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
         ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting, style="Card.TCheckbutton",
-                        text="Run commands (screenshot, volume, mouse, click, enter, select all, copy, paste, display info)").grid(
+                        text="Run commands (screenshot, volume, mouse, click, enter, select all, copy, paste, overlay, keep-awake, display info)").grid(
             row=7, column=0, columnspan=2, sticky="w", pady=1)
         self.fs_var = tk.BooleanVar(value=FsState.enabled)
         ttk.Checkbutton(self.settings, variable=self.fs_var, command=self.save_fs_setting, style="Card.TCheckbutton",
@@ -1103,6 +1347,10 @@ class App(tk.Tk):
         ttk.Checkbutton(self.settings, variable=self.extract_var, command=self.save_extract_setting, style="Card.TCheckbutton",
                         text="Extract zip files (only into the saved folders; existing files are overwritten)").grid(
             row=9, column=0, columnspan=2, sticky="w", pady=1)
+        self.zip_var = tk.BooleanVar(value=ZipState.enabled)
+        ttk.Checkbutton(self.settings, variable=self.zip_var, command=self.save_zip_setting, style="Card.TCheckbutton",
+                        text="Download zip files uploaded from the phone (saved in the zip folder only; never opened or extracted)").grid(
+            row=10, column=0, columnspan=2, sticky="w", pady=1)
 
         # ---- tabs: Log | Files ----
         self.notebook = ttk.Notebook(self)
@@ -1110,6 +1358,7 @@ class App(tk.Tk):
         frame = ttk.Frame(self.notebook, style="Card.TFrame")
         self.notebook.add(frame, text="  Activity log  ")
         self.build_files_tab()
+        self.build_zips_tab()
         logbar = ttk.Frame(frame, style="Card.TFrame")
         logbar.pack(side="top", fill="x", padx=8, pady=(6, 0))
         ttk.Label(logbar, text="What the phone asked for, and what happened", style="CardMuted.TLabel").pack(side="left")
@@ -1138,6 +1387,13 @@ class App(tk.Tk):
         self.after(200, self.drain)
         self.after(4000, self.push_dests)
         self.after(POLL_MS, self.tick)
+        self.update_online_label()
+        KeepAwake.apply(self.awake_on, self.awake_screen)         # restore "prevent sleep" from the last run
+        if self.awake_on:
+            self.log(f"Keep awake: ON (restored from the last run{', screen kept on too' if self.awake_screen else ''})\n", "dim")
+        if self.overlay_on:
+            self.log(f"Idle overlay: ON (after {self.overlay_delay} s without activity)\n", "dim")
+        self.after(1000, self.housekeeping)
 
     # ---- small GUI helpers ----
     def apply_theme(self):
@@ -1160,6 +1416,10 @@ class App(tk.Tk):
         style.configure("Muted.TLabel", foreground=P["muted"], font=(UI_FONT, 9))
         style.configure("Title.TLabel", font=(UI_FONT, 17, "bold"))
         style.configure("Status.TLabel", background=P["card"], padding=(12, 5), relief="solid", borderwidth=1, bordercolor=P["line"])
+        style.configure("Ind.TLabel", font=(UI_FONT, 9, "bold"))
+        style.configure("BannerOk.TLabel", background="#DCFCE7", foreground="#166534", padding=(10, 4), font=(UI_FONT, 10, "bold"))
+        style.configure("BannerWarn.TLabel", background="#FEF3C7", foreground="#92400E", padding=(10, 4), font=(UI_FONT, 10, "bold"))
+        style.configure("BannerErr.TLabel", background="#FEE2E2", foreground="#991B1B", padding=(10, 4), font=(UI_FONT, 10, "bold"))
         style.configure("Alert.TLabel", background="#FEF3C7", foreground="#92400E", padding=(10, 5), font=(UI_FONT, 10, "bold"))
         style.configure("TButton", background=P["card"], foreground=P["text"], padding=(12, 6), relief="flat", borderwidth=1, bordercolor=P["line"])
         style.map("TButton", background=[("pressed", "#E5E7EB"), ("active", "#F3F4F6")], bordercolor=[("active", "#D1D5DB")])
@@ -1321,6 +1581,12 @@ class App(tk.Tk):
         save_cfg(self.cfg)
         self.log(f"[{datetime.now():%H:%M:%S}] Zip extraction from the phone: {'ON' if ExtractState.enabled else 'OFF'}\n", "dim")
 
+    def save_zip_setting(self):
+        ZipState.enabled = bool(self.zip_var.get())
+        self.cfg["allow_zip"] = ZipState.enabled
+        save_cfg(self.cfg)
+        self.log(f"[{datetime.now():%H:%M:%S}] Zip download from the phone: {'ON' if ZipState.enabled else 'OFF'}\n", "dim")
+
     def regenerate(self):
         if not self.cfg.get("url"):
             return
@@ -1329,6 +1595,9 @@ class App(tk.Tk):
             save_cfg(self.cfg)
             self.last_id = self.acked_id = 0
             self.history_done = False
+            self.zip_rows, self.zip_seen, self.zip_progress = [], None, {}
+            self.render_zips()
+            self.hb_force = True
             self.text.config(state="normal")
             self.text.delete("1.0", "end")
             self.text.config(state="disabled")
@@ -1344,6 +1613,7 @@ class App(tk.Tk):
     # ---- Files tab: choose a folder, send its structure to the phone, show it here ----
     def build_files_tab(self):
         tab = ttk.Frame(self.notebook, style="Card.TFrame")
+        self.files_tab = tab
         self.notebook.add(tab, text="  Files  ")
         bar = ttk.Frame(tab, style="Card.TFrame")
         bar.pack(fill="x", padx=10, pady=(10, 4))
@@ -1480,7 +1750,7 @@ class App(tk.Tk):
             return
         hid = "1" if self.fs_hidden_var.get() else "0"
         self.run_action(f"fs:tree:push:2:{hid}:{FsState.root}", "PC")        # goes through the same safe code as a phone request
-        self.notebook.select(self.notebook.index("end") - 1)
+        self.notebook.select(self.files_tab)
 
     def _fs_insert(self, parent, path, name, folder):
         iid = self.fs_tree.insert(parent, "end", text=name, tags=("dir" if folder else "file",))
@@ -1543,6 +1813,538 @@ class App(tk.Tk):
         except tk.TclError:
             pass
 
+    # ---- idle overlay (the wallpaper that covers the screen) ----
+    def set_overlay(self, on, note=True):
+        self.overlay_on = bool(on)
+        self.cfg["overlay_on"] = self.overlay_on
+        save_cfg(self.cfg)
+        self.ov_var.set(self.overlay_on)
+        if not self.overlay_on:
+            self.hide_overlay()
+        else:
+            self.last_remote = time.time()                  # count from now, so it does not pop up the instant it is switched on
+        if note:
+            self.log(f"[{datetime.now():%H:%M:%S}] Idle overlay: {'ON' if self.overlay_on else 'OFF'}"
+                     + (f" (covers the screen after {self.overlay_delay} s without activity)" if self.overlay_on else "") + "\n", "dim")
+        self.hb_force = True
+
+    def set_overlay_delay(self, n, note=True):
+        self.overlay_delay = max(OVERLAY_MIN_S, min(OVERLAY_MAX_S, int(n)))
+        self.cfg["overlay_delay"] = self.overlay_delay
+        save_cfg(self.cfg)
+        self.ov_delay_var.set(str(self.overlay_delay))
+        if note:
+            self.log(f"[{datetime.now():%H:%M:%S}] Idle overlay time: {self.overlay_delay} seconds\n", "dim")
+        self.hb_force = True
+
+    def on_overlay_toggle(self):
+        self.set_overlay(bool(self.ov_var.get()))
+
+    def on_delay_change(self, _e=None):
+        try:
+            n = int(float(self.ov_delay_var.get()))
+        except ValueError:
+            n = self.overlay_delay
+        if n != self.overlay_delay or str(n) != self.ov_delay_var.get().strip():
+            self.set_overlay_delay(n)
+
+    def preview_overlay(self):
+        self.log(f"[{datetime.now():%H:%M:%S}] Overlay preview in 2 seconds - keep the mouse still, it clears on the next move\n", "dim")
+        self.after(2000, self.show_overlay)
+
+    def choose_wallpaper(self):
+        path = filedialog.askopenfilename(title="Wallpaper for the idle overlay (PNG or GIF)",
+                                          filetypes=[("PNG or GIF image", "*.png *.gif"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            tk.PhotoImage(file=path)                         # make sure Tk can really read it before saving
+        except tk.TclError:
+            messagebox.showerror("PC Remote", "That image could not be read. Use a PNG or GIF file (JPEG is not supported without extra libraries).")
+            return
+        self.overlay_image = path
+        self.cfg["overlay_image"] = path
+        save_cfg(self.cfg)
+        self.ov_img_label.config(text=os.path.basename(path))
+
+    def default_wallpaper(self):
+        self.overlay_image = ""
+        self.cfg["overlay_image"] = ""
+        save_cfg(self.cfg)
+        self.ov_img_label.config(text="built-in (dark, with a clock)")
+
+    def show_overlay(self):
+        """A borderless, always-on-top window over the WHOLE desktop (all monitors). Main thread only."""
+        if self.overlay_win is not None or not IS_WIN:
+            return
+        x, y, w, h = self.winfo_vrootx(), self.winfo_vrooty(), self.winfo_vrootwidth(), self.winfo_vrootheight()
+        win = tk.Toplevel(self)
+        win.overrideredirect(True)
+        win.configure(background="#05070B", cursor="none")
+        win.geometry(f"{w}x{h}{x:+d}{y:+d}")
+        win.attributes("-topmost", True)
+        canvas = tk.Canvas(win, width=w, height=h, background="#05070B", highlightthickness=0, bd=0, cursor="none")
+        canvas.pack(fill="both", expand=True)
+        self.overlay_win, self.overlay_canvas, self.overlay_img, self.ov_clock_item = win, canvas, None, None
+        self.overlay_shown_at = time.time()
+        drawn = False
+        if self.overlay_image:
+            try:
+                img = tk.PhotoImage(file=self.overlay_image)
+                iw, ih = img.width(), img.height()
+                if iw > w or ih > h:                         # Tk can only scale by whole numbers without extra libraries
+                    k = max(-(-iw // w), -(-ih // h))
+                    img = img.subsample(k, k)
+                else:
+                    k = min(w // iw, h // ih)
+                    if k >= 2:
+                        img = img.zoom(k, k)
+                canvas.create_image(w // 2, h // 2, image=img)
+                self.overlay_img = img                       # keep a reference or Tk drops the picture
+                drawn = True
+            except (tk.TclError, OSError, ZeroDivisionError) as e:
+                self.log(f"[{datetime.now():%H:%M:%S}] Wallpaper image could not be shown ({e}); using the built-in one\n", "warn")
+        if not drawn:
+            bands = 48
+            for i in range(bands):                           # a soft top-to-bottom gradient
+                t = i / (bands - 1)
+                col = "#%02x%02x%02x" % (int(8 + 20 * t), int(12 + 26 * t), int(22 + 44 * t))
+                canvas.create_rectangle(0, h * i // bands, w, h * (i + 1) // bands + 1, fill=col, outline="")
+            self.ov_clock_item = canvas.create_text(w // 2, h // 2 - h // 16, text="", fill="#E5E7EB", font=(UI_FONT, max(28, h // 7), "bold"))
+            self.ov_date_item = canvas.create_text(w // 2, h // 2 + h // 12, text="", fill="#94A3B8", font=(UI_FONT, max(12, h // 40)))
+            canvas.create_text(w // 2, h - h // 14, text="Move the mouse or press a key", fill="#475569", font=(UI_FONT, max(10, h // 70)))
+        self.overlay_clock()
+        self.hb_force = True
+
+    def overlay_clock(self):
+        """Once a second while the overlay is up: update the clock and keep the window above the taskbar."""
+        self.overlay_job = None
+        win = self.overlay_win
+        if win is None:
+            return
+        try:
+            if self.ov_clock_item is not None:
+                now = datetime.now()
+                self.overlay_canvas.itemconfigure(self.ov_clock_item, text=now.strftime("%H:%M"))
+                self.overlay_canvas.itemconfigure(self.ov_date_item, text=now.strftime("%A, %d %B %Y"))
+            win.attributes("-topmost", True)
+            win.lift()
+        except tk.TclError:
+            pass
+        self.overlay_job = self.after(1000, self.overlay_clock)
+
+    def hide_overlay(self):
+        if self.overlay_job is not None:
+            self.after_cancel(self.overlay_job)
+            self.overlay_job = None
+        win, self.overlay_win = self.overlay_win, None
+        self.overlay_canvas = self.overlay_img = self.ov_clock_item = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+            self.overlay_hidden_at = time.time()
+            self.hb_force = True
+
+    def overlay_remote_activity(self):
+        """A phone command that needs the real screen: clear the overlay NOW and restart the idle count."""
+        self.last_remote = time.time()
+        if self.overlay_win is not None:
+            self.hide_overlay()
+            self.update_idletasks()
+
+    def overlay_step(self):
+        real = idle_ms()
+        if real is None:
+            return
+        if self.overlay_win is not None:
+            if real < (time.time() - self.overlay_shown_at) * 1000 - 400:      # a key or mouse move happened AFTER the overlay appeared
+                self.hide_overlay()
+            return
+        if self.overlay_on and min(real, (time.time() - self.last_remote) * 1000) >= self.overlay_delay * 1000:
+            self.show_overlay()
+
+    def housekeeping(self):
+        """Every 250 ms: overlay idle check, and the status report to the phone every few seconds."""
+        try:
+            self.overlay_step()
+            if self.hb_force or time.time() >= self.hb_next:
+                self.heartbeat()
+        except Exception as e:                               # never let this loop die
+            if not self.hk_err_shown:
+                self.hk_err_shown = True
+                self.log(f"[{datetime.now():%H:%M:%S}] Overlay/status problem: {e}\n", "err")
+        self.after(250, self.housekeeping)
+
+    # ---- keep-awake ----
+    def set_awake(self, on=None, screen=None, note=True):
+        if on is not None:
+            self.awake_on = bool(on)
+        if screen is not None:
+            self.awake_screen = bool(screen)
+        self.cfg["awake_on"], self.cfg["awake_screen"] = self.awake_on, self.awake_screen
+        save_cfg(self.cfg)
+        self.aw_var.set(self.awake_on)
+        self.aws_var.set(self.awake_screen)
+        KeepAwake.apply(self.awake_on, self.awake_screen)
+        if note:
+            self.log(f"[{datetime.now():%H:%M:%S}] Keep awake: {'ON' if self.awake_on else 'OFF'}"
+                     + (" (screen kept on too)" if self.awake_on and self.awake_screen else "") + "\n", "dim")
+        self.hb_force = True
+
+    def on_awake_toggle(self):
+        self.set_awake(on=bool(self.aw_var.get()), screen=bool(self.aws_var.get()))
+
+    def apply_control(self, name, val):
+        """A settings change asked for by the phone (runs on the window thread)."""
+        if name == "overlay":
+            if val == "on":
+                self.set_overlay(True)
+            elif val == "off":
+                self.set_overlay(False)
+            elif val == "show":
+                self.show_overlay()
+            elif val == "hide":
+                self.last_remote = time.time()
+                self.hide_overlay()
+            elif val.startswith("delay:"):
+                self.set_overlay_delay(int(val[6:]))
+        elif name == "awake":
+            if val in ("on", "off"):
+                self.set_awake(on=(val == "on"))
+            elif val in ("screen:on", "screen:off"):
+                self.set_awake(screen=(val == "screen:on"))
+
+    # ---- status report (online / charging / settings) -> phone ----
+    def status_dict(self):
+        p = self.power or {}
+        return {"v": APP_VERSION, "bat": p.get("percent"), "hb": p.get("has_battery"), "ac": p.get("ac"), "chg": p.get("charging"),
+                "ov": self.overlay_on, "ovs": self.overlay_delay, "ovv": self.overlay_win is not None,
+                "aw": self.awake_on, "awd": self.awake_screen}
+
+    def heartbeat(self):
+        self.hb_next = time.time() + HEARTBEAT_S
+        self.hb_force = False
+        self.power = power_status()
+        self.update_power_label()
+        if not self.pairing_string():
+            return
+        if self.hb_busy:
+            self.hb_force = True                             # a report is still on its way: send the newer one right after
+            return
+        body = json.dumps(self.status_dict(), separators=(",", ":"))
+        url, key, room = self.cfg["url"], self.cfg["key"], self.cfg["room"]
+        self.hb_busy = True
+
+        def job():
+            try:
+                rpc(url, key, "put_status", {"p_room": room, "p_body": body}, timeout=15)
+                self.hb_err_shown = False
+            except Exception as e:
+                if "404" in str(e) and not self.hb_err_shown:
+                    self.hb_err_shown = True
+                    self.events.put(("clip_note", room, "Could not report the PC status to the phone - run supabase/upgrade_features.sql in Supabase"))
+            finally:
+                self.hb_busy = False
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def update_online_label(self):
+        if not self.pairing_string():
+            self.online_lbl.config(text="\u25CF Not paired", foreground=PAL["muted"])
+        elif self.online:
+            self.online_lbl.config(text="\u25CF Online", foreground=PAL["ok"])
+        else:
+            self.online_lbl.config(text="\u25CF Offline", foreground=PAL["err"])
+
+    def update_power_label(self):
+        p = self.power
+        pct = f"  {p['percent']}%" if p and p.get("percent") is not None else ""
+        if p is None:
+            text, col = "Power: unknown", PAL["muted"]
+        elif p["has_battery"] is False:
+            text, col = "\U0001F50C No battery", PAL["muted"]
+        elif p["charging"]:
+            text, col = "\u26A1 Charging" + pct, PAL["ok"]
+        elif p["ac"]:
+            text, col = "\U0001F50C Plugged in" + pct, PAL["ok"]
+        else:
+            text, col = "\U0001F50B On battery" + pct, PAL["warn"]
+        self.power_lbl.config(text=text, foreground=col)
+
+    def show_banner(self, text, kind="ok", ms=10000):
+        style = {"ok": "BannerOk.TLabel", "warn": "BannerWarn.TLabel", "err": "BannerErr.TLabel"}[kind]
+        self.banner.config(text=text, style=style)
+        if not self.banner.winfo_manager():
+            self.banner.pack(side="right")
+        if self.banner_job is not None:
+            self.after_cancel(self.banner_job)
+        self.banner_job = self.after(ms, self.hide_banner)
+
+    def hide_banner(self):
+        self.banner_job = None
+        self.banner.pack_forget()
+
+    # ---- Zips tab: files uploaded from the phone ----
+    def build_zips_tab(self):
+        tab = ttk.Frame(self.notebook, style="Card.TFrame")
+        self.zips_tab = tab
+        self.notebook.add(tab, text="  Zips  ")
+        bar = ttk.Frame(tab, style="Card.TFrame")
+        bar.pack(fill="x", padx=10, pady=(10, 4))
+        ttk.Button(bar, text="\u2B07  Download selected", style="Accent.TButton", command=self.zip_download_selected).pack(side="left")
+        ttk.Button(bar, text="Download all waiting", command=lambda: self.run_action("zip:download:all", "PC")).pack(side="left", padx=6)
+        ttk.Button(bar, text="Open folder", command=self.zip_open_folder).pack(side="left")
+        ttk.Button(bar, text="Change folder...", command=self.zip_change_folder).pack(side="left", padx=6)
+        ttk.Button(bar, text="Remove from list", command=self.zip_remove_selected).pack(side="left")
+        self.zip_dir_label = ttk.Label(tab, text="", style="CardMuted.TLabel")
+        self.zip_dir_label.pack(fill="x", padx=12, pady=(0, 4))
+        self.refresh_zip_dir_label()
+        box = ttk.Frame(tab, style="Card.TFrame")
+        box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.zip_tree = ttk.Treeview(box, columns=("name", "size", "when", "status"), show="headings", selectmode="browse")
+        for col, title, width, stretch in (("name", "Zip file", 280, True), ("size", "Size", 80, False), ("when", "Uploaded", 110, False),
+                                           ("status", "Status", 240, True)):
+            self.zip_tree.heading(col, text=title, anchor="w")
+            self.zip_tree.column(col, width=width, minwidth=60, stretch=stretch, anchor="w")
+        sb = ttk.Scrollbar(box, command=self.zip_tree.yview)
+        self.zip_tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.zip_tree.pack(side="left", fill="both", expand=True)
+        self.render_zips()
+
+    def refresh_zip_dir_label(self):
+        self.zip_dir_label.config(text=f"Zip files sent from the phone are saved to: {self.zip_dir}   (they are never opened or extracted automatically)")
+
+    def zip_open_folder(self):
+        os.makedirs(self.zip_dir, exist_ok=True)
+        try:
+            os.startfile(self.zip_dir)                       # Windows only
+        except (AttributeError, OSError) as e:
+            self.log(f"[{datetime.now():%H:%M:%S}] Could not open folder: {e}\n", "err")
+
+    def zip_change_folder(self):
+        path = filedialog.askdirectory(title="Where should uploaded zip files be saved?", initialdir=self.zip_dir if os.path.isdir(self.zip_dir) else None)
+        if path:
+            self.zip_dir = os.path.normpath(path)
+            self.cfg["zip_dir"] = self.zip_dir
+            save_cfg(self.cfg)
+            self.refresh_zip_dir_label()
+
+    def zip_selected_row(self):
+        sel = self.zip_tree.selection()
+        if not sel:
+            return None
+        return next((r for r in self.zip_rows if str(r["id"]) == sel[0]), None)
+
+    def zip_download_selected(self):
+        r = self.zip_selected_row()
+        if r is None:
+            messagebox.showinfo("PC Remote", "Click a zip file in the list first.")
+        elif r["status"] == "downloaded":
+            messagebox.showinfo("PC Remote", "That one was already downloaded. Send it again from the phone to get a new copy.")
+        elif r["status"] == "uploading":
+            messagebox.showinfo("PC Remote", "That upload from the phone is not finished yet.")
+        else:
+            self.run_action(f"zip:download:{r['id']}", "PC")
+
+    def zip_remove_selected(self):
+        r = self.zip_selected_row()
+        if r is None or not self.pairing_string():
+            return
+        if not messagebox.askyesno("PC Remote", f"Remove '{r['name']}' from the list?\n(A downloaded file on this PC is not deleted. A file not yet downloaded is deleted from the server.)"):
+            return
+        url, key, room, zid = self.cfg["url"], self.cfg["key"], self.cfg["room"], r["id"]
+
+        def job():
+            try:
+                rpc(url, key, "delete_zip", {"p_room": room, "p_id": zid}, timeout=20)
+            except Exception as e:
+                self.events.put(("clip_note", room, f"Could not remove the entry ({str(e)[:80]})"))
+            self.zip_refresh()
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def zip_status_text(self, r):
+        st, note = r.get("status"), r.get("note") or ""
+        if st == "uploading":
+            return "\u2026 Uploading from the phone"
+        if st == "ready":
+            return "\u23F3 Waiting - not downloaded yet"
+        if st == "downloading":
+            prog = self.zip_progress.get(r["id"])
+            return f"\u2B07 Downloading {prog[0]}/{prog[1]}" if prog else "\u2B07 Downloading..."
+        if st == "downloaded":
+            return "\u2714 Downloaded" + (f" - {os.path.basename(note)}" if note else "")
+        return "\u2716 Failed" + (f": {note}" if note else "")
+
+    def render_zips(self):
+        tv = self.zip_tree
+        sel = tv.selection()
+        keep = sel[0] if sel else None
+        tv.delete(*tv.get_children())
+        for r in self.zip_rows:
+            tv.insert("", "end", iid=str(r["id"]), values=(r["name"], fmt_size(r.get("size") or 0) or "-", local_stamp(r.get("created_at")),
+                                                            self.zip_status_text(r)))
+        if keep and tv.exists(keep):
+            tv.selection_set(keep)
+        waiting = sum(1 for r in self.zip_rows if r.get("status") == "ready")
+        self.notebook.tab(self.zips_tab, text=f"  Zips ({waiting})  " if waiting else "  Zips  ")
+
+    def zip_refresh(self):
+        """Ask the server for the list of uploads (background thread). Called every ~4 s and after every change."""
+        if not self.pairing_string() or self.zip_busy:
+            return
+        self.zip_busy = True
+        url, key, room = self.cfg["url"], self.cfg["key"], self.cfg["room"]
+
+        def job():
+            try:
+                self.events.put(("zips", room, rpc(url, key, "list_zips", {"p_room": room}) or []))
+            except Exception as e:
+                self.events.put(("zips_err", room, str(e)))
+            finally:
+                self.zip_busy = False
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def on_zips(self, rows):
+        self.zip_err_shown = False
+        if self.zip_seen is None:                            # first list after start / re-pair: what is already there is not "new"
+            self.zip_seen = {r["id"] for r in rows if r["status"] != "uploading"}
+        else:
+            for r in sorted(rows, key=lambda r: r["id"]):
+                if r["id"] not in self.zip_seen and r["status"] != "uploading":
+                    self.zip_seen.add(r["id"])
+                    size = fmt_size(r.get("size") or 0)
+                    self.log(f"[{datetime.now():%H:%M:%S}] \U0001F4E6 Zip file uploaded from the phone: {r['name']}" + (f" ({size})" if size else "")
+                             + "\n   See the Zips tab - click Download, or send zip:download:" + str(r["id"]) + " from the phone.\n\n", "ok")
+                    self.show_banner(f"\U0001F4E6 New zip from the phone: {r['name']}" + (f" ({size})" if size else ""), "ok", 15000)
+        ids = {r["id"] for r in rows}
+        self.zip_progress = {k: v for k, v in self.zip_progress.items() if k in ids}
+        if rows != self.zip_rows:
+            self.zip_rows = rows
+            self.render_zips()
+
+    def zip_request(self, target):
+        """Called by the zip:download action (worker thread): queue the work, answer at once."""
+        if not self.pairing_string():
+            return False, "not paired with a phone"
+        self.zip_q.put(target)
+        return True, "Downloading all waiting zip files..." if target == "all" else f"Downloading uploaded zip #{target}..."
+
+    def _zip_loop(self):
+        while True:
+            target = self.zip_q.get()
+            url, key, room = self.cfg.get("url"), self.cfg.get("key"), self.cfg.get("room")
+            try:
+                self._zip_job(target, url, key, room)
+            except Exception as e:
+                msg = f"Zip download problem: {e}"
+                self.events.put(("zip_done", room, (None, False, msg, msg)))
+
+    def _zip_job(self, target, url, key, room):
+        rows = rpc(url, key, "list_zips", {"p_room": room}, timeout=20) or []
+        if target == "all":
+            todo = [r for r in rows if r["status"] == "ready" or (r["status"] == "downloading" and r["id"] not in self.zip_active)]
+        else:
+            todo = [r for r in rows if str(r["id"]) == target and r["status"] in ("ready", "downloading", "failed")]
+        todo = [r for r in todo if r["id"] not in self.zip_active]
+        if not todo:
+            msg = "Nothing to download: " + ("no zip file is waiting." if target == "all" else
+                                             f"upload #{target} is already downloaded, removed, still uploading or already in progress.")
+            self.events.put(("zip_done", room, (None, False, msg, msg)))
+            return
+        for r in sorted(todo, key=lambda r: r["id"]):
+            self.zip_active.add(r["id"])
+            try:
+                self._zip_download_one(r, url, key, room)
+            finally:
+                self.zip_active.discard(r["id"])
+
+    def _zip_status(self, url, key, room, zid, status, note=""):
+        try:
+            rpc(url, key, "set_zip_status", {"p_room": room, "p_id": zid, "p_status": status, "p_note": note}, timeout=20)
+            return True
+        except Exception:
+            return False
+
+    def _zip_chunk(self, url, key, room, zid, idx):
+        last = None
+        for _ in range(3):
+            try:
+                data = rpc(url, key, "fetch_zip_chunk", {"p_room": room, "p_id": zid, "p_idx": idx}, timeout=60)
+                if data:
+                    return base64.b64decode(data)
+                last = RuntimeError(f"part {idx + 1} is missing on the server")
+            except Exception as e:
+                last = e
+            time.sleep(1.0)
+        raise RuntimeError(str(last))
+
+    def _zip_download_one(self, r, url, key, room):
+        import zipfile
+        zid, name, total, want_size, want_sha = r["id"], r["name"], int(r.get("chunks") or 0), int(r.get("size") or 0), r.get("sha256") or ""
+        tmp = None
+        try:
+            os.makedirs(self.zip_dir, exist_ok=True)
+            final = unique_path(self.zip_dir, safe_zip_name(name))
+            tmp = final + ".part"
+            self._zip_status(url, key, room, zid, "downloading", "")
+            self.events.put(("zip_progress", room, (zid, 0, total)))
+            h, written = hashlib.sha256(), 0
+            with open(tmp, "wb") as f:
+                for i in range(total):
+                    raw = self._zip_chunk(url, key, room, zid, i)
+                    f.write(raw)
+                    h.update(raw)
+                    written += len(raw)
+                    self.events.put(("zip_progress", room, (zid, i + 1, total)))
+            if written != want_size:
+                raise RuntimeError(f"size does not match ({written} of {want_size} bytes arrived)")
+            if want_sha and h.hexdigest() != want_sha:
+                raise RuntimeError("the file arrived damaged (checksum mismatch)")
+            if not zipfile.is_zipfile(tmp):
+                raise RuntimeError("this is not a valid zip file")
+            os.replace(tmp, final)
+            tmp = None
+            sent = self._zip_status(url, key, room, zid, "downloaded", final)
+            self.events.put(("zip_done", room, (zid, True, f"Downloaded {name} ({fmt_size(written)}) to {final}"
+                                                + ("" if sent else " (could not tell the phone - no connection)"), f"Downloaded {name}")))
+        except Exception as e:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            self._zip_status(url, key, room, zid, "failed", str(e)[:200])
+            self.events.put(("zip_done", room, (zid, False, f"Download of {name} failed: {e}", f"Download failed: {name}")))
+
+    def show_zip_event(self, kind, data):
+        """Results coming back from the zip background threads (window thread)."""
+        stamp = datetime.now().strftime("%H:%M:%S")
+        if kind == "zips":
+            self.on_zips(data)
+        elif kind == "zips_err":
+            if not self.zip_err_shown:
+                self.zip_err_shown = True
+                hint = " - run supabase/upgrade_features.sql in Supabase" if "404" in data else ""
+                self.log(f"[{stamp}] \u26A0 Could not read the list of zip uploads ({data[:80]}){hint}\n\n", "warn")
+        elif kind == "zip_progress":
+            zid, done, total = data
+            self.zip_progress[zid] = (done, total)
+            row = next((r for r in self.zip_rows if r["id"] == zid), None)
+            if row is not None and self.zip_tree.exists(str(zid)):
+                self.zip_tree.set(str(zid), "status", self.zip_status_text({**row, "status": "downloading"}))
+        elif kind == "zip_done":
+            zid, ok, text, short = data
+            self.zip_progress.pop(zid, None)
+            mark = "\u2714" if ok else "\u2716"                # (no backslashes inside f-string braces: Python 3.11 in CI)
+            self.log(f"[{stamp}] {mark} {text}\n\n", "ok" if ok else "err")
+            self.show_banner(("\u2714 " if ok else "\u2716 ") + short, "ok" if ok else "err", 12000)
+            self.zip_refresh()
+
     # ---- running actions (shared by phone messages and GUI icons) ----
     def run_action(self, text, source):
         """Queue a command for the single worker thread (window never freezes; commands run in the order given).
@@ -1550,8 +2352,11 @@ class App(tk.Tk):
         Order matters: the action itself ALWAYS runs first and does not depend on the phone. Only afterwards do
         we try to hand the result to the phone, and a failure there is reported but never undoes the action.
         """
-        if parse_command(text) is None:
+        cmd = parse_command(text)
+        if cmd is None:
             return
+        if source == "phone" and cmd[0] in SCREEN_COMMANDS:
+            self.overlay_remote_activity()       # the phone is about to look at / use the screen: clear the overlay and restart its idle count
         self.action_q.put((text, source, self.cfg.get("room")))
 
     def _action_loop(self):
@@ -1564,6 +2369,9 @@ class App(tk.Tk):
 
     def _action_worker(self, text, source, room):
         with self.action_lock:
+            wait = OVERLAY_SETTLE_S - (time.time() - self.overlay_hidden_at)
+            if source == "phone" and 0 < wait <= OVERLAY_SETTLE_S:
+                time.sleep(wait)                 # the overlay was just cleared: give Windows a moment to repaint before a screenshot / click
             CallState.from_pc = (source == "PC")
             try:
                 res = execute(text)
@@ -1715,6 +2523,9 @@ class App(tk.Tk):
         if self.pairing_string() and not self.busy:
             self.busy = True
             threading.Thread(target=self.poll_once, args=(self.cfg["url"], self.cfg["key"], self.cfg["room"]), daemon=True).start()
+        self.tick_n += 1
+        if self.tick_n % 2 == 0:
+            self.zip_refresh()                   # every ~4 s: look for zip files uploaded from the phone
         self.after(POLL_MS, self.tick)
 
     def poll_once(self, url, key, room):
@@ -1737,6 +2548,13 @@ class App(tk.Tk):
                 if kind == "action":
                     self.show_action_result(*data)
                     continue
+                if kind == "ctl":
+                    self.apply_control(*data)
+                    continue
+                if kind in ("zips", "zips_err", "zip_progress", "zip_done"):
+                    if room == self.cfg.get("room"):
+                        self.show_zip_event(kind, data)
+                    continue
                 if kind == "extract_done":
                     mark = "\u2714" if data[0] else "\u2716"
                     self.log(f"[{datetime.now():%H:%M:%S}] {mark} {data[1]}\n\n", "ok" if data[0] else "err")
@@ -1750,8 +2568,10 @@ class App(tk.Tk):
                 if kind == "err":
                     self.online = False
                     self.status.config(text=f"Offline: {data}", foreground=PAL["err"])
+                    self.update_online_label()
                     continue
                 self.online = True
+                self.update_online_label()
                 self.status.config(text=f"Connected - last check {datetime.now():%H:%M:%S}", foreground=PAL["ok"])
                 self.handle_messages(data)
         except queue.Empty:

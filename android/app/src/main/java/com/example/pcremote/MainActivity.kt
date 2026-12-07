@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -14,6 +15,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -101,6 +103,9 @@ class MainActivity : Activity() {
     private lateinit var portraitRoot: LinearLayout
     private lateinit var appRoot: LinearLayout            // tab bar + (Remote | Files); hidden as a whole in landscape mode
     private lateinit var files: FilesScreen
+    private lateinit var tools: ToolsScreen              // third tab: idle overlay, keep awake, zip upload (ToolsScreen.kt)
+    private lateinit var tabTools: TextView
+    private lateinit var statusChips: StatusChips        // small "PC online" / "charging" indicators under the app bar
     private lateinit var tabRemote: TextView
     private lateinit var tabFiles: TextView
     private lateinit var screenCard: FrameLayout          // the rounded box that holds the screenshot and its overlay chips
@@ -178,6 +183,23 @@ class MainActivity : Activity() {
             }
         })
 
+        tools = ToolsScreen(this, object : ToolsHost {
+            override fun roomId(): String = room
+            override fun sendCommand(text: String, label: String, onDone: (String?) -> Unit) {
+                send(text, false, label = label, onFail = { why -> onDone(why) }) { onDone(null) }
+            }
+            override fun rpc(fn: String, body: JSONObject, timeoutMs: Int): String = this@MainActivity.rpc(fn, body, timeoutMs)
+            override fun pickZip() {
+                val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/x-zip-compressed", "application/x-zip", "multipart/x-zip", "application/octet-stream"))
+                }
+                try { startActivityForResult(pick, REQ_ZIP) } catch (e: Exception) { toast("No file picker found on this phone.") }
+            }
+            override fun onStatus(status: PcStatus) { if (::statusChips.isInitialized) statusChips.update(status) }
+        })
+
         fun label(t: String, size: Float = 14f) = TextView(this).apply { text = t; textSize = size; setTextColor(Ui.text) }
         fun smallButton(t: String, onClick: () -> Unit) = UiButton(this, UiKind.TONAL, compact = true).apply {
             text = t; setOnClickListener { onClick() }
@@ -200,6 +222,8 @@ class MainActivity : Activity() {
             setOnClickListener { pairBox.visibility = if (pairBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
         })
         root.addView(appBar, LinearLayout.LayoutParams(match, dp(52)))
+        statusChips = StatusChips(this)
+        root.addView(statusChips, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(4); leftMargin = dp(2) })
 
         pairBox = Ui.card(this).apply { visibility = View.GONE }
         pairBox.addView(label("Pair with your PC", 15f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
@@ -218,7 +242,7 @@ class MainActivity : Activity() {
                 if (applyPairing(pairInput.text.toString())) {
                     prefs.edit().putString("pairing", pairInput.text.toString().trim()).apply()
                     pairInput.setText("")
-                    if (room != before) { resetShot(); resetClip(); files.onRoomChanged() }   // a different PC: its screenshots/text are not this PC's
+                    if (room != before) { resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged() }   // a different PC: its screenshots/text are not this PC's
                     updatePairStatus()
                     pairBox.visibility = View.GONE
                 } else toast("That is not a valid pairing string.")
@@ -416,16 +440,19 @@ class MainActivity : Activity() {
         }
         tabRemote = navItem("🖥", "Remote") { selectTab(0) }
         tabFiles = navItem("📁", "Files") { selectTab(1) }
+        tabTools = navItem("🧰", "Tools") { selectTab(2) }
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Ui.surface)
-            setPadding(dp(24), dp(6), dp(24), dp(6))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
         }
         nav.addView(tabRemote, LinearLayout.LayoutParams(0, match, 1f).apply { setMargins(dp(6), 0, dp(6), 0) })
         nav.addView(tabFiles, LinearLayout.LayoutParams(0, match, 1f).apply { setMargins(dp(6), 0, dp(6), 0) })
+        nav.addView(tabTools, LinearLayout.LayoutParams(0, match, 1f).apply { setMargins(dp(6), 0, dp(6), 0) })
         val body = FrameLayout(this)
         body.addView(portraitRoot, FrameLayout.LayoutParams(match, match))
         body.addView(files, FrameLayout.LayoutParams(match, match))
+        body.addView(tools, FrameLayout.LayoutParams(match, match))
         appRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Ui.bg) }
         appRoot.addView(body, LinearLayout.LayoutParams(match, 0, 1f))
         appRoot.addView(View(this).apply { setBackgroundColor(Ui.line) }, LinearLayout.LayoutParams(match, dp(1)))
@@ -483,9 +510,10 @@ class MainActivity : Activity() {
         files.restore()
         selectTab(0)
         showSystemBars()
+        if (savedInstanceState == null) handleIncoming(intent)
     }
 
-    /** 0 = Remote, 1 = Files. */
+    /** 0 = Remote, 1 = Files, 2 = Tools. */
     private fun selectTab(i: Int) {
         currentTab = i
         currentFocus?.let {
@@ -494,8 +522,11 @@ class MainActivity : Activity() {
         portraitRoot.visibility = if (i == 0) View.VISIBLE else View.GONE
         files.visibility = if (i == 1) View.VISIBLE else View.GONE
         files.onShown(i == 1)
+        tools.visibility = if (i == 2) View.VISIBLE else View.GONE
+        tools.onShown(i == 2)
         styleNav(tabRemote, i == 0)
         styleNav(tabFiles, i == 1)
+        styleNav(tabTools, i == 2)
     }
 
     private fun styleNav(v: TextView, active: Boolean) {
@@ -538,11 +569,13 @@ class MainActivity : Activity() {
         lastUseMs = SystemClock.elapsedRealtime()        // ...then opening the app counts as use
         ui.post(poller); ui.post(clipPoller); ui.postDelayed(idleCheck, 15000)
         files.onResume()
+        tools.onResume()
     }
     override fun onPause() {
         super.onPause()
         ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller); ui.removeCallbacks(idleCheck)
         files.onPause()
+        tools.onPause()
     }
 
     /** Any touch anywhere in the app counts as "the app is being used". */
@@ -785,8 +818,33 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         if (editorOpen) closeEditor()
         else if (landscapeMode) exitLandscape()
+        else if (currentTab == 2) selectTab(0)
         else if (currentTab == 1) { if (!files.handleBack()) selectTab(0) }     // Files: close the newest column, then go back to Remote
         else super.onBackPressed()
+    }
+
+    // ---------------- zip upload: file picker result, and "Share to PC Remote" from other apps ----------------
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_ZIP && resultCode == RESULT_OK) data?.data?.let { tools.startUpload(it) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncoming(intent)
+    }
+
+    /** A zip shared to this app from a file manager / browser: open the Tools tab and upload it. */
+    @Suppress("DEPRECATION")
+    private fun handleIncoming(i: Intent?) {
+        if (i == null || i.action != Intent.ACTION_SEND) return
+        val uri = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: return
+        i.action = null                                  // handle it once, not again when the activity is re-created
+        selectTab(2)
+        tools.startUpload(uri)
     }
 
     // ---------------- text: the small container, paste on PC, select all, copy ----------------
@@ -952,6 +1010,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val TAG = "PCRemote"
+        const val REQ_ZIP = 4711                          // request code of the zip file picker
         const val SHOT_FILE = "last_screenshot.png"
         const val MAX_BODY = 20000                        // longest message; must match supabase/setup.sql
         const val MAX_PASTE = MAX_BODY - 6                // minus the "paste:" prefix

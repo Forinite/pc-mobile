@@ -1,0 +1,602 @@
+package com.example.pcremote
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
+import android.text.InputFilter
+import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.util.Base64
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+/** What the PC last reported about itself (it reports every 5 seconds). */
+data class PcStatus(
+    val known: Boolean,              // the PC has reported at least once
+    val online: Boolean,             // ...and the last report is recent
+    val hasBattery: Boolean?,        // null = the PC does not know
+    val ac: Boolean?,                // plugged in?
+    val charging: Boolean,
+    val percent: Int?,
+    val overlayOn: Boolean,
+    val overlaySecs: Int,
+    val overlayVisible: Boolean,     // the wallpaper is covering the PC screen right now
+    val awakeOn: Boolean,
+    val awakeScreen: Boolean,
+) {
+    companion object {
+        val UNKNOWN = PcStatus(false, false, null, null, false, null, false, 15, false, false, false)
+    }
+}
+
+/** What the Tools screen needs from the rest of the app. */
+interface ToolsHost {
+    fun roomId(): String
+    /** Send a text command to the PC. onDone(null) = sent, onDone("reason") = not sent. Called on the UI thread. */
+    fun sendCommand(text: String, label: String, onDone: (String?) -> Unit)
+    /** POST to a Supabase SQL function. Background thread only; throws on errors. */
+    fun rpc(fn: String, body: JSONObject, timeoutMs: Int): String
+    /** Open the phone's file picker; the chosen file comes back through ToolsScreen.startUpload(). */
+    fun pickZip()
+    /** Called (UI thread) whenever a new status arrived, so other screens can show the small indicators too. */
+    fun onStatus(status: PcStatus)
+}
+
+/** Two small indicators: is the PC online, is it charging. */
+class StatusChips(context: Context) : LinearLayout(context) {
+    private val online = chip()
+    private val power = chip()
+
+    init {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(online)
+        addView(power, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(Ui.dp(context, 14), 0, 0, 0) })
+        update(PcStatus.UNKNOWN)
+    }
+
+    private fun chip() = TextView(context).apply { textSize = 11f; maxLines = 1; setTextColor(Ui.muted) }
+
+    private fun show(v: TextView, text: String, color: Int, colourFirst: Int) {
+        val s = SpannableString(text)
+        s.setSpan(ForegroundColorSpan(color), 0, colourFirst.coerceAtMost(text.length), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        v.text = s
+        v.setTextColor(Ui.muted)
+        v.contentDescription = text
+    }
+
+    fun update(s: PcStatus) {
+        when {
+            !s.known -> show(online, "●  PC: no report yet", Ui.muted, 1)
+            s.online -> show(online, "●  PC online", Ui.ok, 1)
+            else -> show(online, "●  PC offline", Ui.danger, 1)
+        }
+        val pct = if (s.percent != null) " ${s.percent}%" else ""
+        val (text, color) = when {
+            !s.known || !s.online -> Pair("⚡ Charging: unknown", Ui.muted)
+            s.hasBattery == false -> Pair("🔌 No battery", Ui.muted)
+            s.charging -> Pair("⚡ Charging$pct", Ui.ok)
+            s.ac == true -> Pair("🔌 Plugged in$pct", Ui.ok)
+            else -> Pair("🔋 On battery$pct", Ui.warn)
+        }
+        power.text = text
+        power.setTextColor(color)
+        power.contentDescription = text
+    }
+}
+
+private data class ZipRow(val id: Long, val name: String, val size: Long, val status: String, val note: String, val created: String)
+
+/**
+ * The "Tools" screen:
+ *  - Idle overlay: switch it on/off on the PC, set after how many seconds it appears, show / clear it right now.
+ *  - Keep awake: stop the PC from going to sleep (and optionally keep its screen on).
+ *  - Zip files: send a .zip from this phone to the PC, see the list of uploads and what happened to each one.
+ * All of it is plain text commands to the PC (overlay:..., awake:..., zip:download:...), like everything else in the app.
+ * The PC reports its state (online, charging, overlay and keep-awake settings) to the server every 5 seconds; this screen polls it.
+ * A zip is uploaded in 512 KB pieces (base64) through Supabase; the PC downloads and re-assembles it and checks its SHA-256.
+ */
+class ToolsScreen(private val activity: Activity, private val host: ToolsHost) : ScrollView(activity) {
+    private val ui = Handler(Looper.getMainLooper())
+    private val content = LinearLayout(activity)
+    val chips = StatusChips(activity)
+    private var status = PcStatus.UNKNOWN
+    private var resumed = false
+    private var visibleNow = false
+    private var zipTick = 0
+    private var lastLocalChange = 0L                  // right after the user flips a switch, the PC's older report must not flip it back
+    private var updating = false                      // true while switches are set from code, so their listeners stay quiet
+    private val statusBusy = AtomicBoolean(false)
+    private val zipBusy = AtomicBoolean(false)
+    private val uploading = AtomicBoolean(false)
+    private var hintShown = false
+    private var zips = listOf<ZipRow>()
+    private var lastZipStatus = HashMap<Long, String>()
+    private var zipBaseline = false                   // false until the first list arrived: what is already there is not news
+
+    private lateinit var stateLine: TextView
+    private lateinit var offlineNote: TextView
+    private lateinit var overlaySwitch: Switch
+    private lateinit var delayInput: EditText
+    private lateinit var awakeSwitch: Switch
+    private lateinit var screenSwitch: Switch
+    private lateinit var progressText: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var zipList: LinearLayout
+    private lateinit var sendBtn: UiButton
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!resumed) return
+            val room = host.roomId()
+            if (room.isNotEmpty()) {
+                if (statusBusy.compareAndSet(false, true)) thread { try { fetchStatus(room) } finally { statusBusy.set(false) } }
+                zipTick++
+                if ((visibleNow || zipTick % 2 == 0) && zipBusy.compareAndSet(false, true)) {      // the list is looked at every 3 s while shown, every 6 s otherwise
+                    thread { try { fetchZips(room) } finally { zipBusy.set(false) } }
+                }
+            }
+            ui.postDelayed(this, 3000)
+        }
+    }
+
+    init { build() }
+
+    // ---------------- lifecycle (called by MainActivity) ----------------
+
+    fun onResume() { resumed = true; ui.removeCallbacks(tick); ui.post(tick) }
+    fun onPause() { resumed = false; ui.removeCallbacks(tick) }
+    fun onShown(visible: Boolean) { visibleNow = visible; if (visible) refreshNow() }
+
+    /** Paired with a different PC: forget everything about the old one. */
+    fun onRoomChanged() {
+        zips = listOf(); lastZipStatus.clear(); zipBaseline = false
+        applyStatus(PcStatus.UNKNOWN)
+        rebuildZipList()
+        refreshNow()
+    }
+
+    private fun refreshNow() { if (resumed) { ui.removeCallbacks(tick); ui.post(tick) } }
+
+    // ---------------- layout ----------------
+
+    private fun dp(v: Int) = (v * activity.resources.displayMetrics.density).toInt()
+    private fun toast(msg: String) = Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+
+    private fun label(t: String, size: Float = 14f, color: Int = Ui.text) = TextView(activity).apply { text = t; textSize = size; setTextColor(color) }
+
+    private fun section(title: String, hint: String): LinearLayout {
+        val card = Ui.card(activity)
+        card.addView(label(title, 15f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
+        card.addView(label(hint, 12f, Ui.muted).apply { setPadding(0, dp(2), 0, dp(6)) })
+        content.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+        return card
+    }
+
+    private fun switchRow(text: String): Switch = Switch(activity).apply {
+        this.text = text
+        textSize = 14f
+        setTextColor(Ui.text)
+        setPadding(0, dp(6), 0, dp(6))
+    }
+
+    private fun build() {
+        val match = LinearLayout.LayoutParams.MATCH_PARENT
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        isFillViewport = false
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dp(12), dp(8), dp(12), dp(16))
+        addView(content, FrameLayout.LayoutParams(match, wrap))
+
+        // header: the two small indicators and what the PC says about itself
+        content.addView(chips, LinearLayout.LayoutParams(match, wrap))
+        stateLine = label("", 12f, Ui.muted).apply { setPadding(0, dp(4), 0, 0) }
+        content.addView(stateLine, LinearLayout.LayoutParams(match, wrap))
+        offlineNote = label("The PC app is not reporting (is it running and online?). Changes made here only reach it when it is.", 12f, Ui.warn).apply {
+            setPadding(0, dp(4), 0, 0); visibility = View.GONE
+        }
+        content.addView(offlineNote, LinearLayout.LayoutParams(match, wrap))
+
+        // ---- idle overlay ----
+        val ov = section("Idle overlay",
+            "Covers the whole PC screen with a wallpaper when nobody is using it. Any command you send from the Remote screen clears it first, so screenshots show the real screen. It comes back after the idle time.")
+        overlaySwitch = switchRow("Overlay active")
+        overlaySwitch.setOnCheckedChangeListener { _, on ->
+            if (!updating) send(if (on) "overlay:on" else "overlay:off", "overlay " + if (on) "on" else "off")
+        }
+        ov.addView(overlaySwitch)
+        val delayRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        delayRow.addView(label("Appears after", 14f))
+        delayInput = EditText(activity).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("15")
+            gravity = Gravity.CENTER
+            maxLines = 1
+            filters = arrayOf<InputFilter>(InputFilter.LengthFilter(4))
+        }
+        Ui.styleField(delayInput)
+        delayRow.addView(delayInput, LinearLayout.LayoutParams(dp(76), wrap).apply { setMargins(dp(8), 0, dp(8), 0) })
+        delayRow.addView(label("seconds", 14f))
+        delayRow.addView(UiButton(activity, UiKind.TONAL, compact = true).apply {
+            text = "Set"
+            setOnClickListener { setDelay() }
+        }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(dp(10), 0, 0, 0) })
+        ov.addView(delayRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(4) })
+        val ovBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        ovBtns.addView(UiButton(activity, UiKind.OUTLINE, compact = true).apply {
+            text = "Show now"; setOnClickListener { send("overlay:show", "overlay: show now") }
+        }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        ovBtns.addView(UiButton(activity, UiKind.OUTLINE, compact = true).apply {
+            text = "Clear now"; setOnClickListener { send("overlay:hide", "overlay: clear now") }
+        }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { setMargins(dp(8), 0, 0, 0) })
+        ov.addView(ovBtns, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
+
+        // ---- keep awake ----
+        val aw = section("Keep the PC awake",
+            "Stops Windows from going to sleep by itself. Nothing extra runs on the PC; closing the PC app ends it. (It cannot stop a sleep you ask for, like the power button.)")
+        awakeSwitch = switchRow("Prevent sleep")
+        awakeSwitch.setOnCheckedChangeListener { _, on ->
+            if (!updating) send(if (on) "awake:on" else "awake:off", "keep awake " + if (on) "on" else "off")
+        }
+        aw.addView(awakeSwitch)
+        screenSwitch = switchRow("Keep the screen on too")
+        screenSwitch.setOnCheckedChangeListener { _, on ->
+            if (!updating) send(if (on) "awake:screen:on" else "awake:screen:off", "keep screen on " + if (on) "on" else "off")
+        }
+        aw.addView(screenSwitch)
+
+        // ---- zip upload ----
+        val zp = section("Send zip files to the PC",
+            "Pick a .zip (up to ${fmtSize(MAX_ZIP_BYTES)}). The PC app shows it in its Zips tab, where you click Download - or tap a file below to make the PC download it. Keep this app open while it uploads.")
+        val zipBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        sendBtn = UiButton(activity, UiKind.PRIMARY).apply { text = "📦  Send a zip…"; setOnClickListener { pick() } }
+        zipBtns.addView(sendBtn, LinearLayout.LayoutParams(0, dp(44), 1.2f))
+        zipBtns.addView(UiButton(activity, UiKind.TONAL).apply { text = "Download all waiting"; setOnClickListener { downloadAll() } },
+            LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(8), 0, 0, 0) })
+        zp.addView(zipBtns, LinearLayout.LayoutParams(match, wrap))
+        progressText = label("", 12f, Ui.muted).apply { setPadding(0, dp(8), 0, dp(2)); visibility = View.GONE }
+        zp.addView(progressText, LinearLayout.LayoutParams(match, wrap))
+        progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; visibility = View.GONE }
+        zp.addView(progressBar, LinearLayout.LayoutParams(match, dp(8)))
+        zipList = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        zp.addView(zipList, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
+        rebuildZipList()
+        applyStatus(PcStatus.UNKNOWN)
+    }
+
+    // ---------------- commands ----------------
+
+    /** Send one command; if it could not be sent, put the switches back to what the PC reported. */
+    private fun send(command: String, label: String) {
+        lastLocalChange = System.currentTimeMillis()
+        host.sendCommand(command, label) { err ->
+            if (err != null) {
+                lastLocalChange = 0L
+                applyStatus(status)
+            }
+        }
+    }
+
+    private fun setDelay() {
+        val n = delayInput.text.toString().trim().toIntOrNull()
+        if (n == null || n < MIN_DELAY || n > MAX_DELAY) { toast("Enter a time between $MIN_DELAY and $MAX_DELAY seconds."); return }
+        (activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(delayInput.windowToken, 0)
+        delayInput.clearFocus()
+        send("overlay:delay:$n", "overlay after $n s")
+        toast("Overlay will appear after $n seconds of inactivity.")
+    }
+
+    // ---------------- status ----------------
+
+    private fun parseStatus(row: JSONObject): PcStatus {
+        val age = row.optDouble("age_s", 9999.0)
+        val o = try { JSONObject(row.optString("body", "{}")) } catch (e: Exception) { JSONObject() }
+        fun flag(k: String): Boolean? = if (o.isNull(k)) null else o.optBoolean(k)
+        return PcStatus(
+            known = true, online = age <= ONLINE_MAX_AGE_S,
+            hasBattery = flag("hb"), ac = flag("ac"), charging = flag("chg") == true,
+            percent = if (o.isNull("bat")) null else o.optInt("bat"),
+            overlayOn = o.optBoolean("ov"), overlaySecs = o.optInt("ovs", 15), overlayVisible = o.optBoolean("ovv"),
+            awakeOn = o.optBoolean("aw"), awakeScreen = o.optBoolean("awd"),
+        )
+    }
+
+    private fun fetchStatus(room: String) {
+        try {
+            val rows = JSONArray(host.rpc("fetch_status", JSONObject().put("p_room", room), 10000))
+            val st = if (rows.length() == 0) PcStatus.UNKNOWN else parseStatus(rows.getJSONObject(0))
+            activity.runOnUiThread { if (room == host.roomId()) applyStatus(st) }
+        } catch (e: Exception) {
+            Log.w(TAG, "status fetch failed: ${e.message}")
+            val needsSql = e.message?.contains("HTTP 404") == true
+            activity.runOnUiThread {
+                if (room != host.roomId()) return@runOnUiThread
+                applyStatus(status.copy(online = false))              // cannot reach the server: we cannot claim the PC is online
+                if (needsSql && !hintShown) { hintShown = true; toast("PC status and zip upload need supabase/upgrade_features.sql (run it once in Supabase).") }
+            }
+        }
+    }
+
+    private fun applyStatus(s: PcStatus) {
+        status = s
+        chips.update(s)
+        host.onStatus(s)
+        offlineNote.visibility = if (s.online) View.GONE else View.VISIBLE
+        stateLine.text = if (!s.known) "Nothing reported by the PC yet." else {
+            "PC reports: overlay " + (if (s.overlayOn) "ON after ${s.overlaySecs} s" else "off") + (if (s.overlayVisible) " (showing now)" else "") +
+                "  ·  keep awake " + (if (s.awakeOn) "ON" else "off")
+        }
+        if (System.currentTimeMillis() - lastLocalChange > 6000) {     // not while a change you just made is still on its way
+            updating = true
+            overlaySwitch.isChecked = s.overlayOn
+            awakeSwitch.isChecked = s.awakeOn
+            screenSwitch.isChecked = s.awakeScreen
+            if (s.known && !delayInput.hasFocus()) delayInput.setText(s.overlaySecs.toString())
+            updating = false
+        }
+    }
+
+    // ---------------- zip list ----------------
+
+    private fun fetchZips(room: String) {
+        try {
+            val arr = JSONArray(host.rpc("list_zips", JSONObject().put("p_room", room), 15000))
+            val rows = ArrayList<ZipRow>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                rows.add(ZipRow(o.getLong("id"), o.optString("name"), o.optLong("size"), o.optString("status"),
+                    if (o.isNull("note")) "" else o.optString("note"), o.optString("created_at")))
+            }
+            activity.runOnUiThread { if (room == host.roomId()) applyZips(rows) }
+        } catch (e: Exception) {
+            Log.w(TAG, "zip list failed: ${e.message}")
+        }
+    }
+
+    private fun applyZips(rows: List<ZipRow>) {
+        if (zipBaseline) {                              // feedback: a file we were waiting for changed state
+            for (r in rows) {
+                val before = lastZipStatus[r.id] ?: continue
+                if (before == r.status) continue
+                if (r.status == "downloaded") toast("✔ ${r.name} was downloaded on the PC")
+                else if (r.status == "failed") toast("✖ The PC could not download ${r.name}: ${r.note}")
+            }
+        }
+        lastZipStatus = HashMap(rows.associate { it.id to it.status })
+        zipBaseline = true
+        zips = rows
+        rebuildZipList()
+    }
+
+    private fun statusOf(r: ZipRow): Pair<String, Int> = when (r.status) {
+        "uploading" -> Pair("Uploading…", Ui.muted)
+        "ready" -> Pair("⏳ Waiting on the PC", Ui.warn)
+        "downloading" -> Pair("⬇ The PC is downloading it…", Ui.primary)
+        "downloaded" -> {
+            val saved = r.note.substringAfterLast('\\').substringAfterLast('/')
+            Pair("✔ Downloaded on the PC" + if (saved.isNotEmpty()) " as $saved" else "", Ui.ok)
+        }
+        else -> Pair("✖ Failed" + if (r.note.isNotEmpty()) ": ${r.note}" else "", Ui.danger)
+    }
+
+    private fun whenText(iso: String): String = try {
+        val utc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        SimpleDateFormat("d MMM HH:mm", Locale.getDefault()).format(utc.parse(iso.take(19)) ?: Date())
+    } catch (e: Exception) { "" }
+
+    private fun rebuildZipList() {
+        zipList.removeAllViews()
+        if (zips.isEmpty()) {
+            zipList.addView(label("No zip files sent yet.", 12f, Ui.muted))
+            return
+        }
+        val match = LinearLayout.LayoutParams.MATCH_PARENT
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        for (r in zips) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = Ui.ripple(Ui.shape(Ui.chip, Ui.dpf(activity, 12)), Ui.dpf(activity, 12))
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setOnClickListener { zipMenu(r) }
+            }
+            row.addView(label(r.name, 14f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
+            val (text, color) = statusOf(r)
+            row.addView(label(text, 12f, color).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+            val meta = listOf(fmtSize(r.size), whenText(r.created)).filter { it.isNotEmpty() }.joinToString("  ·  ")
+            if (meta.isNotEmpty()) row.addView(label(meta, 11f, Ui.muted))
+            zipList.addView(row, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(6) })
+        }
+    }
+
+    private fun zipMenu(r: ZipRow) {
+        val canDownload = r.status == "ready" || r.status == "failed" || r.status == "downloading"
+        val items = if (canDownload) arrayOf("Download on the PC now", "Remove from the list") else arrayOf("Remove from the list")
+        AlertDialog.Builder(activity).setTitle(r.name).setItems(items) { _, which ->
+            if (canDownload && which == 0) {
+                host.sendCommand("zip:download:${r.id}", "download zip: ${r.name}") { err ->
+                    toast(if (err == null) "Asked the PC to download ${r.name}. You will get a message when it is done." else "Not sent: $err")
+                }
+            } else removeZip(r)
+        }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun removeZip(r: ZipRow) {
+        val room = host.roomId()
+        thread {
+            try {
+                host.rpc("delete_zip", JSONObject().put("p_room", room).put("p_id", r.id), 15000)
+                activity.runOnUiThread { toast("Removed ${r.name}"); refreshNow() }
+            } catch (e: Exception) {
+                activity.runOnUiThread { toast("Could not remove it: ${e.message?.take(80)}") }
+            }
+        }
+    }
+
+    private fun downloadAll() {
+        if (zips.none { it.status == "ready" }) { toast("No zip file is waiting for the PC."); return }
+        host.sendCommand("zip:download:all", "download all waiting zips") { err ->
+            toast(if (err == null) "Asked the PC to download everything that is waiting." else "Not sent: $err")
+        }
+    }
+
+    // ---------------- uploading ----------------
+
+    private fun pick() {
+        if (host.roomId().isEmpty()) { toast("Pair with the PC first."); return }
+        if (uploading.get()) { toast("An upload is already running."); return }
+        host.pickZip()
+    }
+
+    /** The file the user picked (or shared to this app). Reads it in pieces and uploads them on a background thread. */
+    fun startUpload(uri: Uri) {
+        val room = host.roomId()
+        if (room.isEmpty()) { toast("Pair with the PC first."); return }
+        if (!uploading.compareAndSet(false, true)) { toast("An upload is already running."); return }
+        var name = "upload.zip"
+        var size = -1L
+        try {
+            activity.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val si = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni)
+                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "could not read the file name: ${e.message}")
+        }
+        if (!name.lowercase(Locale.ROOT).endsWith(".zip")) { uploading.set(false); toast("Only .zip files can be sent (this one is called \"$name\")."); return }
+        if (size > MAX_ZIP_BYTES) { uploading.set(false); toast("That file is ${fmtSize(size)}; the limit is ${fmtSize(MAX_ZIP_BYTES)}."); return }
+        sendBtn.isEnabled = false
+        showProgress("Uploading $name…", 0, size)
+        thread { doUpload(room, uri, name, size) }
+    }
+
+    private fun showProgress(text: String, done: Long, total: Long) {
+        progressText.text = text
+        progressText.visibility = View.VISIBLE
+        progressBar.visibility = View.VISIBLE
+        if (total > 0) { progressBar.isIndeterminate = false; progressBar.progress = (done * 100 / total).toInt().coerceIn(0, 100) }
+        else progressBar.isIndeterminate = true
+    }
+
+    private fun endProgress() {
+        uploading.set(false)
+        sendBtn.isEnabled = true
+        progressText.visibility = View.GONE
+        progressBar.visibility = View.GONE
+    }
+
+    private fun putChunk(room: String, id: Long, idx: Int, b64: String) {
+        var last: Exception? = null
+        for (attempt in 1..3) {
+            try {
+                host.rpc("put_zip_chunk", JSONObject().put("p_room", room).put("p_id", id).put("p_idx", idx).put("p_data", b64), 90000)
+                return
+            } catch (e: Exception) {
+                last = e
+                if (e.message?.contains("HTTP 4") == true) break          // the server said no: trying again will not change that
+                Thread.sleep(1000L * attempt)
+            }
+        }
+        throw last ?: IOException("upload failed")
+    }
+
+    private fun doUpload(room: String, uri: Uri, name: String, size: Long) {
+        var id = -1L
+        try {
+            id = host.rpc("begin_zip", JSONObject().put("p_room", room).put("p_name", name), 20000).trim().toLong()
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(CHUNK_BYTES)
+            var idx = 0
+            var total = 0L
+            val input = activity.contentResolver.openInputStream(uri) ?: throw IOException("the file could not be opened")
+            input.use { ins ->
+                while (true) {
+                    var n = 0
+                    while (n < buf.size) {
+                        val r = ins.read(buf, n, buf.size - n)
+                        if (r < 0) break
+                        n += r
+                    }
+                    if (n == 0) break
+                    total += n
+                    if (total > MAX_ZIP_BYTES || idx >= MAX_CHUNKS) throw IOException("the file is larger than ${fmtSize(MAX_ZIP_BYTES)}")
+                    md.update(buf, 0, n)
+                    putChunk(room, id, idx, Base64.encodeToString(buf, 0, n, Base64.NO_WRAP))
+                    idx++
+                    val sent = total
+                    activity.runOnUiThread { showProgress("Uploading $name… ${fmtSize(sent)}" + if (size > 0) " of ${fmtSize(size)}" else "", sent, size) }
+                    if (n < buf.size) break                                // short read = end of file
+                }
+            }
+            if (idx == 0) throw IOException("the file is empty")
+            val sha = md.digest().joinToString("") { "%02x".format(it) }
+            val ok = host.rpc("finish_zip", JSONObject().put("p_room", room).put("p_id", id).put("p_chunks", idx).put("p_size", total).put("p_sha256", sha), 30000)
+                .trim() == "true"
+            if (!ok) throw IOException("the server is missing some parts - please try again")
+            activity.runOnUiThread {
+                endProgress()
+                toast("✔ $name uploaded. The PC app now lists it in its Zips tab.")
+                refreshNow()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "upload failed", e)
+            if (id >= 0) {
+                try { host.rpc("delete_zip", JSONObject().put("p_room", room).put("p_id", id), 15000) } catch (ignored: Exception) { }
+            }
+            val msg = e.message ?: e.javaClass.simpleName
+            val hint = if (msg.contains("HTTP 404")) " - run supabase/upgrade_features.sql once in Supabase" else ""
+            activity.runOnUiThread {
+                endProgress()
+                toast("✖ Upload failed: ${msg.take(120)}$hint")
+            }
+        }
+    }
+
+    private fun fmtSize(b: Long): String = when {
+        b < 0 -> ""
+        b < 1024 -> "$b B"
+        b < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", b / 1024.0)
+        else -> String.format(Locale.US, "%.1f MB", b / (1024.0 * 1024.0))
+    }
+
+    private companion object {
+        const val TAG = "PCRemote"
+        const val CHUNK_BYTES = 512 * 1024                 // must stay under the 1,000,000-character limit per piece in supabase/upgrade_features.sql (base64)
+        const val MAX_ZIP_BYTES = 50L * 1024 * 1024        // the database allows up to 64 MB / 130 pieces
+        const val MAX_CHUNKS = 130
+        const val ONLINE_MAX_AGE_S = 20.0                  // the PC reports every 5 s; older than this = offline
+        const val MIN_DELAY = 5                            // must match OVERLAY_MIN_S / OVERLAY_MAX_S in the PC app
+        const val MAX_DELAY = 3600
+    }
+}
