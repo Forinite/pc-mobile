@@ -42,6 +42,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -69,6 +70,9 @@ import kotlin.math.hypot
  * The full-screen text editor also has Templates / Save as template (Templates.kt): saved blocks of text whose (var)
  * blanks are filled in through a form before the text is put into the box.
  * A second tab, "Files" (see FilesScreen.kt), browses the PC's folders and file names.
+ * v0.14: "Shortcuts" sends any keyboard shortcut (Shortcuts.kt); the screen box has two separate modes, Screenshot and
+ * Live. Live view only runs while it is switched on: the PC streams small JPEG frames through Supabase and this app polls
+ * the newest one (fetch_frame). Switching back shows the last screenshot again; neither mode touches the other.
  */
 class MainActivity : Activity() {
     private class Item(val id: Long, val text: String, var received: Boolean = false, val shown: String = text)
@@ -138,6 +142,27 @@ class MainActivity : Activity() {
     private var lastUseMs = SystemClock.elapsedRealtime()  // last touch; 5 minutes without one turns the dot grey
 
     private val prefs by lazy { getSharedPreferences("pc_remote", MODE_PRIVATE) }
+    private val shortcutsUi by lazy {
+        ShortcutsUi(this, prefs) { keys, label -> send("keys:$keys", false, label = "keys: $label") { toastShort("$label sent") } }
+    }
+
+    // ---- live view: a separate mode from screenshots. Nothing runs (here or on the PC) unless it is switched on. ----
+    private var liveMode = false
+    @Volatile private var liveGen = 0                    // which polling thread is the current one
+    @Volatile private var lastFrameSeq = 0L
+    @Volatile private var lastFrameMs = 0L
+    @Volatile private var liveStartCmdMs = 0L
+    private var livePreset = "med"
+    private val frameTimes = ArrayDeque<Long>()          // arrival times of recent frames, for the fps readout
+    private var shotBmp: Bitmap? = null                  // the last screenshot: shown again when live view is switched off
+    private var shotW = 0
+    private var shotH = 0
+    private var shotMs = 0L
+    private lateinit var modeShot: TextView
+    private lateinit var modeLive: TextView
+    private lateinit var shotBtn: UiButton
+    private lateinit var qualityBtn: UiButton
+    private lateinit var liveBtnL: Button
 
     // Every 2 s: (1) ask whether the PC acknowledged our unconfirmed messages, (2) ask for a newer screenshot.
     private val poller = object : Runnable {
@@ -181,6 +206,7 @@ class MainActivity : Activity() {
                 val rows = JSONArray(rpc("fetch_fs", JSONObject().put("p_room", room).put("p_req", req), 30000))
                 return if (rows.length() == 0) "" else rows.getJSONObject(0).getString("body")
             }
+            override fun rpc(fn: String, body: JSONObject, timeoutMs: Int): String = this@MainActivity.rpc(fn, body, timeoutMs)
         })
 
         tools = ToolsScreen(this, object : ToolsHost {
@@ -242,7 +268,7 @@ class MainActivity : Activity() {
                 if (applyPairing(pairInput.text.toString())) {
                     prefs.edit().putString("pairing", pairInput.text.toString().trim()).apply()
                     pairInput.setText("")
-                    if (room != before) { resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged() }   // a different PC: its screenshots/text are not this PC's
+                    if (room != before) { setLive(false); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged() }   // a different PC: its screenshots/text are not this PC's
                     updatePairStatus()
                     pairBox.visibility = View.GONE
                 } else toast("That is not a valid pairing string.")
@@ -282,12 +308,36 @@ class MainActivity : Activity() {
             setPadding(dp(10), dp(6), dp(10), dp(6))
         }
         screenCard.addView(pointerInfo, FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(10), 0, 0, dp(10)) })
-        screenCard.addView(UiButton(this, UiKind.PRIMARY, radiusDp = 22).apply {
+        shotBtn = UiButton(this, UiKind.PRIMARY, radiusDp = 22).apply {
             text = "📷  Screenshot"
             contentDescription = "Take a new screenshot"
             elevation = Ui.dpf(this@MainActivity, 3)
             setOnClickListener { requestScreenshot() }
-        }, FrameLayout.LayoutParams(wrap, dp(44), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(10), dp(10)) })
+        }
+        screenCard.addView(shotBtn, FrameLayout.LayoutParams(wrap, dp(44), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(10), dp(10)) })
+        qualityBtn = UiButton(this, UiKind.PRIMARY, compact = true, radiusDp = 18).apply {
+            contentDescription = "Live view quality"
+            elevation = Ui.dpf(this@MainActivity, 3)
+            visibility = View.GONE
+            setOnClickListener { pickQuality(this) }
+        }
+        screenCard.addView(qualityBtn, FrameLayout.LayoutParams(wrap, dp(36), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(10), dp(14)) })
+        // Screenshot | Live: two separate modes (top-right of the screen box)
+        val modeSwitch = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = Ui.shape(Ui.scrim, Ui.dpf(this@MainActivity, 14))
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        fun seg(t: String, desc: String, onClick: () -> Unit) = TextView(this).apply {
+            text = t; textSize = 11f; setTextColor(Color.WHITE); contentDescription = desc
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener { onClick() }
+        }
+        modeShot = seg("📷 Shot", "Screenshot mode") { setLive(false) }
+        modeLive = seg("🎥 Live", "Live view mode (streams the PC screen while it is on)") { setLive(true) }
+        modeSwitch.addView(modeShot)
+        modeSwitch.addView(modeLive)
+        screenCard.addView(modeSwitch, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(10), dp(10), 0) })
         root.addView(screenCard, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(2) })
 
         // ---- main actions: put the pointer on the screenshot, then Move / Click ----
@@ -307,6 +357,7 @@ class MainActivity : Activity() {
                 text = t; contentDescription = description; setOnClickListener { onClick() }
             }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(0, 0, dp(6), 0) })
         }
+        chip("⌨ Shortcuts", "Keyboard shortcuts for the PC (Ctrl+Z, Alt+Tab, your own…)") { shortcutsUi.open() }
         chip("Right-click", "Right-click at the pointer") { clickMouse("right") }
         chip("Double-click", "Double-click at the pointer") { pcAction("click:double", "Double-click sent") }
         chip("Enter ⏎", "Press Enter on the PC") { pcAction("enter", "Enter sent") }
@@ -388,7 +439,9 @@ class MainActivity : Activity() {
         }
         fun iconSize() = LinearLayout.LayoutParams(dp(44), dp(44)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
         column.addView(iconButton("✕", "Leave landscape mode") { exitLandscape() }, iconSize())
-        column.addView(iconButton("📷", "Take screenshot") { requestScreenshot() }, iconSize())
+        column.addView(iconButton("📷", "Take screenshot") { if (liveMode) setLive(false); requestScreenshot() }, iconSize())
+        liveBtnL = iconButton("🎥", "Live view on / off", 16f) { setLive(!liveMode) }
+        column.addView(liveBtnL, iconSize())
         moveBtnL = iconButton("➤", "Move PC mouse to the pointer") { moveMouse() }.apply { isEnabled = false }
         column.addView(moveBtnL, iconSize())
         column.addView(iconButton("👆", "Click") { clickMouse("left") }, iconSize())
@@ -413,7 +466,8 @@ class MainActivity : Activity() {
         shotHolder.addView(clipChip, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START).apply { setMargins(dp(6), dp(6), 0, 0) })
         dotLandscape = StatusDot(this, dp(10)).apply { isClickable = false; isFocusable = false }
         shotHolder.addView(dotLandscape, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
-        landscapeRoot.addView(column, LinearLayout.LayoutParams(wrap, match))
+        landscapeRoot.addView(ScrollView(this).apply { isVerticalScrollBarEnabled = false; isFillViewport = true; addView(column) },
+            LinearLayout.LayoutParams(wrap, match))
 
         // second column: the text tools (same six-button height as the first, so nothing gets taller)
         val column2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
@@ -422,10 +476,12 @@ class MainActivity : Activity() {
         column2.addView(iconButton("×2", "Double-click", 14f) { pcAction("click:double", "Double-click sent") }, smallSize())
         column2.addView(iconButton("^A", "Select all on the PC (Ctrl+A)", 14f) { pcAction("select:all", "Select all sent") }, smallSize())
         column2.addView(iconButton("^C", "Copy on the PC (Ctrl+C)", 14f) { pcAction("copy", "Copy sent") }, smallSize())
+        column2.addView(iconButton("⌨", "Keyboard shortcuts", 16f) { shortcutsUi.open() }, smallSize())
         column2.addView(iconButton("✎", "Edit the text full screen", 16f) { openEditor() }, smallSize())
         column2.addView(iconButton("Copy", "Copy this text to the phone clipboard", 11f) { copyToPhone() }, smallSize())
         column2.addView(iconButton("Paste", "Paste this text on the PC", 11f) { pasteOnPc(clipText) }, smallSize())
-        landscapeRoot.addView(column2, LinearLayout.LayoutParams(wrap, match))
+        landscapeRoot.addView(ScrollView(this).apply { isVerticalScrollBarEnabled = false; isFillViewport = true; addView(column2) },
+            LinearLayout.LayoutParams(wrap, match))
 
         val container = FrameLayout(this)
         // ---- bottom navigation: Remote | Files (thumb reach). Landscape mode hides the whole appRoot. ----
@@ -502,6 +558,8 @@ class MainActivity : Activity() {
         setContentView(container)
 
         prefs.getString("pairing", "")?.let { applyPairing(it) }
+        livePreset = prefs.getString("live_preset", "med") ?: "med"
+        refreshModeUi()
         updatePairStatus()
         if (room.isEmpty()) pairBox.visibility = View.VISIBLE   // first run: show the pairing form
         loadCachedShot()
@@ -570,12 +628,18 @@ class MainActivity : Activity() {
         ui.post(poller); ui.post(clipPoller); ui.postDelayed(idleCheck, 15000)
         files.onResume()
         tools.onResume()
+        if (liveMode) {                                  // back in the app with live view on: ask the PC again and keep watching
+            liveStartCmdMs = SystemClock.elapsedRealtime()
+            send("stream:on:$livePreset", false, label = "live view on ($livePreset)")
+            startLiveLoop()
+        }
     }
     override fun onPause() {
         super.onPause()
         ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller); ui.removeCallbacks(idleCheck)
         files.onPause()
         tools.onPause()
+        liveGen++                                        // stop polling; the PC stops streaming by itself ~20 s after we stop looking
     }
 
     /** Any touch anywhere in the app counts as "the app is being used". */
@@ -640,6 +704,7 @@ class MainActivity : Activity() {
     private fun setShotStatus(state: Int, detail: String) {
         shotState = state
         shotStateDetail = detail
+        if (liveMode) return                             // the light shows the live view now; this is restored when it is switched off
         val c = when (state) {
             SHOT_PENDING -> Color.rgb(255, 193, 7)       // yellow
             SHOT_OK -> Color.rgb(46, 184, 92)            // green
@@ -724,10 +789,146 @@ class MainActivity : Activity() {
     }
 
     private fun showShot(bmp: Bitmap, w: Int, h: Int, ms: Long) {
+        shotBmp = bmp; shotW = w; shotH = h; shotMs = ms
+        if (liveMode) return                             // kept for when live view is switched off
         screenW = w; screenH = h
         shotView.setShot(bmp)
         shotInfo.text = "${w}×$h · " + SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ms))
         if (shotView.pointerX >= 0f) updatePointerInfo(shotView.pointerX, shotView.pointerY)   // refresh the px readout
+    }
+
+    // ---------------- live view ----------------
+
+    private fun refreshModeUi() {
+        fun paint(v: TextView, on: Boolean) {
+            v.background = if (on) Ui.shape(Ui.primary, Ui.dpf(this, 11)) else null
+            v.alpha = if (on) 1f else 0.75f
+        }
+        paint(modeShot, !liveMode)
+        paint(modeLive, liveMode)
+        shotBtn.visibility = if (liveMode) View.GONE else View.VISIBLE
+        qualityBtn.visibility = if (liveMode) View.VISIBLE else View.GONE
+        qualityBtn.text = "⚙ " + presetName(livePreset)
+        liveBtnL.text = if (liveMode) "■" else "🎥"
+        liveBtnL.contentDescription = if (liveMode) "Stop live view" else "Start live view"
+    }
+
+    private fun presetName(p: String) = when (p) { "low" -> "Low"; "high" -> "High"; else -> "Medium" }
+
+    private fun setLiveStatus(color: Int, text: String) {
+        dotPortrait.color = color
+        dotLandscape.color = color
+        shotInfo.text = text
+    }
+
+    /** Screenshot mode <-> Live mode. Live asks the PC to stream (stream:on) and polls the newest frame. */
+    private fun setLive(on: Boolean) {
+        if (on == liveMode) return
+        if (on && room.isEmpty()) { toast("Pair with the PC first."); return }
+        liveMode = on
+        if (on) {
+            frameTimes.clear()
+            lastFrameSeq = 0L
+            lastFrameMs = 0L
+            liveStartCmdMs = SystemClock.elapsedRealtime()
+            setLiveStatus(Color.rgb(255, 193, 7), "Starting live view…")
+            send("stream:on:$livePreset", false, label = "live view on ($livePreset)", onFail = { why ->
+                if (liveMode) setLiveStatus(Color.rgb(229, 57, 53), "Live view not started: $why")
+            })
+            startLiveLoop()
+            if (landscapeMode) toastShort("Live view on")
+        } else {
+            liveGen++
+            send("stream:off", false, label = "live view off")
+            val b = shotBmp
+            if (b != null) {
+                screenW = shotW; screenH = shotH
+                shotView.setShot(b)
+                shotInfo.text = "${shotW}×$shotH · " + SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(shotMs))
+            } else {
+                shotView.setShot(null)
+                shotInfo.text = "No screenshot yet"
+            }
+            setShotStatus(shotState, shotStateDetail)    // the screenshot light, as it was
+            if (landscapeMode) toastShort("Live view off")
+        }
+        refreshModeUi()
+    }
+
+    private fun pickQuality(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        val options = listOf("low" to "Low - smallest, for slow connections", "med" to "Medium", "high" to "High - sharpest, uses the most data")
+        options.forEachIndexed { i, (k, label) -> menu.menu.add(0, i, i, label).apply { isCheckable = true; isChecked = k == livePreset } }
+        menu.menu.setGroupCheckable(0, true, true)
+        menu.setOnMenuItemClickListener { item ->
+            livePreset = options[item.itemId].first
+            prefs.edit().putString("live_preset", livePreset).apply()
+            refreshModeUi()
+            if (liveMode) send("stream:on:$livePreset", false, label = "live view quality: $livePreset")
+            true
+        }
+        menu.show()
+    }
+
+    private fun startLiveLoop() {
+        val gen = ++liveGen
+        val r = room
+        thread(name = "live-view") { liveLoop(r, gen) }
+    }
+
+    /** Background thread: fetch the newest frame about 6 times a second while live view is on and the app is open. */
+    private fun liveLoop(r: String, gen: Int) {
+        while (liveGen == gen && r == room) {
+            val t0 = SystemClock.elapsedRealtime()
+            try {
+                val rows = JSONArray(rpc("fetch_frame", JSONObject().put("p_room", r).put("p_after", lastFrameSeq), 15000))
+                if (rows.length() > 0) {
+                    val o = rows.getJSONObject(0)
+                    lastFrameSeq = o.getLong("seq")
+                    if (o.optDouble("age_s", 0.0) <= LIVE_STALE_S) {          // an old frame from an earlier session is skipped
+                        val bytes = Base64.decode(o.getString("image_b64"), Base64.DEFAULT)
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        val w = o.getInt("screen_w")
+                        val h = o.getInt("screen_h")
+                        if (bmp != null) runOnUiThread { if (liveGen == gen && liveMode) showFrame(bmp, w, h) }
+                    }
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: e.javaClass.simpleName
+                if (msg.contains("HTTP 404")) {
+                    runOnUiThread {
+                        if (liveGen == gen) { toast("Live view needs supabase/upgrade_v014.sql (run it once in Supabase)."); setLive(false) }
+                    }
+                    return
+                }
+                runOnUiThread { if (liveGen == gen && liveMode) setLiveStatus(Color.rgb(229, 57, 53), "Live: connection problem - retrying") }
+                try { Thread.sleep(1000) } catch (ie: InterruptedException) { return }
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (now - maxOf(lastFrameMs, liveStartCmdMs) > LIVE_RESTART_MS) {   // the PC stopped streaming (or never got the request)
+                liveStartCmdMs = now
+                runOnUiThread {
+                    if (liveGen == gen && liveMode) {
+                        setLiveStatus(Color.rgb(255, 193, 7), "Live: waiting for the PC…")
+                        send("stream:on:$livePreset", false, label = "live view on ($livePreset)")
+                    }
+                }
+            }
+            val wait = LIVE_POLL_MS - (SystemClock.elapsedRealtime() - t0)
+            if (wait > 0) try { Thread.sleep(wait) } catch (ie: InterruptedException) { return }
+        }
+    }
+
+    private fun showFrame(bmp: Bitmap, w: Int, h: Int) {
+        val now = SystemClock.elapsedRealtime()
+        lastFrameMs = now
+        frameTimes.addLast(now)
+        while (frameTimes.isNotEmpty() && now - frameTimes.first() > 5000) frameTimes.removeFirst()
+        screenW = w; screenH = h
+        shotView.setShot(bmp)
+        val fps = if (frameTimes.size < 2) 0f else (frameTimes.size - 1) * 1000f / maxOf(1L, now - frameTimes.first())
+        setLiveStatus(Color.rgb(46, 184, 92), String.format(Locale.US, "LIVE · %s · %.1f fps", presetName(livePreset), fps))
+        if (shotView.pointerX >= 0f) updatePointerInfo(shotView.pointerX, shotView.pointerY)
     }
 
     /** Show the last screenshot received on this phone, if it was from the currently paired PC. */
@@ -1021,6 +1222,9 @@ class MainActivity : Activity() {
         const val SHOT_TIMEOUT_MS = 30_000L               // no screenshot after this long = failed (red)
         const val IDLE_MS = 5 * 60 * 1000L                // no touch for this long = grey
         const val CLIP_PREVIEW_SP = 8f                    // font size of the tiny text preview (sp)
+        const val LIVE_POLL_MS = 160L                     // live view: how often the newest frame is asked for
+        const val LIVE_RESTART_MS = 12_000L               // no frame for this long: ask the PC to (re)start streaming
+        const val LIVE_STALE_S = 10.0                     // frames older than this (left from an earlier session) are not shown
     }
 
     /** A tiny round status light: a coloured disc inside a thin white ring, so it shows on light and dark backgrounds. */

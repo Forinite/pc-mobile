@@ -51,6 +51,12 @@ data class PcStatus(
     val overlayVisible: Boolean,     // the wallpaper is covering the PC screen right now
     val awakeOn: Boolean,
     val awakeScreen: Boolean,
+    val lockArmed: Boolean = false,  // v0.14: lock the PC's own keyboard/mouse while the phone is in control
+    val lockEngaged: Boolean = false,
+    val lockIdle: Int = 120,
+    val streaming: Boolean = false,  // live view running on the PC
+    val cursorOn: Boolean = true,    // remote cursor with a name tag
+    val name: String = "",
 ) {
     companion object {
         val UNKNOWN = PcStatus(false, false, null, null, false, null, false, 15, false, false, false)
@@ -96,6 +102,7 @@ class StatusChips(context: Context) : LinearLayout(context) {
     fun update(s: PcStatus) {
         when {
             !s.known -> show(online, "●  PC: no report yet", Ui.muted, 1)
+            s.online && s.lockEngaged -> show(online, "●  PC online  ·  🔒 its keyboard/mouse locked", Ui.ok, 1)
             s.online -> show(online, "●  PC online", Ui.ok, 1)
             else -> show(online, "●  PC offline", Ui.danger, 1)
         }
@@ -148,6 +155,11 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
     private lateinit var delayInput: EditText
     private lateinit var awakeSwitch: Switch
     private lateinit var screenSwitch: Switch
+    private lateinit var lockSwitch: Switch
+    private lateinit var lockIdleInput: EditText
+    private lateinit var lockLine: TextView
+    private lateinit var cursorSwitch: Switch
+    private lateinit var nameInput: EditText
     private lateinit var progressText: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var zipList: LinearLayout
@@ -259,6 +271,47 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { setMargins(dp(8), 0, 0, 0) })
         ov.addView(ovBtns, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
 
+        // ---- remote control: lock the PC's own keyboard / mouse, remote cursor with your name ----
+        val rc = section("Remote control",
+            "Lock: while you control the PC from here, its own keyboard and mouse do nothing (your commands still work). It ends by itself after the time below without commands. At the PC, the secret unlock keys set in the PC app give it back, and Ctrl+Alt+Del always works.")
+        lockSwitch = switchRow("Lock the PC's keyboard and mouse while I control it")
+        lockSwitch.setOnCheckedChangeListener { _, on ->
+            if (!updating) send(if (on) "lock:on" else "lock:off", "input lock " + if (on) "on" else "off")
+        }
+        rc.addView(lockSwitch)
+        val idleRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        idleRow.addView(label("Unlock after", 14f))
+        lockIdleInput = EditText(activity).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER; setText("120"); gravity = Gravity.CENTER; maxLines = 1
+            filters = arrayOf<InputFilter>(InputFilter.LengthFilter(4))
+        }
+        Ui.styleField(lockIdleInput)
+        idleRow.addView(lockIdleInput, LinearLayout.LayoutParams(dp(76), wrap).apply { setMargins(dp(8), 0, dp(8), 0) })
+        idleRow.addView(label("s idle", 14f))
+        idleRow.addView(UiButton(activity, UiKind.TONAL, compact = true).apply {
+            text = "Set"; setOnClickListener { setLockIdle() }
+        }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(dp(10), 0, 0, 0) })
+        rc.addView(idleRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(4) })
+        lockLine = label("", 12f, Ui.muted).apply { setPadding(0, dp(6), 0, dp(4)) }
+        rc.addView(lockLine)
+        cursorSwitch = switchRow("Show my cursor and name on the PC")
+        cursorSwitch.setOnCheckedChangeListener { _, on ->
+            if (!updating) send(if (on) "cursor:on" else "cursor:off", "remote cursor " + if (on) "on" else "off")
+        }
+        rc.addView(cursorSwitch)
+        val nameRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        nameInput = EditText(activity).apply {
+            hint = "Name on the cursor"; maxLines = 1; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+            filters = arrayOf<InputFilter>(InputFilter.LengthFilter(24))
+            setText(activity.getSharedPreferences("pc_remote", Context.MODE_PRIVATE).getString("cursor_name", "") ?: "")
+        }
+        Ui.styleField(nameInput)
+        nameRow.addView(nameInput, LinearLayout.LayoutParams(0, wrap, 1f))
+        nameRow.addView(UiButton(activity, UiKind.TONAL, compact = true).apply {
+            text = "Save"; setOnClickListener { saveName() }
+        }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(dp(10), 0, 0, 0) })
+        rc.addView(nameRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(4) })
+
         // ---- keep awake ----
         val aw = section("Keep the PC awake",
             "Stops Windows from going to sleep by itself. Nothing extra runs on the PC; closing the PC app ends it. (It cannot stop a sleep you ask for, like the power button.)")
@@ -314,6 +367,24 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         toast("Overlay will appear after $n seconds of inactivity.")
     }
 
+    private fun setLockIdle() {
+        val n = lockIdleInput.text.toString().trim().toIntOrNull()
+        if (n == null || n < 10 || n > 3600) { toast("Enter a time between 10 and 3600 seconds."); return }
+        (activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(lockIdleInput.windowToken, 0)
+        lockIdleInput.clearFocus()
+        send("lock:idle:$n", "input lock ends after $n s")
+        toast("The lock will end $n seconds after your last command.")
+    }
+
+    private fun saveName() {
+        val n = nameInput.text.toString().replace(Regex("[\\x00-\\x1f]"), "").trim().take(24)
+        (activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(nameInput.windowToken, 0)
+        nameInput.clearFocus()
+        activity.getSharedPreferences("pc_remote", Context.MODE_PRIVATE).edit().putString("cursor_name", n).apply()
+        send("name:$n", "cursor name: $n")
+        toast(if (n.isEmpty()) "The cursor on the PC shows no name." else "The cursor on the PC now shows \"$n\".")
+    }
+
     // ---------------- status ----------------
 
     private fun parseStatus(row: JSONObject): PcStatus {
@@ -326,6 +397,8 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             percent = if (o.isNull("bat")) null else o.optInt("bat"),
             overlayOn = o.optBoolean("ov"), overlaySecs = o.optInt("ovs", 15), overlayVisible = o.optBoolean("ovv"),
             awakeOn = o.optBoolean("aw"), awakeScreen = o.optBoolean("awd"),
+            lockArmed = o.optBoolean("lk"), lockEngaged = o.optBoolean("lke"), lockIdle = o.optInt("lki", 120),
+            streaming = o.optBoolean("st"), cursorOn = o.optBoolean("cu", true), name = o.optString("nm", ""),
         )
     }
 
@@ -352,14 +425,24 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         offlineNote.visibility = if (s.online) View.GONE else View.VISIBLE
         stateLine.text = if (!s.known) "Nothing reported by the PC yet." else {
             "PC reports: overlay " + (if (s.overlayOn) "ON after ${s.overlaySecs} s" else "off") + (if (s.overlayVisible) " (showing now)" else "") +
-                "  ·  keep awake " + (if (s.awakeOn) "ON" else "off")
+                "  ·  keep awake " + (if (s.awakeOn) "ON" else "off") + (if (s.streaming) "  ·  live view running" else "")
         }
+        lockLine.text = when {
+            !s.known -> ""
+            s.lockEngaged -> "🔒 Locked right now: the PC's own keyboard and mouse do nothing."
+            s.lockArmed -> "Armed: it locks with your next command (mouse, click, keys, paste…)."
+            else -> "Off: the PC can be used normally while you control it."
+        }
+        lockLine.setTextColor(if (s.lockEngaged) Ui.danger else Ui.muted)
         if (System.currentTimeMillis() - lastLocalChange > 6000) {     // not while a change you just made is still on its way
             updating = true
             overlaySwitch.isChecked = s.overlayOn
             awakeSwitch.isChecked = s.awakeOn
             screenSwitch.isChecked = s.awakeScreen
             if (s.known && !delayInput.hasFocus()) delayInput.setText(s.overlaySecs.toString())
+            lockSwitch.isChecked = s.lockArmed
+            cursorSwitch.isChecked = s.cursorOn
+            if (s.known && !lockIdleInput.hasFocus()) lockIdleInput.setText(s.lockIdle.toString())
             updating = false
         }
     }

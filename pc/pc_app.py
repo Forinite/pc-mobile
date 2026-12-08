@@ -3,10 +3,12 @@
 Shows text messages sent from the phone via Supabase and acknowledges them.
 
 Message text is NEVER run as a shell command. The only things that can happen are the fixed actions in
-ACTIONS below (screenshot, volume, mouse, click, enter, folder listing, zip extraction, idle overlay, keep-awake, zip download, display info). A message runs an action only if the whole message is
-exactly a known command such as "screenshot" or "volume:50". The GUI icons call the very same
-execute() function, so phone messages and PC buttons behave identically.
+ACTIONS below (screenshot, volume, mouse, click, enter, keyboard shortcuts, folder listing, zip extraction, saved extract
+folders, sending a file to the phone, idle overlay, keep-awake, zip download, live view, local input lock, remote cursor,
+display info). A message runs an action only if the whole message is exactly a known command such as "screenshot" or
+"volume:50". The GUI icons call the very same execute() function, so phone messages and PC buttons behave identically.
 """
+import atexit
 import base64
 import hashlib
 import json
@@ -21,6 +23,7 @@ import time
 import tkinter as tk
 import urllib.error
 import urllib.request
+import uuid
 import zlib
 import struct
 from array import array
@@ -28,6 +31,7 @@ from dataclasses import dataclass
 from operator import itemgetter
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 from typing import Optional
 
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PCRemoteMVP")
@@ -38,13 +42,16 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.13"
+APP_VERSION = "0.14"
 # ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
 PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = "screenshot, volume, mouse move, click, right/double-click, enter key, select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders, idle overlay wallpaper, keep-awake, online/charging indicators, zip upload from phone (download button or zip:download command), display info"
+FEATURES = ("screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
+            "select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders "
+            "(folders can be added from the phone), files sent to the phone, idle overlay wallpaper, keep-awake, local input lock, "
+            "remote cursor, start with Windows, online/charging indicators, zip upload from phone, display info")
 
 
 # ======================================================================================
@@ -194,6 +201,83 @@ if IS_WIN:
                     ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
                     ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
 
+    # ---- v0.14: keyboard shortcuts, local input lock (low-level hooks), scaled capture for live view, remote cursor ----
+    _LRESULT = ctypes.c_ssize_t
+    _HOOKPROC = ctypes.WINFUNCTYPE(_LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+    class _KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class _MSLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [("pt", wintypes.POINT), ("mouseData", wintypes.DWORD), ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _user32.GetAsyncKeyState.restype = ctypes.c_short
+    _user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+    _user32.MapVirtualKeyW.restype = wintypes.UINT
+    _user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+    _user32.SetWindowsHookExW.restype = wintypes.HHOOK
+    _user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.CallNextHookEx.restype = _LRESULT
+    _user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+    _user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    _user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    _user32.GetMessageW.restype = wintypes.BOOL
+    _user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+    _user32.PeekMessageW.restype = wintypes.BOOL
+    _user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.PostThreadMessageW.restype = wintypes.BOOL
+    _user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    _user32.SetTimer.restype = ctypes.c_size_t
+    _user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    _user32.KillTimer.restype = wintypes.BOOL
+    _user32.CreateCursor.argtypes = [wintypes.HINSTANCE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    _user32.CreateCursor.restype = wintypes.HANDLE
+    _user32.SetSystemCursor.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _user32.SetSystemCursor.restype = wintypes.BOOL
+    _user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+    _user32.SystemParametersInfoW.restype = wintypes.BOOL
+    _user32.GetParent.argtypes = [wintypes.HWND]
+    _user32.GetParent.restype = wintypes.HWND
+    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = wintypes.LONG
+    _user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    _user32.SetWindowLongW.restype = wintypes.LONG
+    _user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    _user32.SetWindowPos.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    _user32.MessageBoxW.restype = ctypes.c_int
+    _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    _kernel32.GetCurrentThreadId.argtypes = []
+    _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.CreateMutexW.restype = wintypes.HANDLE
+    _gdi32.StretchBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                  wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    _gdi32.StretchBlt.restype = wintypes.BOOL
+    _gdi32.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    _gdi32.SetStretchBltMode.restype = ctypes.c_int
+    _gdi32.SetBrushOrgEx.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    _gdi32.SetBrushOrgEx.restype = wintypes.BOOL
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+    class _EncoderParameter(ctypes.Structure):
+        _fields_ = [("Guid", _GUID), ("NumberOfValues", ctypes.c_ulong), ("Type", ctypes.c_ulong), ("Value", ctypes.c_void_p)]
+
+    class _EncoderParameters(ctypes.Structure):
+        _fields_ = [("Count", ctypes.c_uint), ("Parameter", _EncoderParameter * 1)]
+
+    class _GdiplusStartupInput(ctypes.Structure):
+        _fields_ = [("GdiplusVersion", ctypes.c_uint32), ("DebugEventCallback", ctypes.c_void_p),
+                    ("SuppressBackgroundThread", wintypes.BOOL), ("SuppressExternalCodecs", wintypes.BOOL)]
+
 
 class _real_pixels:
     """Make this worker thread DPI-aware while capturing, then put it back.
@@ -308,6 +392,138 @@ def _grab_screen():
             if mem:
                 _gdi32.DeleteDC(mem)
             _user32.ReleaseDC(None, screen)
+
+
+def _guid(text):
+    u = uuid.UUID(text)
+    return _GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+
+
+class _Jpeg:
+    """JPEG encoding with Windows' own GDI+ (gdiplus.dll ships with every Windows): native and fast, no packages.
+
+    Used ONLY by the live view. Screenshots keep their PNG path untouched, so the two never affect each other.
+    """
+    lock = threading.Lock()
+    ready = None            # None = not tried yet, False = GDI+ unavailable (the live view then falls back to PNG)
+    gdip = ole32 = clsid = quality_guid = None
+
+    @classmethod
+    def _start(cls):
+        if cls.ready is not None:
+            return cls.ready
+        try:
+            gdip, ole32 = ctypes.WinDLL("gdiplus"), ctypes.WinDLL("ole32")
+            gdip.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(_GdiplusStartupInput), ctypes.c_void_p]
+            gdip.GdipCreateBitmapFromScan0.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            gdip.GdipSaveImageToStream.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(_EncoderParameters)]
+            gdip.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+            ole32.CreateStreamOnHGlobal.argtypes = [ctypes.c_void_p, wintypes.BOOL, ctypes.POINTER(ctypes.c_void_p)]
+            ole32.GetHGlobalFromStream.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            token = ctypes.c_size_t(0)
+            inp = _GdiplusStartupInput(1, None, False, False)
+            if gdip.GdiplusStartup(ctypes.byref(token), ctypes.byref(inp), None) != 0:
+                raise OSError("GdiplusStartup failed")
+            cls.gdip, cls.ole32 = gdip, ole32
+            cls.clsid = _guid("557cf401-1a04-11d3-9a73-0000f81ef32e")          # the built-in JPEG encoder
+            cls.quality_guid = _guid("1d5be4b5-fa4a-452d-9cdd-5db35105e7eb")   # EncoderQuality
+            cls.ready = True
+        except (OSError, AttributeError):
+            cls.ready = False
+        return cls.ready
+
+    @classmethod
+    def encode(cls, w, h, buf, quality):
+        """buf = ctypes buffer with top-down 32-bit BGRX pixels. Returns JPEG bytes, or None if GDI+ cannot be used."""
+        with cls.lock:
+            if not cls._start():
+                return None
+            gdip, ole32 = cls.gdip, cls.ole32
+            bmp, stream = ctypes.c_void_p(), ctypes.c_void_p()
+            if gdip.GdipCreateBitmapFromScan0(w, h, w * 4, 0x00022009, buf, ctypes.byref(bmp)) != 0:      # PixelFormat32bppRGB
+                return None
+            try:
+                if ole32.CreateStreamOnHGlobal(None, True, ctypes.byref(stream)) != 0:
+                    return None
+                vtbl = ctypes.cast(stream, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+                seek = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_longlong, ctypes.c_ulong,
+                                          ctypes.POINTER(ctypes.c_ulonglong))(vtbl[5])
+                try:
+                    q = ctypes.c_ulong(max(10, min(95, int(quality))))
+                    params = _EncoderParameters(1)
+                    params.Parameter[0] = _EncoderParameter(cls.quality_guid, 1, 4, ctypes.c_void_p(ctypes.addressof(q)))   # 4 = ValueTypeLong
+                    if gdip.GdipSaveImageToStream(bmp, stream, ctypes.byref(cls.clsid), ctypes.byref(params)) != 0:
+                        return None
+                    size = ctypes.c_ulonglong(0)
+                    seek(stream, 0, 1, ctypes.byref(size))                       # STREAM_SEEK_CUR: position = bytes written
+                    hglobal = ctypes.c_void_p()
+                    if ole32.GetHGlobalFromStream(stream, ctypes.byref(hglobal)) != 0:
+                        return None
+                    ptr = _kernel32.GlobalLock(hglobal)
+                    if not ptr:
+                        return None
+                    try:
+                        return ctypes.string_at(ptr, size.value)
+                    finally:
+                        _kernel32.GlobalUnlock(hglobal)
+                finally:
+                    release(stream)
+            finally:
+                gdip.GdipDisposeImage(bmp)
+
+
+def _grab_scaled(max_w):
+    """The whole desktop, shrunk by Windows itself (StretchBlt, HALFTONE) to at most max_w wide in ONE native call.
+    Returns (screen_w, screen_h, w, h, ctypes buffer of top-down BGRX pixels). Used by the live view only."""
+    SRCCOPY, CAPTUREBLT, HALFTONE = 0x00CC0020, 0x40000000, 4
+    with _real_pixels():
+        gm = _user32.GetSystemMetrics
+        x, y, sw, sh = gm(76), gm(77), gm(78), gm(79)
+        if sw <= 0 or sh <= 0:
+            raise RuntimeError("could not read screen size")
+        tw = min(sw, max_w)
+        th = max(1, round(sh * tw / sw))
+        screen = _user32.GetDC(None)
+        if not screen:
+            raise RuntimeError("could not access the screen")
+        mem = bmp = None
+        try:
+            mem = _gdi32.CreateCompatibleDC(screen)
+            bmp = _gdi32.CreateCompatibleBitmap(screen, tw, th)
+            if not mem or not bmp:
+                raise RuntimeError("could not allocate a bitmap")
+            old = _gdi32.SelectObject(mem, bmp)
+            _gdi32.SetStretchBltMode(mem, HALFTONE)
+            _gdi32.SetBrushOrgEx(mem, 0, 0, None)
+            ok = _gdi32.StretchBlt(mem, 0, 0, tw, th, screen, x, y, sw, sh, SRCCOPY | CAPTUREBLT)
+            _gdi32.SelectObject(mem, old)
+            if not ok:
+                raise RuntimeError("screen copy failed (is the screen locked?)")
+            hdr = _BITMAPINFOHEADER()
+            hdr.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            hdr.biWidth, hdr.biHeight = tw, -th
+            hdr.biPlanes, hdr.biBitCount, hdr.biCompression = 1, 32, 0
+            buf = ctypes.create_string_buffer(tw * th * 4)
+            if _gdi32.GetDIBits(mem, bmp, 0, th, buf, ctypes.byref(hdr), 0) == 0:
+                raise RuntimeError("could not read pixels (is the screen locked?)")
+            return sw, sh, tw, th, buf
+        finally:
+            if bmp:
+                _gdi32.DeleteObject(bmp)
+            if mem:
+                _gdi32.DeleteDC(mem)
+            _user32.ReleaseDC(None, screen)
+
+
+def capture_frame(max_w, quality):
+    """One live-view frame: (screen_w, screen_h, image bytes). JPEG through GDI+, or a small PNG if GDI+ is missing."""
+    sw, sh, tw, th, buf = _grab_scaled(max_w)
+    jpeg = _Jpeg.encode(tw, th, buf, quality)
+    if jpeg is not None:
+        return sw, sh, jpeg
+    pw, ph, small = downscale_bgra(tw, th, buf.raw, 640)
+    return sw, sh, encode_png(pw, ph, small)
 
 
 def act_screenshot(arg):
@@ -918,7 +1134,7 @@ OVERLAY_MIN_S, OVERLAY_MAX_S, OVERLAY_DEFAULT_S = 5, 3600, 15
 HEARTBEAT_S = 5                       # the PC reports its status this often; the phone calls it "online" while the last report is < 20 s old
 OVERLAY_SETTLE_S = 0.3                # after the overlay is cleared for a phone command, wait this long so the real screen is on show (screenshots!)
 # Phone commands that mean "I am about to look at / use the screen": they clear the overlay first.
-SCREEN_COMMANDS = {"screenshot", "mouse", "click", "select", "copy", "paste", "enter"}
+SCREEN_COMMANDS = {"screenshot", "mouse", "click", "select", "copy", "paste", "enter", "keys", "stream"}
 OVERLAY_USAGE = f"usage: overlay:on, overlay:off, overlay:show, overlay:hide or overlay:delay:<{OVERLAY_MIN_S}-{OVERLAY_MAX_S} seconds>"
 AWAKE_USAGE = "usage: awake:on, awake:off, awake:screen:on or awake:screen:off"
 ZIP_USAGE = "usage: zip:download:<id> or zip:download:all"
@@ -1081,10 +1297,493 @@ def act_display(arg):
     return Result(True, text)
 
 
+# ======================================================================================
+# v0.14 (1/4) Keyboard shortcuts: keys:<combo>[ <combo> ...]
+#   keys:ctrl+shift+t   keys:alt+tab   keys:win+d   keys:ctrl+k ctrl+c (one after the other)   keys:down*5 (repeat)
+# Only key presses from the fixed table below; nothing is typed into or run by a shell. Windows itself refuses a few
+# combinations from any program (Ctrl+Alt+Del, Win+L), so those cannot be sent.
+# ======================================================================================
+KEYS_USAGE = "usage: keys:<combo>, e.g. keys:ctrl+shift+t, keys:alt+tab, keys:ctrl+k ctrl+c, keys:down*5"
+KEYS_MAX_CHORDS, KEYS_MAX_REPEAT, KEYS_MAX_PRESSES = 10, 50, 100
+_MODS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B}
+_VK = dict(_MODS)
+_VK.update({c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz0123456789"})
+_VK.update({f"f{n}": 0x6F + n for n in range(1, 25)})
+_VK.update({f"num{n}": 0x60 + n for n in range(10)})
+_VK.update({
+    "enter": 0x0D, "esc": 0x1B, "tab": 0x09, "space": 0x20, "backspace": 0x08, "delete": 0x2E, "insert": 0x2D,
+    "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "printscreen": 0x2C, "capslock": 0x14, "numlock": 0x90, "scrolllock": 0x91, "pause": 0x13, "menu": 0x5D,
+    "minus": 0xBD, "equals": 0xBB, "comma": 0xBC, "period": 0xBE, "slash": 0xBF, "backquote": 0xC0, "semicolon": 0xBA,
+    "quote": 0xDE, "bracketleft": 0xDB, "bracketright": 0xDD, "backslash": 0xDC,
+    "nummultiply": 0x6A, "numadd": 0x6B, "numsubtract": 0x6D, "numdecimal": 0x6E, "numdivide": 0x6F,
+    "volumeup": 0xAF, "volumedown": 0xAE, "volumemute": 0xAD, "playpause": 0xB3, "nexttrack": 0xB0, "prevtrack": 0xB1,
+    "mediastop": 0xB2, "browserback": 0xA6, "browserforward": 0xA7, "browserrefresh": 0xA8,
+})
+_KEY_ALIASES = {
+    "control": "ctrl", "ctl": "ctrl", "cmd": "win", "super": "win", "meta": "win", "windows": "win", "option": "alt",
+    "return": "enter", "escape": "esc", "del": "delete", "ins": "insert", "pgup": "pageup", "pgdn": "pagedown",
+    "bksp": "backspace", "back": "backspace", "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",
+    "prtsc": "printscreen", "apps": "menu", "contextmenu": "menu", "spacebar": "space", "plus": "equals",
+    "-": "minus", "=": "equals", ",": "comma", ".": "period", "/": "slash", "`": "backquote", ";": "semicolon",
+    "'": "quote", "[": "bracketleft", "]": "bracketright", "\\": "backslash", "play": "playpause", "mute": "volumemute",
+}
+_EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0x6F, 0x90}
+_KEY_LABELS = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "win": "Win", "esc": "Esc", "pageup": "PgUp", "pagedown": "PgDn",
+               "printscreen": "PrtSc", "backspace": "Backspace", "delete": "Del", "insert": "Ins", "minus": "-", "equals": "=",
+               "comma": ",", "period": ".", "slash": "/", "backquote": "`", "semicolon": ";", "quote": "'",
+               "bracketleft": "[", "bracketright": "]", "backslash": "\\", "left": "\u2190", "right": "\u2192", "up": "\u2191", "down": "\u2193"}
+
+
+def key_name(token):
+    """Canonical key name for what the user typed ("Control", "PgDn", "=" ...), or None if it is not a known key."""
+    t = (token or "").strip().lower()
+    t = _KEY_ALIASES.get(t, t)
+    return t if t in _VK else None
+
+
+def key_label(name):
+    if name in _KEY_LABELS:
+        return _KEY_LABELS[name]
+    return name.upper() if len(name) <= 3 else name.capitalize()
+
+
+def parse_keys(text):
+    """"ctrl+shift+t alt+tab*2" -> [(["ctrl", "shift"], "t", 1), (["alt"], "tab", 2)]. Raises ValueError with a reason."""
+    chords = (text or "").lower().split()
+    if not chords:
+        raise ValueError(KEYS_USAGE)
+    if len(chords) > KEYS_MAX_CHORDS:
+        raise ValueError(f"at most {KEYS_MAX_CHORDS} shortcuts in one go")
+    out, presses = [], 0
+    for chord in chords:
+        repeat = 1
+        m = re.fullmatch(r"(.+?)\*(\d{1,3})", chord)
+        if m:
+            chord, repeat = m.group(1), int(m.group(2))
+            if not 1 <= repeat <= KEYS_MAX_REPEAT:
+                raise ValueError(f"repeat must be 1-{KEYS_MAX_REPEAT}")
+        parts = chord.split("+")
+        if chord.endswith("++"):                              # "ctrl++" = Ctrl and the +/= key
+            parts = parts[:-2] + ["equals"]
+        names = [key_name(p) for p in parts]
+        if not parts or any(n is None for n in names):
+            bad = next((p for p, n in zip(parts, names) if n is None), chord)
+            raise ValueError(f"unknown key '{bad}'. {KEYS_USAGE}")
+        mods, key = names[:-1], names[-1]
+        if any(mn not in _MODS for mn in mods) or len(set(mods)) != len(mods):
+            raise ValueError(f"'{chord}': only ctrl, shift, alt and win can be held with another key")
+        presses += repeat
+        out.append((mods, key, repeat))
+    if presses > KEYS_MAX_PRESSES:
+        raise ValueError(f"too many key presses at once (max {KEYS_MAX_PRESSES})")
+    return out
+
+
+def combo_label(mods, key, repeat=1):
+    return "+".join(key_label(n) for n in list(mods) + [key]) + (f" \u00D7{repeat}" if repeat > 1 else "")
+
+
+def _key_event(vk, up):
+    flags = (0x1 if vk in _EXTENDED else 0) | (0x2 if up else 0)          # KEYEVENTF_EXTENDEDKEY / KEYEVENTF_KEYUP
+    _user32.keybd_event(vk, _user32.MapVirtualKeyW(vk, 0) & 0xFF, flags, 0)
+
+
+def press_combo(mods, key, repeat=1):
+    """Hold the modifiers, tap the key (repeat times), release the modifiers - always, even if something goes wrong."""
+    held = []
+    try:
+        for mname in mods:
+            _key_event(_MODS[mname], False)
+            held.append(_MODS[mname])
+            time.sleep(0.012)
+        vk = _VK[key]
+        for _ in range(repeat):
+            _key_event(vk, False)
+            time.sleep(0.018)
+            _key_event(vk, True)
+            time.sleep(0.018)
+    finally:
+        for v in reversed(held):
+            _key_event(v, True)
+
+
+def act_keys(arg):
+    try:
+        chords = parse_keys(arg)
+    except ValueError as e:
+        return Result(False, str(e))
+    if not IS_WIN:
+        return Result(False, "keyboard shortcuts are only supported on Windows")
+    for i, (mods, key, repeat) in enumerate(chords):
+        if i:
+            time.sleep(0.06)
+        press_combo(mods, key, repeat)
+    return Result(True, "Pressed " + ", then ".join(combo_label(*c) for c in chords) + " in the focused window")
+
+
+# ======================================================================================
+# v0.14 (2/4) Saved extract folders managed from the phone:
+#   dest:add:<request id>|<folder>     the folder must be INSIDE the shared folder (the phone cannot see anything else)
+#   dest:remove:<request id>|<folder>  the folder must be in the saved list
+# ======================================================================================
+DEST_USAGE = "usage: dest:add:<request id>|<folder> or dest:remove:<request id>|<folder>"
+ExtractState.lock = threading.Lock()
+
+
+def act_dest(arg):
+    head, sep, path = (arg or "").partition("|")
+    parts = head.strip().split(":")
+    if not sep or len(parts) != 2 or parts[0].lower() not in ("add", "remove") or not parts[1].isalnum() or len(parts[1]) > 32:
+        return Result(False, DEST_USAGE)
+    op, req = parts[0].lower(), parts[1]
+    path = path.strip()
+
+    def fail(msg):
+        return Result(False, "Saved folders: " + msg, fs=(req, _fs_reply(req, ok=False, op="dest", err=msg)))
+
+    if not ExtractState.enabled and not CallState.from_pc:
+        return fail("changing the saved folders from the phone is switched off on the PC (setting: Extract zip files)")
+    if not path or len(path) > 600:
+        return fail("bad folder path")
+    if len(path) == 2 and path[1] == ":":
+        path += "\\"
+    if not os.path.isabs(path):
+        return fail("use a full path such as C:\\Users\\Name")
+    path = os.path.normpath(os.path.abspath(path))
+    want = os.path.normcase(path)
+    with ExtractState.lock:
+        have = next((d for d in ExtractState.dirs if os.path.normcase(os.path.abspath(d)) == want), None)
+        if op == "add":
+            if not FsState.root:
+                return fail("no folder has been shared yet (PC: Files tab > Choose folder & send)")
+            if not _fs_inside(path, FsState.root):
+                return fail("only folders inside the folder shared from the PC can be added from the phone")
+            if not os.path.isdir(path):
+                return fail("folder not found: " + path)
+            if have:
+                text = f"{path} is already a saved folder"
+            else:
+                ExtractState.dirs.append(path)
+                text = f"Added {path} to the saved extract folders"
+        else:
+            if not have:
+                return fail("that folder is not in the saved list")
+            ExtractState.dirs.remove(have)
+            text = f"Removed {have} from the saved extract folders"
+    ControlState.post("dests", None)                                  # window thread: refresh the list, save, tell the phone
+    return Result(True, text, fs=(req, _fs_reply(req, ok=True, op="dest", text=text)))
+
+
+# ======================================================================================
+# v0.14 (3/4) Local input lock: while the phone is in control, this PC's own keyboard and mouse do nothing.
+# Done with Windows low-level keyboard/mouse hooks (no admin rights needed). Windows marks every key press / mouse
+# event made by a program as "injected"; real ones from the physical keyboard and mouse are not. The hooks let injected
+# events through (the phone's commands) and swallow physical ones, so there is no gap between commands at all.
+#  - A key/button released during the lock that was pressed BEFORE it started passes, so nothing can get stuck;
+#    releases of presses that were swallowed are swallowed too (so e.g. a lone Win release cannot open the Start menu).
+#  - One secret key combination on the PC (Settings: "Unlock with") switches it off. Ctrl+Alt+Del always works too
+#    (Windows never lets a program block it), so nobody can be locked out for good.
+#  - Pressing a blocked key shows a small banner saying the PC is being controlled remotely and which key was pressed.
+#   lock:on (arm and lock now)  lock:off (disarm and unlock)  lock:idle:<seconds> (unlock after that long without a phone command)
+# ======================================================================================
+LOCK_USAGE = "usage: lock:on, lock:off or lock:idle:<10-3600 seconds>"
+LOCK_IDLE_MIN, LOCK_IDLE_MAX, LOCK_IDLE_DEFAULT = 10, 3600, 120
+UNLOCK_DEFAULT = "ctrl+alt+shift+u"
+CONTROL_COMMANDS = {"mouse", "click", "select", "copy", "paste", "enter", "keys"}      # "the phone is operating this PC"
+_NORM_VK = {0xA0: 0x10, 0xA1: 0x10, 0xA2: 0x11, 0xA3: 0x11, 0xA4: 0x12, 0xA5: 0x12, 0x5C: 0x5B}
+_VK_NAMES = {v: n for n, v in _VK.items()}
+_MOUSE_NAMES = {0x201: "left mouse button", 0x204: "right mouse button", 0x207: "middle mouse button", 0x20B: "side mouse button",
+                0x20A: "mouse wheel", 0x20E: "mouse wheel", 0x200: "mouse move", 0x203: "left mouse button", 0x206: "right mouse button"}
+
+
+def parse_unlock(text):
+    """One combination with at least one modifier, e.g. ctrl+alt+shift+u -> (frozenset of modifier VKs, key VK)."""
+    chords = parse_keys(text)
+    if len(chords) != 1 or chords[0][2] != 1:
+        raise ValueError("use one key combination, e.g. ctrl+alt+shift+u")
+    mods, key, _ = chords[0]
+    if not mods or key in _MODS:
+        raise ValueError("hold at least one of ctrl / alt / shift / win with a normal key, e.g. ctrl+alt+shift+u")
+    return frozenset(_MODS[m] for m in mods), _VK[key]
+
+
+class InputLock:
+    armed = False           # "lock while the phone is in control" is switched on
+    engaged = False         # the hooks are active right now
+    idle_s = LOCK_IDLE_DEFAULT
+    unlock = (frozenset({0x11, 0x12, 0x10}), ord("U"))
+    on_event = None         # set by the app: on_event(kind, data); called from the hook thread (only puts on a queue)
+    _guard = threading.Lock()
+    _gen = 0                # which hook thread is the current one (a quick release + engage can briefly overlap two)
+    _tid = 0
+    _procs = ()
+    _down = set()           # real keys pressed (and swallowed) while locked
+    _buttons = set()        # real mouse buttons pressed (and swallowed) while locked
+    _held_before = set()    # keys already held down when the lock started: their (auto-repeat) presses are swallowed, their release passes
+    _last_note = 0.0
+    _last_move_note = 0.0
+
+    @classmethod
+    def engage(cls):
+        if not IS_WIN:
+            return
+        with cls._guard:
+            if cls.engaged:
+                return
+            cls.engaged = True
+            cls._down = set()
+            cls._buttons = set()
+            cls._gen += 1
+            gen = cls._gen
+        threading.Thread(target=cls._run, args=(gen,), daemon=True).start()
+
+    @classmethod
+    def release(cls):
+        with cls._guard:
+            if not cls.engaged:
+                return
+            cls.engaged = False
+            tid = cls._tid
+        if tid:
+            _user32.PostThreadMessageW(tid, 0x0012, 0, 0)                 # WM_QUIT: ends the hook thread, which unhooks
+
+    @classmethod
+    def _emit(cls, kind, data=None):
+        cb = cls.on_event
+        if cb:
+            try:
+                cb(kind, data)
+            except Exception:
+                pass
+
+    @classmethod
+    def _install(cls):
+        hmod = _kernel32.GetModuleHandleW(None)
+        hooks = [_user32.SetWindowsHookExW(13, cls._procs[0], hmod, 0),      # WH_KEYBOARD_LL
+                 _user32.SetWindowsHookExW(14, cls._procs[1], hmod, 0)]      # WH_MOUSE_LL
+        return [h for h in hooks if h], all(hooks)
+
+    @classmethod
+    def _run(cls, gen):
+        msg = wintypes.MSG()
+        _user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)              # creates this thread's message queue
+        mine = lambda: cls._gen == gen
+        with cls._guard:
+            if not mine() or not cls.engaged:
+                return                                                       # released (or replaced) before it even started
+            cls._tid = _kernel32.GetCurrentThreadId()
+        cls._procs = (_HOOKPROC(cls._kb), _HOOKPROC(cls._ms))               # kept referenced while the hooks exist
+        cls._held_before = {_NORM_VK.get(v, v) for v in range(8, 255) if _user32.GetAsyncKeyState(v) & 0x8000}
+        hooks, ok = cls._install()
+        if not ok:
+            for h in hooks:
+                _user32.UnhookWindowsHookEx(h)
+            with cls._guard:
+                if mine():
+                    cls.engaged = False
+                    cls._tid = 0
+            cls._emit("error", f"Windows refused the keyboard/mouse hook (error {ctypes.get_last_error()})")
+            return
+        timer = _user32.SetTimer(None, 0, 5000, None)
+        cls._emit("engaged")
+        try:
+            while cls.engaged and mine():
+                r = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if r == 0 or r == -1:
+                    break
+                if msg.message == 0x0113:                                    # WM_TIMER: Windows silently drops a hook that was
+                    for h in hooks:                                          # ever too slow, so put fresh ones in place now and then
+                        _user32.UnhookWindowsHookEx(h)
+                    hooks, _ = cls._install()
+        finally:
+            if timer:
+                _user32.KillTimer(None, timer)
+            for h in hooks:
+                _user32.UnhookWindowsHookEx(h)
+            with cls._guard:
+                current = mine()
+                if current:
+                    cls._tid = 0
+                    cls.engaged = False
+            if current:
+                cls._emit("released")
+
+    @classmethod
+    def _note(cls, label, move=False):
+        now = time.time()
+        if move:
+            if now - cls._last_move_note < 1.5:
+                return
+            cls._last_move_note = now
+        elif now - cls._last_note < 0.15:
+            return
+        cls._last_note = now
+        cls._emit("blocked", label)
+
+    @staticmethod
+    def _kb(code, wparam, lparam):
+        cls = InputLock
+        try:
+            if code == 0:
+                k = ctypes.cast(lparam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                if not (k.flags & 0x10):                                     # LLKHF_INJECTED not set = a real key
+                    vk = _NORM_VK.get(k.vkCode, k.vkCode)
+                    if wparam in (0x100, 0x104):                             # WM_KEYDOWN / WM_SYSKEYDOWN: swallow
+                        if vk in cls._held_before:
+                            return 1                                         # auto-repeat of a key held before the lock
+                        cls._down.add(vk)
+                        mods, key = cls.unlock
+                        if vk == key and mods <= (cls._down | cls._held_before):
+                            cls.armed = False
+                            cls.engaged = False
+                            _user32.PostThreadMessageW(cls._tid, 0x0012, 0, 0)
+                            cls._emit("unlocked")
+                        else:
+                            name = _VK_NAMES.get(vk)
+                            cls._note(key_label(name) if name else f"key {vk}")
+                        return 1
+                    if vk in cls._held_before:                               # held before the lock: let the release through
+                        cls._held_before.discard(vk)
+                        return _user32.CallNextHookEx(None, code, wparam, lparam)
+                    if vk in cls._down:                                      # its press was swallowed: swallow the release too
+                        cls._down.discard(vk)
+                        return 1                                             # (released keys pressed before the lock still pass)
+        except Exception:
+            pass
+        return _user32.CallNextHookEx(None, code, wparam, lparam)
+
+    @staticmethod
+    def _ms(code, wparam, lparam):
+        try:
+            if code == 0:
+                m = ctypes.cast(lparam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                if not (m.flags & 0x01):                                     # LLMHF_INJECTED not set = the real mouse
+                    up_of = {0x202: 0x201, 0x205: 0x204, 0x208: 0x207, 0x20C: 0x20B}
+                    if wparam in up_of:                                      # a release: swallow it only if its press was swallowed
+                        if up_of[wparam] in InputLock._buttons:
+                            InputLock._buttons.discard(up_of[wparam])
+                            return 1
+                    else:
+                        if wparam in (0x201, 0x204, 0x207, 0x20B):
+                            InputLock._buttons.add(wparam)
+                        InputLock._note(_MOUSE_NAMES.get(wparam, "mouse"), move=(wparam == 0x200))
+                        return 1
+        except Exception:
+            pass
+        return _user32.CallNextHookEx(None, code, wparam, lparam)
+
+
+def act_lock(arg):
+    if not IS_WIN:
+        return Result(False, "the input lock is only supported on Windows")
+    arg = (arg or "").strip()
+    if arg == "on":
+        ControlState.post("lock", "on")
+        return Result(True, "Local keyboard and mouse: LOCKED while the phone is in control")
+    if arg == "off":
+        ControlState.post("lock", "off")
+        return Result(True, "Local keyboard and mouse: unlocked, and the lock is switched off")
+    if arg.startswith("idle:") and arg[5:].isdigit() and LOCK_IDLE_MIN <= int(arg[5:]) <= LOCK_IDLE_MAX:
+        ControlState.post("lock", arg)
+        return Result(True, f"The lock now ends {int(arg[5:])} s after the last phone command")
+    return Result(False, LOCK_USAGE)
+
+
+# ======================================================================================
+# v0.14 (4/4) Live view, files to the phone, remote cursor, phone name.
+#   stream:on[:low|med|high]  stream:off     frames go to Supabase (live_frames); stops by itself when the phone stops looking
+#   fetch:<request id>|<file>                 sends ONE file from inside the shared folder to the phone (max 50 MB)
+#   cursor:on / cursor:off                    the stylised pointer with a name tag shown while the phone is in control
+#   name:<text>                               the name shown on that tag
+# ======================================================================================
+STREAM_USAGE = "usage: stream:on, stream:on:low|med|high or stream:off"
+STREAM_PRESETS = {"low": (640, 40, 0.45), "med": (960, 55, 0.25), "high": (1280, 70, 0.12)}   # max width, JPEG quality, min seconds per frame
+STREAM_VIEWER_TIMEOUT_S = 20
+FETCH_USAGE = "usage: fetch:<request id>|<file path>"
+FETCH_MAX_BYTES = 50 * 1024 * 1024
+FETCH_CHUNK = 512 * 1024          # must stay under the 1,000,000-character limit per piece (base64) in supabase/upgrade_v014.sql
+NAME_MAX = 24
+
+
+class StreamState:
+    start = None            # set by the app: start(preset) -> text
+    stop = None             # set by the app: stop() -> text
+
+
+class FetchState:
+    enabled = True          # the "Send files to the phone" checkbox
+    start = None            # set by the app: start(req, path) -> None
+
+
+def act_stream(arg):
+    arg = (arg or "").strip()
+    if not IS_WIN:
+        return Result(False, "the live view is only supported on Windows")
+    if StreamState.start is None:
+        return Result(False, "the live view is not ready yet")
+    if arg == "off":
+        return Result(True, StreamState.stop())
+    if arg == "on" or (arg.startswith("on:") and arg[3:] in STREAM_PRESETS):
+        return Result(True, StreamState.start(arg[3:] if arg.startswith("on:") else "med"))
+    return Result(False, STREAM_USAGE)
+
+
+def act_fetch(arg):
+    req, sep, path = (arg or "").partition("|")
+    req, path = req.strip(), path.strip()
+    if not sep or not req.isalnum() or len(req) > 32:
+        return Result(False, FETCH_USAGE)
+
+    def fail(msg):
+        return Result(False, "Send to phone failed: " + msg, fs=(req, _fs_reply(req, ok=False, op="fetch", err=msg)))
+
+    if not FetchState.enabled and not CallState.from_pc:
+        return fail("sending files to the phone is switched off on the PC (see the settings)")
+    if not FsState.root:
+        return fail("no folder has been shared yet (PC: Files tab > Choose folder & send)")
+    if not path or len(path) > 600 or not os.path.isabs(path):
+        return fail("bad file path")
+    path = os.path.abspath(path)
+    if not _fs_inside(path, FsState.root):
+        return fail("that file is outside the folder shared from the PC")
+    if not os.path.isfile(path):
+        return fail("file not found: " + path)
+    size = os.path.getsize(path)
+    if size > FETCH_MAX_BYTES:
+        return fail(f"the file is {fmt_size(size)}; the limit is {fmt_size(FETCH_MAX_BYTES)}")
+    if FetchState.start is None:
+        return fail("not ready yet")
+    FetchState.start(req, path)
+    name = os.path.basename(path)
+    return Result(True, f"Sending {name} ({fmt_size(size)}) to the phone...",
+                  fs=(req, _fs_reply(req, ok=True, op="fetch", name=name, size=size)))
+
+
+def act_cursor(arg):
+    arg = (arg or "").strip()
+    if arg not in ("on", "off"):
+        return Result(False, "usage: cursor:on or cursor:off")
+    ControlState.post("cursor", arg)
+    return Result(True, "Remote cursor " + ("ON (shown while the phone is in control)" if arg == "on" else "OFF"))
+
+
+def clean_name(text):
+    return re.sub(r"[\x00-\x1f\x7f]", "", text or "").strip()[:NAME_MAX]
+
+
+def act_name(arg):
+    name = clean_name(arg)
+    ControlState.post("name", name)
+    return Result(True, f"The remote cursor now shows the name \"{name}\"" if name else "The remote cursor shows no name")
+
+
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
 ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "click": act_click, "display": act_display,
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
-           "overlay": act_overlay, "awake": act_awake, "zip": act_zip}
+           "overlay": act_overlay, "awake": act_awake, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
+           "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name}
+EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name")       # argument kept EXACTLY as sent (text, paths, a name)
 
 
 def parse_command(text):
@@ -1093,7 +1792,7 @@ def parse_command(text):
     name = head.strip().lower()
     if name not in ACTIONS:
         return None
-    if name in ("paste", "fs", "extract"):
+    if name in EXACT_ARG:
         return (name, rest) if sep else None               # pasted text and folder paths are kept EXACTLY as sent (case, spaces, newlines)
     return name, rest.strip().lower()
 
@@ -1108,6 +1807,109 @@ def execute(text):
         return ACTIONS[name](arg)
     except Exception as e:   # never let an action crash the app
         return Result(False, f"{name} failed: {e}")
+
+
+# ---- start with Windows (like Discord): one value under HKCU\...\Run, no admin rights, removed when switched off ----
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "PCRemoteMVP"
+
+
+def autostart_command():
+    """What Windows should run at sign-in: this exe (or pythonw + this script) with --minimized."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --minimized'
+    exe = sys.executable
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.isfile(pyw):
+        exe = pyw                                            # no console window
+    return f'"{exe}" "{os.path.abspath(__file__)}" --minimized'
+
+
+def autostart_get():
+    if not IS_WIN:
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, RUN_NAME)[0]
+    except OSError:
+        return None
+
+
+def autostart_set(on):
+    """Returns None on success, or the reason it failed."""
+    if not IS_WIN:
+        return "only supported on Windows"
+    import winreg
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+        return None
+    except OSError as e:
+        return str(e)
+
+
+class SystemCursor:
+    """Hides the normal Windows pointer while the remote cursor is drawn in its place, and puts it back afterwards.
+
+    Windows' own "reload the pointer scheme" call restores it. A small flag file remembers that it was hidden, so if the
+    app ever crashes in between, the next start puts the pointer back straight away (signing out also restores it).
+    """
+    FLAG = os.path.join(CFG_DIR, "pointer_hidden.flag")
+    IDS = (32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651)
+    hidden = False
+
+    @classmethod
+    def hide(cls):
+        if cls.hidden or not IS_WIN:
+            return
+        try:
+            os.makedirs(CFG_DIR, exist_ok=True)
+            open(cls.FLAG, "w").close()
+        except OSError:
+            pass
+        and_mask = (ctypes.c_ubyte * 128)(*([0xFF] * 128))       # fully transparent 32x32 pointer
+        xor_mask = (ctypes.c_ubyte * 128)()
+        for ocr in cls.IDS:
+            h = _user32.CreateCursor(None, 0, 0, 32, 32, and_mask, xor_mask)
+            if h:
+                _user32.SetSystemCursor(h, ocr)                  # Windows takes ownership of h
+        cls.hidden = True
+
+    @classmethod
+    def restore(cls, force=False):
+        if not IS_WIN or not (cls.hidden or force):
+            return
+        _user32.SystemParametersInfoW(0x0057, 0, None, 0)        # SPI_SETCURSORS: reload the user's pointer scheme
+        cls.hidden = False
+        try:
+            os.remove(cls.FLAG)
+        except OSError:
+            pass
+
+    @classmethod
+    def restore_after_crash(cls):
+        if os.path.exists(cls.FLAG):
+            cls.restore(force=True)
+
+
+_INSTANCE_MUTEX = None
+
+
+def single_instance():
+    """True if no other copy of the app runs (two copies would both run every phone command)."""
+    global _INSTANCE_MUTEX
+    if not IS_WIN:
+        return True
+    ctypes.set_last_error(0)
+    _INSTANCE_MUTEX = _kernel32.CreateMutexW(None, False, "Local\\PCRemoteMVP.single-instance")
+    return ctypes.get_last_error() != 183                        # ERROR_ALREADY_EXISTS
 
 
 def log_label(text):
@@ -1149,7 +1951,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"PC Remote MVP v{APP_VERSION} (build {BUILD})")
-        self.geometry("860x860")
+        self.geometry("900x940")
         self.minsize(720, 560)
         self.cfg = load_cfg()
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
@@ -1181,6 +1983,35 @@ class App(tk.Tk):
         self.zip_rows, self.zip_seen, self.zip_progress, self.zip_active = [], None, {}, set()
         self.zip_q = queue.Queue()
         self.zip_busy, self.zip_err_shown, self.tick_n = False, False, 0
+        # v0.14: files to the phone, live view, local input lock, remote cursor, start with Windows
+        SystemCursor.restore_after_crash()                          # the pointer was left hidden by a crash: put it back first
+        FetchState.enabled = bool(self.cfg.get("allow_fetch", True))
+        FetchState.start = self.fetch_request
+        StreamState.start, StreamState.stop = self.stream_start, self.stream_stop
+        self.stream_thread = self.stream_stop_evt = None
+        self.stream_preset, self.stream_frames, self.stream_started = "med", 0, 0.0
+        self.send_q = queue.Queue()
+        InputLock.armed = bool(self.cfg.get("lock_armed", False))
+        try:
+            InputLock.idle_s = max(LOCK_IDLE_MIN, min(LOCK_IDLE_MAX, int(self.cfg.get("lock_idle", LOCK_IDLE_DEFAULT))))
+        except (TypeError, ValueError):
+            InputLock.idle_s = LOCK_IDLE_DEFAULT
+        self.unlock_text = str(self.cfg.get("unlock_keys") or UNLOCK_DEFAULT)
+        try:
+            InputLock.unlock = parse_unlock(self.unlock_text)
+        except ValueError:
+            self.unlock_text = UNLOCK_DEFAULT
+            InputLock.unlock = parse_unlock(UNLOCK_DEFAULT)
+        InputLock.on_event = lambda kind, data: self.events.put(("lock", None, (kind, data)))
+        self.last_control, self.last_control_label = 0.0, ""       # last phone command that operated the PC (mouse, keys...)
+        self.cursor_on = bool(self.cfg.get("cursor_on", True))
+        self.cursor_hide_pointer = bool(self.cfg.get("cursor_hide", True))
+        self.remote_name = clean_name(self.cfg.get("remote_name", ""))
+        self.cursor_win = self.cursor_canvas = self.cursor_hwnd = None
+        self.cursor_shown, self.cursor_label_drawn, self.cursor_top_at = False, None, 0.0
+        self.banner_win = self.banner_hwnd = self.banner_text = None
+        self.banner_job2 = None
+        self.lock_unlocked_by_keys = False
         self.fs_path_of, self.fs_iid_of, self.fs_files = {}, {}, {}   # Files tab bookkeeping: iid->path, path->iid, path->file list
         self.force_share = False                                    # set by the "Send clipboard now" button
         self.events = queue.Queue()
@@ -1196,6 +2027,7 @@ class App(tk.Tk):
         threading.Thread(target=self._action_loop, daemon=True).start()
         threading.Thread(target=self._clipboard_loop, daemon=True).start()
         threading.Thread(target=self._zip_loop, daemon=True).start()
+        threading.Thread(target=self._send_loop, daemon=True).start()
 
         self.apply_theme()
         self.logo = None
@@ -1266,7 +2098,9 @@ class App(tk.Tk):
         self.tool_button(c2, "Double-click", "Double-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("double"))
 
         # ---- card 3: keyboard shortcuts + sharing copied text with the phone ----
-        c3 = self.card("Keyboard and clipboard")
+        c3card = self.card("Keyboard and clipboard")
+        c3 = ttk.Frame(c3card, style="Card.TFrame")
+        c3.pack(fill="x", pady=(0, 6))
         self.tool_button(c3, "\u23CE  Enter", "Press Enter in the window you click into, after a 3 second delay",
                          lambda: self.delayed_action("enter", "Enter", "click into the window first"))
         self.tool_button(c3, "Select all", "Ctrl+A in the window you click into, after a 3 second delay",
@@ -1281,6 +2115,67 @@ class App(tk.Tk):
         Tooltip(share_cb, "Text you copy on this PC is sent to the phone (not text from password managers)")
         self.tool_button(c3, "Send clipboard now", "Send the text that is on this PC's clipboard to the phone right now (also a quick test)",
                          self.share_clipboard_now)
+        c3b = ttk.Frame(c3card, style="Card.TFrame")
+        c3b.pack(fill="x")
+        ttk.Label(c3b, text="Shortcut", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.keys_var = tk.StringVar(value=str(self.cfg.get("last_keys", "ctrl+shift+t")))
+        keys_entry = ttk.Entry(c3b, textvariable=self.keys_var, width=22)
+        keys_entry.pack(side="left", padx=(0, 6))
+        keys_entry.bind("<Return>", lambda _e: self.press_shortcut())
+        Tooltip(keys_entry, "e.g. ctrl+z, ctrl+shift+t, alt+tab, win+d, f5, ctrl+k ctrl+c (one after the other), down*5")
+        self.tool_button(c3b, "Press", "Press this shortcut in the window you click into, after a 3 second delay", self.press_shortcut)
+        ttk.Label(c3b, text="The phone can send any shortcut too (keys:...)", style="CardMuted.TLabel").pack(side="left", padx=(10, 0))
+
+        # ---- card: remote control (lock this PC's own keyboard/mouse, remote cursor, live view) ----
+        c5 = self.card("Remote control")
+        r5a = ttk.Frame(c5, style="Card.TFrame")
+        r5a.pack(fill="x", pady=(0, 6))
+        self.lock_var = tk.BooleanVar(value=InputLock.armed)
+        lock_cb = ttk.Checkbutton(r5a, text="Lock this PC's keyboard and mouse while the phone is controlling it; unlock after",
+                                  variable=self.lock_var, command=self.on_lock_toggle, style="Card.TCheckbutton")
+        lock_cb.pack(side="left")
+        Tooltip(lock_cb, "Only the phone's commands work while locked. Ctrl+Alt+Del always works, and so does the unlock keys below.")
+        self.lock_idle_var = tk.StringVar(value=str(InputLock.idle_s))
+        lspin = ttk.Spinbox(r5a, from_=LOCK_IDLE_MIN, to=LOCK_IDLE_MAX, increment=10, width=5, textvariable=self.lock_idle_var,
+                            command=self.on_lock_idle_change)
+        lspin.pack(side="left", padx=6)
+        lspin.bind("<Return>", self.on_lock_idle_change)
+        lspin.bind("<FocusOut>", self.on_lock_idle_change)
+        ttk.Label(r5a, text="s without phone commands", style="Card.TLabel").pack(side="left")
+        self.lock_state_lbl = ttk.Label(r5a, text="", style="Ind.TLabel")
+        self.lock_state_lbl.configure(background=PAL["card"])
+        self.lock_state_lbl.pack(side="right")
+        r5b = ttk.Frame(c5, style="Card.TFrame")
+        r5b.pack(fill="x", pady=(0, 6))
+        ttk.Label(r5b, text="Unlock on this PC with", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.unlock_var = tk.StringVar(value=self.unlock_text)
+        un_entry = ttk.Entry(r5b, textvariable=self.unlock_var, width=20, show="\u2022")
+        un_entry.pack(side="left")
+        un_entry.bind("<Return>", self.on_unlock_change)
+        un_entry.bind("<FocusOut>", self.on_unlock_change)
+        Tooltip(un_entry, "Keep this secret: whoever presses it at the PC gets control back. Example: ctrl+alt+shift+u")
+        self.unlock_show = False
+
+        def toggle_show():
+            self.unlock_show = not self.unlock_show
+            un_entry.config(show="" if self.unlock_show else "\u2022")
+        ttk.Button(r5b, text="Show", width=6, command=toggle_show).pack(side="left", padx=(4, 0))
+        ttk.Separator(r5b, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
+        self.live_lbl = ttk.Label(r5b, text="Live view: off", style="CardMuted.TLabel")
+        self.live_lbl.pack(side="left")
+        Tooltip(self.live_lbl, "Started from the phone (Live switch on the Remote screen); stops by itself when the phone stops watching")
+        r5c = ttk.Frame(c5, style="Card.TFrame")
+        r5c.pack(fill="x")
+        self.cursor_var = tk.BooleanVar(value=self.cursor_on)
+        cur_cb = ttk.Checkbutton(r5c, text="Show a remote cursor with a name tag while the phone is in control", variable=self.cursor_var,
+                                 command=self.on_cursor_toggle, style="Card.TCheckbutton")
+        cur_cb.pack(side="left", padx=(0, 14))
+        Tooltip(cur_cb, "A blue pointer with a tag showing the phone's name and the last command. It also shows in screenshots and the live view.")
+        self.cursor_hide_var = tk.BooleanVar(value=self.cursor_hide_pointer)
+        ch_cb = ttk.Checkbutton(r5c, text="Hide the normal pointer meanwhile", variable=self.cursor_hide_var,
+                                command=self.on_cursor_toggle, style="Card.TCheckbutton")
+        ch_cb.pack(side="left")
+        Tooltip(ch_cb, "The normal Windows pointer is put back as soon as the remote cursor goes away (and if the app ever crashes, at its next start)")
 
         # ---- card 4: idle overlay wallpaper + keep the PC awake ----
         c4 = self.card("Idle overlay and sleep")
@@ -1337,7 +2232,7 @@ class App(tk.Tk):
         ttk.Label(self.settings, text="What the phone may do", style="CardHead.TLabel").grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 4))
         self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
         ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting, style="Card.TCheckbutton",
-                        text="Run commands (screenshot, volume, mouse, click, enter, select all, copy, paste, overlay, keep-awake, display info)").grid(
+                        text="Run commands (screenshot, live view, volume, mouse, click, keys, select all, copy, paste, overlay, keep-awake, input lock, cursor, display info)").grid(
             row=7, column=0, columnspan=2, sticky="w", pady=1)
         self.fs_var = tk.BooleanVar(value=FsState.enabled)
         ttk.Checkbutton(self.settings, variable=self.fs_var, command=self.save_fs_setting, style="Card.TCheckbutton",
@@ -1351,6 +2246,17 @@ class App(tk.Tk):
         ttk.Checkbutton(self.settings, variable=self.zip_var, command=self.save_zip_setting, style="Card.TCheckbutton",
                         text="Download zip files uploaded from the phone (saved in the zip folder only; never opened or extracted)").grid(
             row=10, column=0, columnspan=2, sticky="w", pady=1)
+        self.fetch_var = tk.BooleanVar(value=FetchState.enabled)
+        ttk.Checkbutton(self.settings, variable=self.fetch_var, command=self.save_fetch_setting, style="Card.TCheckbutton",
+                        text=f"Send files to the phone when it asks (only from the shared folder, up to {fmt_size(FETCH_MAX_BYTES)})").grid(
+            row=11, column=0, columnspan=2, sticky="w", pady=1)
+        ttk.Separator(self.settings, orient="horizontal").grid(row=12, column=0, columnspan=2, sticky="ew", pady=4)
+        ttk.Label(self.settings, text="This PC", style="CardHead.TLabel").grid(row=13, column=0, columnspan=2, sticky="w", pady=(2, 4))
+        first_run = "autostart" not in self.cfg
+        self.autostart_var = tk.BooleanVar(value=bool(self.cfg.get("autostart", True)))
+        ttk.Checkbutton(self.settings, variable=self.autostart_var, command=self.save_autostart_setting, style="Card.TCheckbutton",
+                        text="Start PC Remote when Windows starts (opens minimized, like Discord)").grid(
+            row=14, column=0, columnspan=2, sticky="w", pady=1)
 
         # ---- tabs: Log | Files ----
         self.notebook = ttk.Notebook(self)
@@ -1394,6 +2300,27 @@ class App(tk.Tk):
         if self.overlay_on:
             self.log(f"Idle overlay: ON (after {self.overlay_delay} s without activity)\n", "dim")
         self.after(1000, self.housekeeping)
+        # start with Windows: keep the registry entry pointing at THIS copy (the exe may have been moved or updated)
+        if IS_WIN:
+            if self.autostart_var.get():
+                if autostart_get() != autostart_command():
+                    err = autostart_set(True)
+                    self.log(f"Start with Windows: {'could not be set up (' + err + ')' if err else 'ON'}"
+                             + (" - untick it in Settings if you don't want it" if first_run and not err else "") + "\n", "err" if err else "dim")
+                self.cfg["autostart"] = True
+                if first_run and self.cfg.get("url"):
+                    save_cfg(self.cfg)
+            elif autostart_get():
+                autostart_set(False)
+        if InputLock.armed:
+            self.log("Local input lock: armed (this PC's keyboard and mouse lock while the phone is in control)\n", "dim")
+        self.update_lock_label()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        atexit.register(SystemCursor.restore)
+        self.after(300, self.create_overlays)
+        self.after(500, self.cursor_tick)
+        if "--minimized" in sys.argv:
+            self.after(200, self.iconify)                       # started by Windows at sign-in: stay out of the way
 
     # ---- small GUI helpers ----
     def apply_theme(self):
@@ -1968,6 +2895,14 @@ class App(tk.Tk):
     def housekeeping(self):
         """Every 250 ms: overlay idle check, and the status report to the phone every few seconds."""
         try:
+            now = time.time()
+            if self.stream_thread is not None and self.stream_thread.is_alive():
+                self.last_remote = now                       # nobody wants to watch the wallpaper live: keep it away while streaming
+            if InputLock.engaged and now - self.last_control > InputLock.idle_s:
+                InputLock.release()                          # the phone has gone quiet: give the PC back
+            if int(now * 4) % 4 == 0:
+                self.update_live_label()
+                self.update_lock_label()
             self.overlay_step()
             if self.hb_force or time.time() >= self.hb_next:
                 self.heartbeat()
@@ -2015,13 +2950,473 @@ class App(tk.Tk):
                 self.set_awake(on=(val == "on"))
             elif val in ("screen:on", "screen:off"):
                 self.set_awake(screen=(val == "screen:on"))
+        elif name == "dests":                                   # the phone added / removed a saved extract folder
+            self.dest_list.delete(0, "end")
+            for d in ExtractState.dirs:
+                self.dest_list.insert("end", d)
+            self.dest_saved()
+        elif name == "lock":
+            if val == "on":
+                self.set_lock_armed(True, note=False)
+                self.last_control = time.time()
+                InputLock.engage()
+            elif val == "off":
+                self.set_lock_armed(False, note=False)
+            elif val.startswith("idle:"):
+                self.set_lock_idle(int(val[5:]))
+        elif name == "cursor":
+            self.cursor_on = val == "on"
+            self.cursor_var.set(self.cursor_on)
+            self.on_cursor_toggle()
+        elif name == "name":
+            self.remote_name = val
+            self.cfg["remote_name"] = val
+            save_cfg(self.cfg)
+            self.hb_force = True
+
+    # ---- v0.14: what the phone is doing right now (drives the input lock and the remote cursor) ----
+    def remote_control_activity(self, text):
+        """A phone command that operates the PC (mouse, click, keys, paste...) is about to run."""
+        cmd = parse_command(text)
+        if not cmd:
+            return
+        name, arg = cmd
+        labels = {"mouse": "moving", "click": "click" if not arg else f"{arg} click", "select": "select all", "copy": "copy",
+                  "paste": "paste", "enter": "Enter"}
+        if name == "keys":
+            try:
+                label = ", ".join(combo_label(*c) for c in parse_keys(arg))
+            except ValueError:
+                label = "keys"
+        else:
+            label = labels.get(name, name)
+        self.last_control, self.last_control_label = time.time(), label
+        if InputLock.armed and not InputLock.engaged:
+            InputLock.engage()
+
+    def remote_active(self):
+        """True while the phone is in control: a recent operating command, the live view, or the lock."""
+        return (time.time() - self.last_control < 45 or (self.stream_thread is not None and self.stream_thread.is_alive())
+                or InputLock.engaged)
+
+    # ---- local input lock ----
+    def set_lock_armed(self, on, note=True):
+        InputLock.armed = bool(on)
+        self.cfg["lock_armed"] = InputLock.armed
+        save_cfg(self.cfg)
+        self.lock_var.set(InputLock.armed)
+        if not InputLock.armed:
+            InputLock.release()
+        elif time.time() - self.last_control < InputLock.idle_s and self.last_control:
+            InputLock.engage()                                  # the phone is in control right now: lock straight away
+        if note:
+            self.log(f"[{datetime.now():%H:%M:%S}] Local input lock: {'armed' if InputLock.armed else 'OFF'}"
+                     + (f" (locks while the phone is in control, ends {InputLock.idle_s} s after its last command; unlock here with your unlock keys)"
+                        if InputLock.armed else "") + "\n", "dim")
+        self.update_lock_label()
+        self.hb_force = True
+
+    def on_lock_toggle(self):
+        self.set_lock_armed(bool(self.lock_var.get()))
+
+    def set_lock_idle(self, n, note=True):
+        InputLock.idle_s = max(LOCK_IDLE_MIN, min(LOCK_IDLE_MAX, int(n)))
+        self.cfg["lock_idle"] = InputLock.idle_s
+        save_cfg(self.cfg)
+        self.lock_idle_var.set(str(InputLock.idle_s))
+        if note:
+            self.log(f"[{datetime.now():%H:%M:%S}] The input lock ends {InputLock.idle_s} s after the last phone command\n", "dim")
+        self.hb_force = True
+
+    def on_lock_idle_change(self, _e=None):
+        try:
+            n = int(float(self.lock_idle_var.get()))
+        except ValueError:
+            n = InputLock.idle_s
+        if n != InputLock.idle_s or str(n) != self.lock_idle_var.get().strip():
+            self.set_lock_idle(n)
+
+    def on_unlock_change(self, _e=None):
+        text = " ".join(self.unlock_var.get().lower().split())
+        if text == self.unlock_text:
+            return
+        try:
+            combo = parse_unlock(text)
+        except ValueError as e:
+            messagebox.showerror("PC Remote", f"Unlock keys not changed: {e}")
+            self.unlock_var.set(self.unlock_text)
+            return
+        InputLock.unlock = combo
+        self.unlock_text = text
+        self.cfg["unlock_keys"] = text
+        save_cfg(self.cfg)
+        self.log(f"[{datetime.now():%H:%M:%S}] Unlock keys changed\n", "dim")
+
+    def update_lock_label(self):
+        if InputLock.engaged:
+            self.lock_state_lbl.config(text="\U0001F512 LOCKED now", foreground=PAL["err"])
+        elif InputLock.armed:
+            self.lock_state_lbl.config(text="Armed", foreground=PAL["warn"])
+        else:
+            self.lock_state_lbl.config(text="Off", foreground=PAL["muted"])
+
+    def on_lock_event(self, kind, data):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        if kind == "engaged":
+            self.log(f"[{stamp}] \U0001F512 Local keyboard and mouse LOCKED - the phone is in control\n", "warn")
+        elif kind == "released":
+            if not self.lock_unlocked_by_keys:
+                self.log(f"[{stamp}] \U0001F513 Local keyboard and mouse unlocked\n", "dim")
+            self.lock_unlocked_by_keys = False
+        elif kind == "unlocked":
+            self.lock_unlocked_by_keys = True
+            self.set_lock_armed(False, note=False)
+            self.log(f"[{stamp}] \U0001F513 Unlocked with the unlock keys on this PC - the lock is now switched OFF (tick it again to re-arm)\n", "ok")
+            self.show_lock_banner("\U0001F513  Unlocked - this PC is yours again", ok=True)
+        elif kind == "blocked":
+            self.show_lock_banner(f"\U0001F512  This PC is being controlled from a phone - its keyboard and mouse are locked.   You pressed: {data}")
+        elif kind == "error":
+            self.log(f"[{stamp}] ✖ Input lock could not start: {data}\n", "err")
+            self.set_lock_armed(False, note=False)
+        self.update_lock_label()
+        self.hb_force = True
+
+    def show_lock_banner(self, text, ok=False):
+        """A slim bar at the bottom of the screen. Created once and then only made visible / invisible (alpha), so showing
+        it never takes the keyboard focus away from the window the phone is typing into."""
+        if not IS_WIN:
+            return
+        try:
+            if self.banner_win is None:
+                return
+            self.banner_text.config(text=text, fg="#86EFAC" if ok else "#F9FAFB")
+            self.banner_win.update_idletasks()
+            w, h = self.banner_win.winfo_reqwidth(), self.banner_win.winfo_reqheight()
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            _user32.SetWindowPos(self.banner_hwnd, wintypes.HWND(-1), (sw - w) // 2, sh - h - 70, w, h, 0x0010 | 0x0040)   # TOPMOST, NOACTIVATE|SHOWWINDOW
+            self.banner_win.attributes("-alpha", 0.94)
+            if self.banner_job2 is not None:
+                self.after_cancel(self.banner_job2)
+            self.banner_job2 = self.after(2600, self.hide_lock_banner)
+        except tk.TclError:
+            pass
+
+    def _banner_create(self):
+        win = tk.Toplevel(self)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.attributes("-alpha", 0.0)
+        win.configure(background="#111827")
+        self.banner_text = tk.Label(win, text=" ", bg="#111827", fg="#F9FAFB", font=(UI_FONT, 12, "bold"), padx=22, pady=12)
+        self.banner_text.pack()
+        win.update_idletasks()
+        self.banner_hwnd = _user32.GetParent(win.winfo_id()) or win.winfo_id()
+        ex = _user32.GetWindowLongW(self.banner_hwnd, -20)
+        _user32.SetWindowLongW(self.banner_hwnd, -20, ex | 0x00000080 | 0x08000000 | 0x00000020)   # TOOLWINDOW | NOACTIVATE | TRANSPARENT
+        self.banner_win = win
+
+    def create_overlays(self):
+        """The lock banner and the remote cursor are made ONCE, while this app is starting (and has the focus anyway).
+        Afterwards they are only made visible / invisible, so they can never take the keyboard focus away from the window
+        the phone is typing into in the middle of a session."""
+        if not IS_WIN:
+            return
+        try:
+            if self.banner_win is None:
+                self._banner_create()
+            if self.cursor_win is None:
+                self._cursor_create()
+        except tk.TclError as e:
+            self.log(f"[{datetime.now():%H:%M:%S}] Could not prepare the lock banner / remote cursor: {e}\n", "warn")
+
+    def hide_lock_banner(self):
+        self.banner_job2 = None
+        if self.banner_win is not None:
+            try:
+                self.banner_win.attributes("-alpha", 0.0)
+            except tk.TclError:
+                pass
+
+    # ---- remote cursor: a stylised pointer + name tag that follows the mouse while the phone is in control ----
+    CURSOR_KEY = "#FF00FE"            # this colour is see-through in the cursor window
+
+    def on_cursor_toggle(self):
+        self.cursor_on = bool(self.cursor_var.get())
+        self.cursor_hide_pointer = bool(self.cursor_hide_var.get())
+        self.cfg["cursor_on"], self.cfg["cursor_hide"] = self.cursor_on, self.cursor_hide_pointer
+        save_cfg(self.cfg)
+        if self.cursor_shown and not self.cursor_hide_pointer:
+            SystemCursor.restore()
+        elif self.cursor_shown and self.cursor_hide_pointer:
+            SystemCursor.hide()
+        self.hb_force = True
+
+    def cursor_label(self):
+        who = self.remote_name or "Phone"
+        live = self.stream_thread is not None and self.stream_thread.is_alive()
+        what = self.last_control_label if time.time() - self.last_control < 45 else ("live view" if live else "")
+        if InputLock.engaged:
+            what = (what + "  \U0001F512") if what else "\U0001F512 locked"
+        return f"{who}  ·  {what}" if what else who
+
+    def _cursor_create(self):
+        """Made once, then only moved and shown/hidden with its alpha (never re-shown), so it never takes the focus."""
+        K = self.CURSOR_KEY
+        win = tk.Toplevel(self)
+        win.overrideredirect(True)
+        win.configure(background=K)
+        win.attributes("-topmost", True)
+        win.attributes("-transparentcolor", K)
+        win.attributes("-alpha", 0.0)
+        win.geometry("360x52+0+0")
+        canvas = tk.Canvas(win, width=360, height=52, background=K, highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
+        win.update_idletasks()
+        hwnd = _user32.GetParent(win.winfo_id()) or win.winfo_id()
+        ex = _user32.GetWindowLongW(hwnd, -20)
+        _user32.SetWindowLongW(hwnd, -20, ex | 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000)   # LAYERED | TRANSPARENT (click-through) | TOOLWINDOW | NOACTIVATE
+        self.cursor_win, self.cursor_canvas, self.cursor_hwnd = win, canvas, hwnd
+
+    def _cursor_draw(self, label):
+        c = self.cursor_canvas
+        c.delete("all")
+        arrow = [(0, 0), (0, 23), (6, 17.5), (10, 27), (14.5, 25), (10.5, 16), (18, 16)]      # tip at (0, 0) = the mouse position
+        ox, oy = 3, 3
+        c.create_polygon([(x + ox + 2, y + oy + 2) for x, y in arrow], fill="#0B1220", outline="")             # soft shadow
+        c.create_polygon([(x + ox, y + oy) for x, y in arrow], fill=PAL["accent"], outline="#FFFFFF", width=2)
+        font = (UI_FONT, 9, "bold")
+        tw = tkfont.Font(font=font).measure(label)
+        x0, y0, h = 26, 22, 24
+        x1, r = x0 + tw + 26, h // 2
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y0 + h - r, x1, y0 + h, x1 - r, y0 + h,
+               x0 + r, y0 + h, x0, y0 + h, x0, y0 + h - r, x0, y0 + r, x0, y0]
+        c.create_polygon(pts, smooth=True, fill="#111827", outline=PAL["accent"], width=1)
+        c.create_oval(x0 + 8, y0 + 9, x0 + 14, y0 + 15, fill="#22C55E" if not InputLock.engaged else "#F59E0B", outline="")
+        c.create_text(x0 + 19, y0 + h // 2, text=label, anchor="w", fill="#F9FAFB", font=font)
+        self.cursor_label_drawn = label
+
+    def cursor_tick(self):
+        """Every 30 ms while shown (250 ms otherwise): follow the mouse, keep the tag up to date, show / hide."""
+        busy = False
+        try:
+            want = IS_WIN and self.cursor_on and self.remote_active() and self.overlay_win is None
+            if self.cursor_win is not None:
+                if want:
+                    label = self.cursor_label()
+                    if label != self.cursor_label_drawn:
+                        self._cursor_draw(label)
+                    pt = wintypes.POINT()
+                    _user32.GetCursorPos(ctypes.byref(pt))          # this (window) thread uses the same scaled coordinates as Tk
+                    now = time.time()
+                    flags = 0x0001 | 0x0010                          # SWP_NOSIZE | SWP_NOACTIVATE
+                    if now - self.cursor_top_at < 1.0:
+                        flags |= 0x0004                              # SWP_NOZORDER (re-assert "on top" once a second only)
+                    else:
+                        self.cursor_top_at = now
+                    _user32.SetWindowPos(self.cursor_hwnd, wintypes.HWND(-1), pt.x - 3, pt.y - 3, 0, 0, flags)
+                    if not self.cursor_shown:
+                        self.cursor_win.attributes("-alpha", 1.0)
+                        self.cursor_shown = True
+                        if self.cursor_hide_pointer:
+                            SystemCursor.hide()
+                    busy = True
+                elif self.cursor_shown:
+                    self.cursor_win.attributes("-alpha", 0.0)
+                    self.cursor_shown = False
+                    SystemCursor.restore()
+        except Exception as e:                                       # never let this loop die
+            if not getattr(self, "cursor_err_shown", False):
+                self.cursor_err_shown = True
+                self.log(f"[{datetime.now():%H:%M:%S}] Remote cursor problem: {e}\n", "err")
+        self.after(30 if busy else 250, self.cursor_tick)
+
+    # ---- live view (stream:on / stream:off from the phone) ----
+    def stream_start(self, preset):
+        """Called from the action worker. Starts the capture thread, or changes the quality of the running one."""
+        self.stream_preset = preset if preset in STREAM_PRESETS else "med"
+        if self.stream_thread is not None and self.stream_thread.is_alive():
+            return f"Live view quality set to {self.stream_preset}"
+        if not self.pairing_string():
+            return "not paired with a phone"
+        evt = threading.Event()
+        self.stream_stop_evt = evt
+        self.stream_frames, self.stream_started = 0, time.time()
+        self.stream_thread = threading.Thread(target=self._stream_loop, args=(evt,), daemon=True)
+        self.stream_thread.start()
+        self.events.put(("stream", self.cfg.get("room"), ("start", self.stream_preset)))
+        return f"Live view started ({self.stream_preset} quality) - it stops when the phone stops watching"
+
+    def stream_stop(self):
+        evt = self.stream_stop_evt
+        if evt is None or self.stream_thread is None or not self.stream_thread.is_alive():
+            return "Live view was not running"
+        evt.set()
+        return "Live view stopped"
+
+    def _stream_loop(self, stop):
+        url, key, room = self.cfg.get("url"), self.cfg.get("key"), self.cfg.get("room")
+        seq = int(time.time() * 1000)
+        last_digest, last_sent, err_shown, reason = None, 0.0, False, "stopped from the phone"
+        while not stop.is_set():
+            max_w, quality, gap = STREAM_PRESETS.get(self.stream_preset, STREAM_PRESETS["med"])
+            t0 = time.time()
+            try:
+                sw, sh, img = capture_frame(max_w, quality)
+                digest = hashlib.sha1(img).digest()
+                if digest != last_digest or t0 - last_sent > 4.0:     # unchanged screen: only a keep-alive frame every 4 s
+                    seq = max(seq + 1, int(time.time() * 1000))
+                    age = rpc(url, key, "put_frame", {"p_room": room, "p_seq": seq, "p_screen_w": sw, "p_screen_h": sh,
+                                                      "p_image_b64": base64.b64encode(img).decode("ascii")}, timeout=20)
+                    last_digest, last_sent = digest, t0
+                    self.stream_frames += 1
+                    err_shown = False
+                    if age is not None and float(age) > STREAM_VIEWER_TIMEOUT_S and t0 - self.stream_started > STREAM_VIEWER_TIMEOUT_S:
+                        reason = "the phone stopped watching"
+                        break
+            except Exception as e:
+                if not err_shown:
+                    err_shown = True
+                    hint = " - run supabase/upgrade_v014.sql in Supabase" if "404" in str(e) else ""
+                    self.events.put(("stream", room, ("error", f"{str(e)[:120]}{hint}")))
+                if "404" in str(e):
+                    reason = "the database needs supabase/upgrade_v014.sql"
+                    break
+                stop.wait(2.0)
+                continue
+            stop.wait(max(0.0, gap - (time.time() - t0)))
+        self.events.put(("stream", room, ("end", reason)))
+
+    def on_stream_event(self, kind, data):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        if kind == "start":
+            self.log(f"[{stamp}] \U0001F3A5 Live view started ({data} quality)\n", "ok")
+            self.overlay_remote_activity()
+        elif kind == "error":
+            self.log(f"[{stamp}] ⚠ Live view: could not send a frame ({data})\n", "warn")
+        elif kind == "end":
+            self.log(f"[{stamp}] \U0001F3A5 Live view stopped: {data} ({self.stream_frames} frame(s) sent)\n", "dim")
+        self.update_live_label()
+        self.hb_force = True
+
+    def update_live_label(self):
+        if self.stream_thread is not None and self.stream_thread.is_alive():
+            secs = max(1.0, time.time() - self.stream_started)
+            self.live_lbl.config(text=f"Live view: ON ({self.stream_preset}, {self.stream_frames / secs:.1f} fps)", foreground=PAL["ok"])
+        else:
+            self.live_lbl.config(text="Live view: off", foreground=PAL["muted"])
+
+    # ---- files sent to the phone (fetch:<req>|<path>) ----
+    def fetch_request(self, req, path):
+        self.send_q.put((req, path))
+
+    def _send_loop(self):
+        while True:
+            req, path = self.send_q.get()
+            url, key, room = self.cfg.get("url"), self.cfg.get("key"), self.cfg.get("room")
+            try:
+                self._send_file(req, path, url, key, room)
+            except Exception as e:
+                self.events.put(("send", room, (False, f"Sending {os.path.basename(path)} to the phone failed: {e}")))
+
+    def _send_file(self, req, path, url, key, room):
+        name = os.path.basename(path)
+        fid = None
+        try:
+            size = os.path.getsize(path)                        # inside the try: a file deleted meanwhile is reported to the phone
+            chunks = max(1, -(-size // FETCH_CHUNK))
+            fid = int(rpc(url, key, "begin_pc_file", {"p_room": room, "p_req": req, "p_name": name[:255], "p_size": size,
+                                                      "p_chunks": chunks}, timeout=20))
+            h, total = hashlib.sha256(), 0
+            with open(path, "rb") as f:
+                for i in range(chunks):
+                    data = f.read(FETCH_CHUNK)
+                    h.update(data)
+                    total += len(data)
+                    b64 = base64.b64encode(data).decode("ascii")
+                    last = None
+                    for attempt in range(3):
+                        try:
+                            rpc(url, key, "put_pc_file_chunk", {"p_room": room, "p_id": fid, "p_idx": i, "p_data": b64}, timeout=90)
+                            last = None
+                            break
+                        except Exception as e:
+                            last = e
+                            if "HTTP 4" in str(e):
+                                break
+                            time.sleep(1.0 + attempt)
+                    if last is not None:
+                        raise last
+                if total != size or f.read(1):
+                    raise RuntimeError("the file changed while it was being sent")
+            if not rpc(url, key, "finish_pc_file", {"p_room": room, "p_id": fid, "p_sha256": h.hexdigest()}, timeout=30):
+                raise RuntimeError("the server is missing some parts")
+            self.events.put(("send", room, (True, f"Sent {name} ({fmt_size(size)}) to the phone")))
+        except Exception as e:
+            msg = str(e)
+            if "404" in msg:
+                msg += " - run supabase/upgrade_v014.sql in Supabase"
+            if fid is not None:
+                try:
+                    rpc(url, key, "fail_pc_file", {"p_room": room, "p_id": fid, "p_note": msg[:200]}, timeout=15)
+                except Exception:
+                    pass
+            else:                                               # the phone is waiting for a file row that will never come: tell it
+                try:
+                    rpc(url, key, "put_fs", {"p_room": room, "p_req": req,
+                                             "p_body": _fs_reply(req, ok=False, op="fetch", err=msg[:200])}, timeout=15)
+                except Exception:
+                    pass
+            raise RuntimeError(msg)
+
+    # ---- settings added in v0.14 ----
+    def save_fetch_setting(self):
+        FetchState.enabled = bool(self.fetch_var.get())
+        self.cfg["allow_fetch"] = FetchState.enabled
+        save_cfg(self.cfg)
+        self.log(f"[{datetime.now():%H:%M:%S}] Sending files to the phone: {'ON' if FetchState.enabled else 'OFF'}\n", "dim")
+
+    def save_autostart_setting(self):
+        on = bool(self.autostart_var.get())
+        err = autostart_set(on)
+        if err:
+            messagebox.showerror("PC Remote", f"Could not change 'Start with Windows': {err}")
+            self.autostart_var.set(not on)
+            return
+        self.cfg["autostart"] = on
+        save_cfg(self.cfg)
+        self.log(f"[{datetime.now():%H:%M:%S}] Start with Windows: {'ON (opens minimized)' if on else 'OFF'}\n", "dim")
+
+    def press_shortcut(self):
+        text = " ".join(self.keys_var.get().lower().split())
+        try:
+            label = ", then ".join(combo_label(*c) for c in parse_keys(text))
+        except ValueError as e:
+            messagebox.showerror("PC Remote", str(e))
+            return
+        self.cfg["last_keys"] = text
+        self.delayed_action(f"keys:{text}", label, "click into the window first")
+
+    def on_close(self):
+        InputLock.release()
+        SystemCursor.restore()
+        if self.stream_stop_evt is not None:
+            self.stream_stop_evt.set()
+        try:
+            if self.cfg.get("url"):
+                save_cfg(self.cfg)
+        except OSError:
+            pass
+        self.destroy()
 
     # ---- status report (online / charging / settings) -> phone ----
     def status_dict(self):
         p = self.power or {}
         return {"v": APP_VERSION, "bat": p.get("percent"), "hb": p.get("has_battery"), "ac": p.get("ac"), "chg": p.get("charging"),
                 "ov": self.overlay_on, "ovs": self.overlay_delay, "ovv": self.overlay_win is not None,
-                "aw": self.awake_on, "awd": self.awake_screen}
+                "aw": self.awake_on, "awd": self.awake_screen,
+                "lk": InputLock.armed, "lke": InputLock.engaged, "lki": InputLock.idle_s,
+                "st": self.stream_thread is not None and self.stream_thread.is_alive(), "stp": self.stream_preset,
+                "cu": self.cursor_on, "nm": self.remote_name}
 
     def heartbeat(self):
         self.hb_next = time.time() + HEARTBEAT_S
@@ -2357,6 +3752,8 @@ class App(tk.Tk):
             return
         if source == "phone" and cmd[0] in SCREEN_COMMANDS:
             self.overlay_remote_activity()       # the phone is about to look at / use the screen: clear the overlay and restart its idle count
+        if source == "phone" and cmd[0] in CONTROL_COMMANDS:
+            self.remote_control_activity(text)   # input lock + remote cursor follow what the phone is doing
         self.action_q.put((text, source, self.cfg.get("room")))
 
     def _action_loop(self):
@@ -2551,6 +3948,18 @@ class App(tk.Tk):
                 if kind == "ctl":
                     self.apply_control(*data)
                     continue
+                if kind == "lock":
+                    self.on_lock_event(*data)
+                    continue
+                if kind == "stream":
+                    self.on_stream_event(*data)
+                    continue
+                if kind == "send":
+                    if room == self.cfg.get("room"):
+                        mark = "\u2714" if data[0] else "\u2716"
+                        self.log(f"[{datetime.now():%H:%M:%S}] {mark} {data[1]}\n\n", "ok" if data[0] else "err")
+                        self.show_banner(("\U0001F4E4 " if data[0] else "\u2716 ") + data[1][:90], "ok" if data[0] else "err", 8000)
+                    continue
                 if kind in ("zips", "zips_err", "zip_progress", "zip_done"):
                     if room == self.cfg.get("room"):
                         self.show_zip_event(kind, data)
@@ -2627,4 +4036,8 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    if not single_instance():
+        if "--minimized" not in sys.argv:             # a second copy would run every phone command twice
+            _user32.MessageBoxW(None, "PC Remote is already running.\n\nLook for it in the taskbar.", "PC Remote", 0x40)
+        sys.exit(0)
     App().mainloop()

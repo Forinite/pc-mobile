@@ -2,7 +2,10 @@ package com.example.pcremote
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -46,6 +49,8 @@ interface FilesHost {
     fun sendCommand(text: String, label: String, onDone: (String?) -> Unit)
     /** Download the PC's answer to a request id; "" = not there yet. Background thread only; throws on network errors. */
     fun fetchFs(req: String): String
+    /** POST to a Supabase SQL function. Background thread only; throws on errors. */
+    fun rpc(fn: String, body: JSONObject, timeoutMs: Int): String
 }
 
 class FsFile(val name: String, val size: Long, val mtime: Long)   // mtime = unix seconds, 0 = unknown
@@ -68,6 +73,9 @@ class FsNode(val name: String) {
  *  - The refresh button at the top of a column asks the PC for the files (names, sizes, dates) and folders of that one folder.
  *  - Newest first everywhere (by modified date). The drop-down at the top filters the files shown (PDF, ZIP, videos, images, other).
  *  - Tap a .zip file, pick one of the folders the PC has saved, tap Extract: the PC unzips it there (see act_extract on the PC).
+ *    The "Into" drop-down at the bottom is always there; it can also add the folder you have open to the PC's saved folders.
+ *  - Tap any file, then "Get": the PC sends it to this phone (Downloads/PC Remote). See FileReceiver in Transfers.kt.
+ *  - Press and hold a folder (or a column's title) to copy its path, copy a "cd" command, or run that cd on the PC.
  *  - Everything received is kept on the phone (a file in the app's private storage) and survives restarting the app.
  * Requests go to the PC as ordinary messages ("fs:..."), answers come back through the server and are polled for.
  */
@@ -93,12 +101,15 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     private val colScrolls = LinkedHashMap<String, ScrollView>()          // folder path -> its list, to keep scroll positions
     private val scrollMemo = HashMap<String, Int>()
     private lateinit var statusView: TextView
-    private lateinit var extractBar: LinearLayout
-    private lateinit var extractLabel: TextView
-    private lateinit var destChip: UiButton                               // shows the chosen saved folder; tap to change it
+    private lateinit var extractBar: LinearLayout                         // bottom card: saved folders drop-down (always), Extract / Get
+    private lateinit var extractLabel: TextView                           // the file that is selected
+    private lateinit var destChip: UiButton                               // shows the chosen saved folder; tap for the drop-down
     private lateinit var filterChip: UiButton                             // shows the file filter; tap for the drop-down menu
-    private lateinit var extractBtn: UiButton
+    private lateinit var extractBtn: UiButton                             // only while a .zip is selected
+    private lateinit var getBtn: UiButton                                 // only while a file is selected: the PC sends it to this phone
+    private lateinit var transferLine: TextView                           // progress of files coming from the PC
     private lateinit var columnsHost: LinearLayout
+    private val receiver = FileReceiver(activity, { host.roomId() }, { fn, body, t -> host.rpc(fn, body, t) })
 
     init { buildUi() }
 
@@ -126,10 +137,10 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         columnsHost = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         addView(columnsHost, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(6) })
 
-        // bottom card: appears when a .zip file is tapped -> choose one of the PC's saved folders -> Extract
+        // bottom card: the PC's saved extract folders (always, once a folder is shared), Extract for a .zip, Get for any file
         extractBar = Ui.card(activity, radiusDp = 16, padDp = 10).apply { visibility = View.GONE }
-        extractLabel = TextView(activity).apply { textSize = 13f; setTextColor(Ui.text) }
-        extractBar.addView(extractLabel, LinearLayout.LayoutParams(match, wrap))
+        extractLabel = TextView(activity).apply { textSize = 13f; setTextColor(Ui.text); maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }
+        extractBar.addView(extractLabel, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
         val extractRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         destChip = UiButton(activity, UiKind.OUTLINE, compact = true, radiusDp = 12).apply {
             gravity = Gravity.CENTER_VERTICAL or Gravity.START
@@ -139,7 +150,16 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         extractRow.addView(destChip, LinearLayout.LayoutParams(0, dp(40), 1f))
         extractBtn = UiButton(activity, UiKind.PRIMARY).apply { text = "Extract"; setOnClickListener { confirmExtract() } }
         extractRow.addView(extractBtn, LinearLayout.LayoutParams(wrap, dp(40)).apply { setMargins(dp(8), 0, 0, 0) })
-        extractBar.addView(extractRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+        getBtn = UiButton(activity, UiKind.TONAL).apply {
+            text = "⬇ Get"; contentDescription = "Have the PC send this file to the phone"; setOnClickListener { askFetch(selFile) }
+        }
+        extractRow.addView(getBtn, LinearLayout.LayoutParams(wrap, dp(40)).apply { setMargins(dp(8), 0, 0, 0) })
+        extractBar.addView(extractRow, LinearLayout.LayoutParams(match, wrap))
+        transferLine = TextView(activity).apply {
+            textSize = 12f; setTextColor(Ui.muted); maxLines = 2; ellipsize = TextUtils.TruncateAt.END; visibility = View.GONE
+            setPadding(dp(2), dp(8), 0, 0)
+        }
+        extractBar.addView(transferLine, LinearLayout.LayoutParams(match, wrap))
         addView(extractBar, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
         rebuild()
     }
@@ -212,6 +232,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         roots.clear(); openByRoot.clear(); rootPath = ""; openNames = mutableListOf()
         prefs.edit().remove("fs_last").remove("fs_open").remove("fs_push_stamp").remove("fs_dests").remove("fs_dests_stamp").remove("fs_dest_pick").apply()
         dests = listOf(); selFile = ""; destPick = ""
+        transferLine.visibility = View.GONE
         writer.execute { File(activity.filesDir, FILE).delete() }
         say("")
         rebuild()
@@ -244,17 +265,123 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun destName(d: Pair<String, String>) = if (dests.count { it.first == d.first } > 1) d.second else d.first
 
+    /** The folder whose column is the newest one on screen ("the active folder"). */
+    private fun activePath(): String = if (rootPath.isEmpty()) "" else pathOf(openNames)
+    private fun activeName(): String = if (openNames.isEmpty()) displayName(rootPath) else openNames.last()
+
+    /** The saved folders, plus "Add <the open folder>" and "Remove <the chosen one>". */
     private fun pickDest() {
-        if (dests.isEmpty()) return
         val menu = PopupMenu(activity, destChip)
-        dests.forEachIndexed { i, d -> menu.menu.add(0, i, i, destName(d)) }
+        dests.forEachIndexed { i, d -> menu.menu.add(0, i, i, destName(d)).apply { isCheckable = true; isChecked = d.second == destPick } }
+        menu.menu.setGroupCheckable(0, true, true)
+        val active = activePath()
+        if (active.isNotEmpty()) {
+            val already = dests.any { it.second.equals(active, ignoreCase = true) }
+            menu.menu.add(1, ADD_ID, 1000, if (already) "✓ \"${activeName()}\" is saved" else "＋ Add \"${activeName()}\"").isEnabled = !already
+        }
+        val cur = dests.firstOrNull { it.second == destPick }
+        if (cur != null) menu.menu.add(1, REMOVE_ID, 1001, "－ Remove \"${destName(cur)}\" from the list")
         menu.setOnMenuItemClickListener { item ->
-            destPick = dests[item.itemId].second
-            prefs.edit().putString("fs_dest_pick", destPick).apply()
-            refreshExtractBar()
+            when (item.itemId) {
+                ADD_ID -> askDest("add", active)
+                REMOVE_ID -> if (cur != null) AlertDialog.Builder(activity)
+                    .setTitle("Remove this saved folder?")
+                    .setMessage("${cur.second}\n\nThe folder itself is not touched; it is only taken off the PC's list of extract folders.")
+                    .setPositiveButton("Remove") { _, _ -> askDest("remove", cur.second) }
+                    .setNegativeButton("Cancel", null).show()
+                else -> {
+                    destPick = dests[item.itemId].second
+                    prefs.edit().putString("fs_dest_pick", destPick).apply()
+                    refreshExtractBar()
+                }
+            }
             true
         }
         menu.show()
+    }
+
+    /** Sends: dest:add|remove:<request id>|<folder>   The PC answers, and then re-sends its list of saved folders. */
+    private fun askDest(op: String, path: String) {
+        if (host.roomId().isEmpty()) { toast("Pair with the PC first."); return }
+        if (path.isEmpty()) return
+        val req = UUID.randomUUID().toString().replace("-", "").take(10)
+        pending[req] = Pending(req, "dest", rootPath, emptyList(), SystemClock.elapsedRealtime())
+        if (op == "add") { destPick = path; prefs.edit().putString("fs_dest_pick", destPick).apply() }
+        say(if (op == "add") "Asking the PC to save ${displayName(path)} as an extract folder…" else "Asking the PC to remove ${displayName(path)}…")
+        host.sendCommand("dest:$op:$req|$path", "$op extract folder: $path") { err ->
+            if (err != null && pending.remove(req) != null) say("Not sent: $err")
+        }
+        ensurePolling()
+    }
+
+    // ---------------- copy a path / cd, and files from the PC ----------------
+
+    private fun copyText(text: String, what: String) {
+        (activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("PC path", text))
+        Toast.makeText(activity, "Copied $what", Toast.LENGTH_SHORT).show()
+    }
+
+    /** Press and hold a folder: copy its path / a cd command, run the cd on the PC, or save it as an extract folder. */
+    private fun folderMenu(path: String) {
+        val cmdCd = "cd /d \"$path\""
+        val psCd = "cd \"$path\""
+        val items = arrayOf("Copy path", "Copy  $cmdCd   (Command Prompt)", "Copy  $psCd   (PowerShell)",
+            "Run the cd on the PC now (pastes it + Enter into the focused window)", "Add as a saved extract folder")
+        AlertDialog.Builder(activity).setTitle(path).setItems(items) { _, which ->
+            when (which) {
+                0 -> copyText(path, "the path")
+                1 -> copyText(cmdCd, "the cd command")
+                2 -> copyText(psCd, "the cd command")
+                3 -> host.sendCommand("paste:$cmdCd", "paste: $cmdCd") { err ->
+                    if (err != null) toast("Not sent: $err")
+                    else host.sendCommand("enter", "Enter") { e2 -> toast(if (e2 == null) "cd sent to the PC (click into its Command Prompt first)" else "Not sent: $e2") }
+                }
+                4 -> askDest("add", path)
+            }
+        }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun fileMenu(path: String) {
+        AlertDialog.Builder(activity).setTitle(path.substringAfterLast('\\'))
+            .setItems(arrayOf("Get this file on the phone", "Copy path")) { _, which ->
+                if (which == 0) askFetch(path) else copyText(path, "the path")
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    /** Sends: fetch:<request id>|<file>   The PC checks it, answers, then uploads it in pieces; FileReceiver downloads them. */
+    private fun askFetch(path: String) {
+        if (path.isEmpty()) return
+        if (host.roomId().isEmpty()) { toast("Pair with the PC first."); return }
+        val name = path.substringAfterLast('\\').substringAfterLast('/')
+        val req = UUID.randomUUID().toString().replace("-", "").take(10)
+        pending[req] = Pending(req, "fetch", rootPath, listOf(name), SystemClock.elapsedRealtime())
+        showTransfer("⏳ Asking the PC for $name…")
+        host.sendCommand("fetch:$req|$path", "get file: $name") { err ->
+            if (err != null && pending.remove(req) != null) showTransfer("✖ Not sent: $err")
+        }
+        ensurePolling()
+    }
+
+    private fun showTransfer(text: String) {
+        transferLine.text = text
+        transferLine.visibility = View.VISIBLE
+        refreshExtractBar()
+    }
+
+    private val receiveListener = object : FileReceiver.Listener {
+        override fun progress(req: String, text: String) = showTransfer(text)
+        override fun done(req: String, name: String, where: String, open: Intent?) {
+            showTransfer("✔ $name saved in $where")
+            val b = AlertDialog.Builder(activity).setTitle("File received").setMessage("$name\n\nSaved in $where").setNegativeButton("OK", null)
+            if (open != null) b.setPositiveButton("Open") { _, _ ->
+                try { activity.startActivity(open) } catch (e: Exception) { toast("No app on this phone can open that file.") }
+            }
+            b.show()
+        }
+        override fun failed(req: String, why: String) {
+            showTransfer("✖ $why")
+            toast("Could not get the file: $why")
+        }
     }
 
     private fun pickRoot() {
@@ -347,6 +474,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val dead = pending.values.filter { now - it.startMs > (if (it.op == "extract") EXTRACT_TIMEOUT_MS else TIMEOUT_MS) }.map { it.req }
         if (dead.isEmpty()) return
         val wasExtract = dead.any { pending[it]?.op == "extract" }
+        if (dead.any { pending[it]?.op == "fetch" }) showTransfer("✖ No answer from the PC - is the PC app running and online?")
         dead.forEach { pending.remove(it) }
         say(if (wasExtract) "No answer about the extraction - check the PC's log (it may still be working)."
             else "No answer from the PC after ${TIMEOUT_MS / 1000} s - is the PC app running and online?")
@@ -374,7 +502,8 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         if (!o.optBoolean("ok", false)) {
             val why = "PC: " + o.optString("err", "request failed")
             say(why)
-            if (p.op == "extract") toast(why)
+            if (p.op == "extract" || p.op == "dest") toast(why)
+            if (p.op == "fetch") showTransfer("✖ $why")
             rebuild()
             return
         }
@@ -382,6 +511,19 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             val done = o.optString("text", "Extracted.")
             say(done)
             toast(done)
+            return
+        }
+        if (p.op == "dest") {                                       // a saved folder was added / removed (its new list follows)
+            val done = o.optString("text", "Done.")
+            say(done)
+            Toast.makeText(activity, done, Toast.LENGTH_SHORT).show()
+            ensurePolling()
+            return
+        }
+        if (p.op == "fetch") {                                      // the PC accepted: now follow the upload
+            val name = o.optString("name", p.names.firstOrNull() ?: "file")
+            showTransfer("⏳ The PC is sending $name…")
+            receiver.start(reqId, name, receiveListener)
             return
         }
         val now = System.currentTimeMillis()
@@ -571,7 +713,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val match = LinearLayout.LayoutParams.MATCH_PARENT
         val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
         val path = pathOf(names)
-        val loading = pending.values.any { it.op != "extract" && it.rootPath == rootPath && it.names == names }
+        val loading = pending.values.any { (it.op == "tree" || it.op == "list") && it.rootPath == rootPath && it.names == names }
 
         val col = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -586,6 +728,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             text = label; textSize = 12f; setTypeface(typeface, Typeface.BOLD)
             maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE
             setPadding(dp(6), 0, dp(2), 0)
+            setOnLongClickListener { folderMenu(path); true }        // copy path / cd for the folder of this column
         }, LinearLayout.LayoutParams(0, wrap, 1f))
         head.addView(TextView(activity).apply {
             text = "↻"; textSize = 18f; gravity = Gravity.CENTER; setTextColor(Ui.primary)
@@ -606,7 +749,9 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         if (node.unreadable) { list.addView(note("Not readable (access denied)")); rows++ }
         node.children?.sortedByDescending { it.mtime }?.forEach { c ->
             val selected = i < openNames.size && openNames[i] == c.name
-            list.addView(row("📁 ${c.name}", selected) { openFolder(i, c.name) })
+            list.addView(row("📁 ${c.name}", selected) { openFolder(i, c.name) }.apply {
+                setOnLongClickListener { folderMenu(join(path, c.name)); true }
+            })
             rows++
         }
         val allFiles = node.files
@@ -615,7 +760,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             list.addView(fileRow(f, full == selFile) {
                 selFile = if (selFile == full) "" else full         // tap again to un-select
                 rebuild()
-            })
+            }.apply { setOnLongClickListener { fileMenu(full); true } })
             rows++
         }
         if (rows == 0) {
@@ -700,17 +845,21 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun zipName() = selFile.substringAfterLast('\\').substringAfterLast('/')
 
+    /** The bottom card is there whenever a folder is shared, so saved folders can be managed any time. Extract only
+     *  shows for a selected .zip, Get for any selected file. */
     private fun refreshExtractBar() {
-        if (!selFile.lowercase(Locale.ROOT).endsWith(".zip")) { extractBar.visibility = View.GONE; return }
+        if (rootPath.isEmpty() && transferLine.visibility != View.VISIBLE) { extractBar.visibility = View.GONE; return }
         extractBar.visibility = View.VISIBLE
+        val isZip = selFile.lowercase(Locale.ROOT).endsWith(".zip")
+        extractLabel.visibility = if (selFile.isEmpty()) View.GONE else View.VISIBLE
+        extractLabel.text = (if (isZip) "📦 " else fileIcon(zipName()) + " ") + zipName()
+        getBtn.visibility = if (selFile.isEmpty()) View.GONE else View.VISIBLE
+        extractBtn.visibility = if (isZip) View.VISIBLE else View.GONE
         if (dests.isEmpty()) {
-            extractLabel.text = "📦 ${zipName()}\nNo saved folders yet. On the PC: Files tab > Add folder..."
-            destChip.visibility = View.GONE
+            destChip.text = "Extract folders: none yet  ▾"
             extractBtn.isEnabled = false
             return
         }
-        extractLabel.text = "📦 ${zipName()}"
-        destChip.visibility = View.VISIBLE
         extractBtn.isEnabled = true
         val d = dests.firstOrNull { it.second == destPick } ?: dests[0]
         destPick = d.second
@@ -779,5 +928,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         const val PUSH = "push"                                 // request id the PC uses for folders it sends unasked
         const val FILE = "fs_tree.json"
         const val TIMEOUT_MS = 60_000L                          // no answer after this long = failed
+        const val ADD_ID = 9001                                 // drop-down entries after the saved folders
+        const val REMOVE_ID = 9002
     }
 }
