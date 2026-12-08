@@ -245,36 +245,17 @@ class MainActivity : Activity() {
         })
         appBar.addView(UiButton(this, UiKind.TEXT, compact = true).apply {
             text = "Pairing"
-            setOnClickListener { pairBox.visibility = if (pairBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+            setOnClickListener {
+                if (pairBox.visibility == View.VISIBLE) { pairBox.visibility = View.GONE; pairing.lock() }      // closing the section locks it
+                else { pairing.checkTimeout(); pairBox.visibility = View.VISIBLE }
+            }
         })
         root.addView(appBar, LinearLayout.LayoutParams(match, dp(52)))
         statusChips = StatusChips(this)
         root.addView(statusChips, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(4); leftMargin = dp(2) })
 
         pairBox = Ui.card(this).apply { visibility = View.GONE }
-        pairBox.addView(label("Pair with your PC", 15f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        pairBox.addView(label("On the PC open Settings, tap \"Copy pairing string\", then paste it here.", 12f).apply { setTextColor(Ui.muted) })
-        val pairInput = EditText(this).apply {
-            hint = "Pairing string"
-            minLines = 2
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-        }
-        Ui.styleField(pairInput)
-        pairBox.addView(pairInput, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
-        pairBox.addView(UiButton(this, UiKind.PRIMARY).apply {
-            text = "Save pairing"
-            setOnClickListener {
-                val before = room
-                if (applyPairing(pairInput.text.toString())) {
-                    prefs.edit().putString("pairing", pairInput.text.toString().trim()).apply()
-                    pairInput.setText("")
-                    if (room != before) { setLive(false); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged() }   // a different PC: its screenshots/text are not this PC's
-                    updatePairStatus()
-                    pairBox.visibility = View.GONE
-                } else toast("That is not a valid pairing string.")
-            }
-        }, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
-        pairBox.addView(label("App version ${versionName()}", 11f).apply { setTextColor(Ui.muted); setPadding(0, dp(8), 0, 0) })
+        pairBox.addView(pairing.view)                       // sign in, then scan the PC's QR code (see Pairing.kt)
         root.addView(pairBox, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
 
         // ---- the screen: a rounded box that takes all spare height. Status, pointer and the Screenshot button float on it. ----
@@ -623,6 +604,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (pairBox.visibility == View.VISIBLE) pairing.checkTimeout()          // the Pairing section locks itself after a while
         checkIdle()                                      // away for 5+ minutes? the dot goes grey first...
         lastUseMs = SystemClock.elapsedRealtime()        // ...then opening the app counts as use
         ui.post(poller); ui.post(clipPoller); ui.postDelayed(idleCheck, 15000)
@@ -634,7 +616,13 @@ class MainActivity : Activity() {
             startLiveLoop()
         }
     }
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        QrScan.onPermissionResult(this, requestCode, grantResults)       // the camera question from the QR scanner
+    }
+
     override fun onPause() {
+        QrScan.stop()                                    // never leave the camera open in the background
         super.onPause()
         ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller); ui.removeCallbacks(idleCheck)
         files.onPause()
@@ -657,6 +645,40 @@ class MainActivity : Activity() {
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    /** The Pairing section: account password, QR scan, one-time pairing code (Pairing.kt). */
+    private val pairing by lazy {
+        PairingUi(this, prefs, object : PairingUi.Host {
+            override fun room(): String = this@MainActivity.room
+            override fun connect(url: String, key: String, room: String) { adopt(url, key, room); toastShort("Paired with the PC") }
+            override fun unpair() { forgetPairing() }
+            override fun legacy(raw: String): Boolean {
+                val p = raw.trim().split("|")
+                if (p.size != 3 || !p[0].startsWith("https://") || p[1].isBlank() || p[2].length < 12) return false
+                adopt(p[0], p[1], p[2])
+                return true
+            }
+            override fun version(): String = versionName()
+        })
+    }
+
+    /** Start using this server and PC room. Everything cached from a different PC is dropped. */
+    private fun adopt(url: String, key: String, newRoom: String) {
+        val before = room
+        baseUrl = url.trim().trimEnd('/'); apiKey = key.trim(); room = newRoom.trim()
+        prefs.edit().putString("pairing", "$baseUrl|$apiKey|$room").apply()     // same stored format as before: start-up code is unchanged
+        if (room != before) { setLive(false); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged() }
+        updatePairStatus()
+        pairBox.visibility = View.GONE
+    }
+
+    private fun forgetPairing() {
+        val had = room.isNotEmpty()
+        baseUrl = ""; apiKey = ""; room = ""
+        prefs.edit().remove("pairing").apply()
+        if (had) { setLive(false); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged() }
+        updatePairStatus()
+    }
 
     private fun applyPairing(raw: String): Boolean {
         val p = raw.trim().split("|")

@@ -5,9 +5,11 @@ The PC app never runs message text as a command. The only things that can happen
 (`screenshot`, `volume:0-100|up|down|mute`, `mouse:X,Y`, `click[:right|middle|double]`, `enter`, `select:all`, `copy`, `paste:<text>`, `keys:<shortcut>`, `display:info`, `fs:...` folder listing, `extract:...` unzip into a saved folder, `dest:...` saved folders, `fetch:...` send a file to the phone, `stream:...` live view, `lock:...` local input lock, `cursor:...`, `name:...`, plus the v0.13 ones below),
 and only when the **entire** message is exactly one of them. `paste:` text is only ever placed on the clipboard and pasted with Ctrl+V; it is never run as a command.
 
-## 1. Supabase (2 minutes)
-Create a project, open **SQL Editor**, run `supabase/setup.sql`. Then copy the **Project URL** and the
-**anon / publishable key** (Project Settings → API). Nothing else needs configuring.
+## 1. Supabase (once, for everybody who will use the app)
+Create ONE project, open **SQL Editor**, run `supabase/setup.sql` (a fresh project needs nothing else). Copy the **Project URL** and the
+**publishable key** (Project Settings → API; the new short `sb_publishable_...` key is best because it makes a small QR code).
+Put both in `pc/project_config.py` **before building**. That is the only place a Supabase address is ever typed: the people who then use
+the app never see it (the phone learns it from the QR code). If you leave the file empty, the PC app shows two boxes in **Settings** instead.
 
 ## 2. Build both apps with GitHub Actions
 Push this folder to a GitHub repo. Go to **Actions** and run (or just push):
@@ -15,18 +17,19 @@ Push this folder to a GitHub repo. Go to **Actions** and run (or just push):
 - **Build Android APK** → download artifact `PCRemote-apk` → `app-debug.apk` → install on the phone.
 
 No secrets are needed for either build. (Local exe build: run `pc\build_exe.bat` on Windows with Python installed.)
+The phone app has its own QR scanner (`QrScan.kt`: full-screen camera, no Google Play services). It uses one small library, ZXing's QR decoder (`com.google.zxing:core`, declared in `android/app/build.gradle.kts`); Gradle downloads it. The first scan asks for the camera permission; the camera is only on while the scanner is open.
 
-## 3. Use
+## 3. Use (every person, their own PC and phone)
 1. Run `PCRemoteMVP.exe`. Windows SmartScreen may warn because the exe is unsigned: **More info → Run anyway**.
-2. Paste the URL and key, click **Save and create pairing string**, then **Copy pairing string**.
-3. Get that text to your phone (message it to yourself, etc.), paste it into the phone app, tap **Save pairing**.
+2. **Pairing** tab: the first time, pick a username and password. Press **Create pairing code**: a QR code and a long text appear.
+3. Phone app: **Pairing** → create the phone's own username and password the first time → **Scan code** and point it at the PC. (Or paste the long text and tap **Connect**.)
 4. Type text and tap **Send** (or the quick buttons). It appears on the PC within ~2 seconds, and the phone flips to ✔✔.
 
 ## Notes / limits (MVP)
 - Works over the internet; phone and PC can be on different networks.
 - The PC checks for messages every 2 seconds (polling, not Realtime) — chosen because it is the most reliable thing to build.
-- Security is basic: the secret 16-character code from the PC app is what separates your messages from others. Anyone with that string can send to your PC, so don't share it. Config (including the key) is stored in plain text on both devices.
-- "New code" on the PC unpairs the phone.
+- Security is basic: the secret room code of your PC (40 random characters since v0.15) is what separates your messages from everybody else's. Anyone who has it can control your PC, so it is never shown: the QR code holds a one-time token instead (see v0.15 below). Config (including the key) is stored in plain text on both devices.
+- "New secret key" on the PC unpairs every phone (and wipes what was stored on the server for the old code).
 
 ## PC quick-action icons
 The toolbar at the top of the PC app has icons for screenshot, display info, open screenshots folder, mute, and a volume slider.
@@ -55,6 +58,7 @@ With no screenshot yet, tapping the box asks you to take one first. The last scr
 Run these once in the Supabase SQL editor (new installs: `setup.sql` already includes both), then rebuild/reinstall both apps:
 - `supabase/upgrade_screenshots.sql` (screenshots to the phone)
 - `supabase/upgrade_clipboard.sql` (copied-text sync, and messages up to 20,000 characters instead of 1,000 so long text can be pasted)
+- `supabase/upgrade_v015.sql` (pairing by QR code, `forget_room`, message tidy-up; see v0.15 below)
 - `supabase/upgrade_fs.sql` (the phone's **Files** screen: folder and file-name listings, saved extract folders). **Run it again if you ran an older version**: it is safe to repeat and the newer one also keeps the pushed folder and saved folders from being pruned
 
 All are safe to run again. Without the clipboard one, everything else keeps working; short pastes work, long ones are refused with a message saying what to run. Without `upgrade_fs.sql` only the Files screen is affected (it says what to run).
@@ -163,6 +167,29 @@ Only `.zip` files are supported (password-protected zips are refused). Files are
 **Limits:** at most 2,000 folders per tree answer and 2,000 folders / 3,000 files per ↻ (the status line says "cut"). Junctions/links are listed but not entered. A phone refresh takes a few seconds; no answer after 60 s shows a message.
 
 **Protocol (for reference):** the PC button sends the tree under the fixed request id `push` (`put_fs`); the phone checks `fetch_fs('push')` while the Files tab is open and ignores one it already has (by its `stamp`). Phone refreshes use `fs:tree|list:<id>:<levels>:<hidden>:<folder>` as an ordinary message, answered under that id. Only the newest 20 answers per pairing are kept on the server.
+
+## v0.15: one shared Supabase project, QR pairing, accounts, new PC layout, several shared folders
+**Pairing by QR code.** The PC makes a one-time token and stores it on the server (`create_pair_offer`). The QR code (and the long text under it, which says the same thing) contains
+the server address, its public key and that token, and nothing secret that lasts. The phone sends the token to the server (`redeem_pair_offer`), which answers with the PC's room code
+once and then forgets the token. A code works once and only for 10 minutes, so a photo of an old QR code is useless. The PC watches (`pair_offer_state`) and shows "Paired with <phone>".
+The long text starts with `pcr1.`; phones with the old app (before v0.15) still use the classic `url|key|room` string (Pairing tab → **Older phone app**).
+
+**Accounts.** Both apps ask you to create a username and password the first time you open **Pairing**; that password is required each time to make a pairing code (PC) or to open the
+Pairing section (phone). They are checked on the device itself (PBKDF2-SHA256, salted) and are **never sent to the server**, so there is nothing to sign up for and nothing to leak from it.
+The PC's Pairing tab locks again when you leave it or after 10 minutes; five wrong passwords make it wait. "Forgot password" cannot recover anything: it removes the account and
+makes a new secret key, so you pair again. The username is also used as the name tag of the remote cursor.
+
+**Many people, one project.** Everyone is kept apart by their own room code. The tables are locked: the apps can only call the SQL functions, which need the room code, and nobody can list
+rooms. Old messages are removed as new ones are sent; "New secret key" calls `forget_room`, which deletes everything stored for the old room. For an existing project run
+`supabase/upgrade_v015.sql` once (safe to repeat); a brand new project only needs `setup.sql`. Known limit: the publishable key is public by design, so a stranger could still create junk
+rooms (it costs you storage, not anyone's privacy). If that ever happens, use Supabase's rate limits or ask for a stricter design.
+
+**PC layout.** The window now has tabs: **Control** (screen, mouse, keyboard, clipboard), **Remote** (lock, cursor, live view, idle overlay, sleep), **Files**, **Zips**, **Pairing**, **Settings** and
+**Activity**. Control, Remote, Pairing, Settings and the side column of Files scroll with the mouse wheel, so nothing is ever below the edge of a small window. Long labels wrap instead of being cut off.
+
+**Several shared folders (fixes "outside the folder shared by the PC").** The phone remembers every folder you ever sent it, but until now the PC only allowed the newest one, so an older
+folder (for example Desktop after you shared Downloads) was refused. The PC now keeps a list: **Choose folder & send** adds to it, **Stop sharing** removes one, and the error message
+names the folders that are shared.
 
 ## v0.14: shortcuts, saved folders from the phone, start with Windows, input lock, copy path, files to the phone, live view, remote cursor
 

@@ -11,6 +11,7 @@ display info). A message runs an action only if the whole message is exactly a k
 import atexit
 import base64
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -42,7 +43,7 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.14"
+APP_VERSION = "0.15"
 # ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
 PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
@@ -51,7 +52,7 @@ BUILD = "dev"          # the GitHub build replaces this with its run number (pc/
 FEATURES = ("screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
             "select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders "
             "(folders can be added from the phone), files sent to the phone, idle overlay wallpaper, keep-awake, local input lock, "
-            "remote cursor, start with Windows, online/charging indicators, zip upload from phone, display info")
+            "remote cursor, start with Windows, QR pairing with accounts, online/charging indicators, zip upload from phone, display info")
 
 
 # ======================================================================================
@@ -74,7 +75,7 @@ def save_cfg(cfg):
 
 
 def new_room():
-    return "".join(secrets.choice(ALPHABET) for _ in range(16))
+    return "".join(secrets.choice(ALPHABET) for _ in range(ROOM_LEN))
 
 
 def rpc(url, key, fn, payload, timeout=10):
@@ -862,7 +863,16 @@ class ExtractState:
 
 class FsState:
     enabled = True          # the "Let the phone browse folders" checkbox
-    root = ""               # the one folder the PC user chose to share; nothing outside it is ever listed
+    roots = []              # the folders the PC user chose to share (the phone remembers every one it was sent); nothing outside them is ever listed
+    root = ""               # the newest of them (what "Send again" resends)
+
+    @classmethod
+    def allows(cls, path):
+        return any(_fs_inside(path, r) for r in cls.roots)
+
+    @classmethod
+    def shared_text(cls):
+        return ", ".join(cls.roots) if cls.roots else "none"
 
 
 def _fs_inside(path, root):
@@ -992,10 +1002,10 @@ def act_fs(arg):
     path = os.path.abspath(path)
     if not os.path.isdir(path):
         return fail("folder not found: " + path)
-    if not FsState.root:
+    if not FsState.roots:
         return fail("no folder has been shared yet - on the PC use Files tab > Choose folder & send")
-    if not _fs_inside(path, FsState.root):
-        return fail("that folder is outside the folder shared from the PC")
+    if not FsState.allows(path):
+        return fail("that folder is outside the folders shared from the PC (" + FsState.shared_text() + ") - on the PC use Files tab > Choose folder & send")
     hidden = hid_s == "1"
     budget = {"left": FS_MAX_FOLDERS, "cut": False}
 
@@ -1096,13 +1106,13 @@ def act_extract(arg):
 
     if not ExtractState.enabled and not CallState.from_pc:
         return fail("extracting from the phone is switched off on the PC (see the settings)")
-    if not FsState.root:
+    if not FsState.roots:
         return fail("no folder has been shared yet (PC: Files tab > Choose folder & send)")
     zpath = os.path.abspath(zpath)
     if not zpath.lower().endswith(".zip") or not os.path.isfile(zpath):
         return fail("not a .zip file: " + zpath)
-    if not _fs_inside(zpath, FsState.root):
-        return fail("that zip is outside the folder shared from the PC")
+    if not FsState.allows(zpath):
+        return fail("that zip is outside the folders shared from the PC (" + FsState.shared_text() + ")")
     want = os.path.normcase(os.path.abspath(dest))
     if not any(os.path.normcase(os.path.abspath(d)) == want for d in ExtractState.dirs):
         return fail("that folder is not in the PC's saved folders")
@@ -1455,10 +1465,10 @@ def act_dest(arg):
     with ExtractState.lock:
         have = next((d for d in ExtractState.dirs if os.path.normcase(os.path.abspath(d)) == want), None)
         if op == "add":
-            if not FsState.root:
+            if not FsState.roots:
                 return fail("no folder has been shared yet (PC: Files tab > Choose folder & send)")
-            if not _fs_inside(path, FsState.root):
-                return fail("only folders inside the folder shared from the PC can be added from the phone")
+            if not FsState.allows(path):
+                return fail("only folders inside the folders shared from the PC can be added from the phone")
             if not os.path.isdir(path):
                 return fail("folder not found: " + path)
             if have:
@@ -1740,13 +1750,13 @@ def act_fetch(arg):
 
     if not FetchState.enabled and not CallState.from_pc:
         return fail("sending files to the phone is switched off on the PC (see the settings)")
-    if not FsState.root:
+    if not FsState.roots:
         return fail("no folder has been shared yet (PC: Files tab > Choose folder & send)")
     if not path or len(path) > 600 or not os.path.isabs(path):
         return fail("bad file path")
     path = os.path.abspath(path)
-    if not _fs_inside(path, FsState.root):
-        return fail("that file is outside the folder shared from the PC")
+    if not FsState.allows(path):
+        return fail("that file is outside the folders shared from the PC (" + FsState.shared_text() + ")")
     if not os.path.isfile(path):
         return fail("file not found: " + path)
     size = os.path.getsize(path)
@@ -1947,6 +1957,147 @@ class Tooltip:
             self.tip = None
 
 
+# ======================================================================================
+# v0.15: accounts, pairing by QR code, scrolling pages
+# ======================================================================================
+PAIR_PREFIX = "pcr1."          # the long pairing text (and the QR code) start with this
+PAIR_MINUTES = 10              # how long one pairing code works (the server enforces the same 10 minutes)
+PBKDF2_ITERS = 200_000
+PW_MIN = 6
+USER_MIN = 2
+PAIR_UNLOCK_S = 600            # the Pairing tab locks itself again after this long without use
+ROOM_LEN = 40                  # ~200 random bits: this is the secret that keeps one person's PC away from everybody else's
+
+
+def default_server():
+    """(url, key) typed into project_config.py before building, or ("", "")."""
+    try:
+        import project_config as pc
+        return str(pc.SUPABASE_URL or "").strip().rstrip("/"), str(pc.SUPABASE_KEY or "").strip()
+    except Exception:
+        return "", ""
+
+
+def make_account(user, password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERS)
+    return {"user": user, "salt": base64.b64encode(salt).decode("ascii"),
+            "hash": base64.b64encode(digest).decode("ascii"), "iters": PBKDF2_ITERS}
+
+
+def check_password(account, password):
+    try:
+        salt, want, iters = base64.b64decode(account["salt"]), base64.b64decode(account["hash"]), int(account["iters"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    got = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), salt, iters)
+    return hmac.compare_digest(got, want)
+
+
+def password_problem(user, password, again):
+    if len(user) < USER_MIN:
+        return f"Pick a username of at least {USER_MIN} characters."
+    if len(password) < PW_MIN:
+        return f"The password needs at least {PW_MIN} characters."
+    if password != again:
+        return "The two passwords are not the same."
+    return ""
+
+
+def pair_payload(url, key, token, label):
+    """The long pairing text. The QR code holds exactly this text, so scanning and pasting do the same thing."""
+    raw = json.dumps({"v": 1, "u": url, "k": key, "t": token, "n": label}, separators=(",", ":")).encode("utf-8")
+    return PAIR_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def parse_pair_payload(text):
+    """Inverse of pair_payload (the phone does the same in Kotlin). Returns a dict, or None if it is not one."""
+    text = (text or "").strip()
+    if not text.startswith(PAIR_PREFIX):
+        return None
+    body = text[len(PAIR_PREFIX):]
+    try:
+        d = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8"))
+        if d.get("v") == 1 and str(d["u"]).startswith("https://") and d["k"] and len(str(d["t"])) >= 22:
+            return d
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def qr_rows(text):
+    """The QR code as rows of 0/1 modules (no quiet zone), built with the bundled 'segno' library. Raises if the text is too long."""
+    import segno
+    return [list(r) for r in segno.make(text, error="l", micro=False).matrix]
+
+
+def draw_qr(canvas, text, size, border=4):
+    """Paint a QR code on a tk Canvas: whole-number pixels per module (crisp, scans best), black on white."""
+    rows = qr_rows(text)
+    n = len(rows)
+    px = max(2, size // (n + 2 * border))
+    full = (n + 2 * border) * px
+    canvas.delete("all")
+    canvas.configure(width=full, height=full)
+    canvas.create_rectangle(0, 0, full, full, fill="#FFFFFF", outline="")
+    for y, row in enumerate(rows):
+        x = 0
+        while x < n:
+            if row[x]:
+                x2 = x
+                while x2 < n and row[x2]:
+                    x2 += 1
+                canvas.create_rectangle((x + border) * px, (y + border) * px, (x2 + border) * px, (y + border + 1) * px,
+                                        fill="#000000", outline="")
+                x = x2
+            else:
+                x += 1
+    return n
+
+
+class ScrollPage(ttk.Frame):
+    """A tab whose content scrolls: mouse wheel, scroll bar (only when needed), and it follows the window width."""
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, background=PAL["bg"], yscrollincrement=18)
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.body = ttk.Frame(self.canvas, padding=(0, 10, 0, 6))
+        self._win = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        self.canvas.configure(yscrollcommand=self._on_scroll)
+        self.body.bind("<Configure>", lambda _e: self._sync())
+        self.canvas.bind("<Configure>", self._on_canvas)
+        self.bind("<Enter>", lambda _e: self.bind_all("<MouseWheel>", self._wheel))
+        self.bind("<Leave>", lambda _e: self.unbind_all("<MouseWheel>"))
+
+    def _on_canvas(self, e):
+        self.canvas.itemconfigure(self._win, width=e.width)
+        self._sync()
+
+    def _sync(self):
+        self.canvas.configure(scrollregion=(0, 0, self.body.winfo_reqwidth(), self.body.winfo_reqheight()))
+
+    def _on_scroll(self, lo, hi):
+        if float(lo) <= 0.0 and float(hi) >= 1.0:
+            self.vsb.grid_remove()                 # everything fits: no scroll bar
+        else:
+            self.vsb.grid(row=0, column=1, sticky="ns")
+        self.vsb.set(lo, hi)
+
+    def _wheel(self, e):
+        lo, hi = self.canvas.yview()
+        if lo <= 0.0 and hi >= 1.0:
+            return
+        self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+    def to_top(self):
+        self.canvas.yview_moveto(0)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -1954,9 +2105,19 @@ class App(tk.Tk):
         self.geometry("900x940")
         self.minsize(720, 560)
         self.cfg = load_cfg()
+        durl, dkey = default_server()
+        if durl and dkey and not self.cfg.get("url"):
+            self.cfg["url"], self.cfg["key"] = durl, dkey              # the shared project built into this copy of the app
+        if self.cfg.get("url") and self.cfg.get("key") and not self.cfg.get("room"):
+            self.cfg["room"] = new_room()
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
         FsState.enabled = bool(self.cfg.get("allow_fs", True))     # folder browsing from the phone
-        FsState.root = str(self.cfg.get("fs_root", "") or "")      # the folder chosen on this PC
+        roots = [r for r in self.cfg.get("fs_roots", []) if isinstance(r, str) and r]
+        old_root = str(self.cfg.get("fs_root", "") or "")           # v0.14 kept just one
+        if old_root and old_root not in roots:
+            roots.append(old_root)
+        FsState.roots = roots                                       # the folders chosen on this PC (the phone remembers all of them)
+        FsState.root = roots[-1] if roots else ""
         ExtractState.enabled = bool(self.cfg.get("allow_extract", True))
         ExtractState.dirs = [d for d in self.cfg.get("extract_dirs", []) if isinstance(d, str)]   # saved destination folders
         ExtractState.on_done = self.extract_finished
@@ -2047,17 +2208,17 @@ class App(tk.Tk):
         titles = ttk.Frame(header)
         titles.pack(side="left")
         ttk.Label(titles, text="PC Remote", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(titles, text=f"v{APP_VERSION}  \u00B7  build {BUILD}", style="Muted.TLabel").pack(anchor="w")
-        self.settings_btn = ttk.Button(header, text="\u2699  Settings", command=self.toggle_settings)
+        ttk.Label(titles, text=f"v{APP_VERSION}  ·  build {BUILD}", style="Muted.TLabel").pack(anchor="w")
+        self.settings_btn = ttk.Button(header, text="⚙  Settings", command=lambda: self.show_page("settings"))
         self.settings_btn.pack(side="right")
-        Tooltip(self.settings_btn, "Connection and permissions")
+        Tooltip(self.settings_btn, "Permissions, server and start-up")
         self.status = ttk.Label(header, text="Not configured", foreground=PAL["err"], style="Status.TLabel")
         self.status.pack(side="right", padx=10)
         self.countdown = ttk.Label(header, text="", style="Alert.TLabel")      # "Click in 3..." banner: only shown while a delayed action counts down
         # small indicators: is the PC online (reaching the server / phone), is it charging. Banner on the right: new zip / download finished.
         info = ttk.Frame(self)
         info.pack(fill="x", padx=16, pady=(0, 6))
-        self.online_lbl = ttk.Label(info, text="\u25CF Offline", style="Ind.TLabel", foreground=PAL["err"])
+        self.online_lbl = ttk.Label(info, text="● Offline", style="Ind.TLabel", foreground=PAL["err"])
         self.online_lbl.pack(side="left", padx=(0, 14))
         Tooltip(self.online_lbl, "Online = this PC can reach the server, so the phone can control it")
         self.power_lbl = ttk.Label(info, text="Power: ...", style="Ind.TLabel", foreground=PAL["muted"])
@@ -2065,229 +2226,25 @@ class App(tk.Tk):
         Tooltip(self.power_lbl, "Charging / plugged in / on battery (this is also what the phone shows)")
         self.banner = ttk.Label(info, text="", style="BannerOk.TLabel")
 
-        # ---- card 1: screen and sound ----
-        c1 = self.card("Screen and sound")
-        self.tool_button(c1, "\U0001F4F7  Screenshot", "Take a screenshot now", lambda: self.run_action("screenshot", "PC"), accent=True)
-        self.tool_button(c1, "\U0001F5A5  Display info", "Show screen size and scaling", lambda: self.run_action("display:info", "PC"))
-        self.tool_button(c1, "\U0001F4C1  Screenshots", "Open the screenshots folder", self.open_shots_folder)
-        ttk.Separator(c1, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
-        self.tool_button(c1, "\U0001F507  Mute", "Mute / unmute", lambda: self.run_action("volume:mute", "PC"))
-        self.vol_var = tk.IntVar(value=self.cfg.get("volume", 50))
-        scale = ttk.Scale(c1, from_=0, to=100, length=150, variable=self.vol_var, command=self.on_volume_drag, style="Card.Horizontal.TScale")
-        scale.pack(side="left", padx=(8, 0))
-        self.vol_label = ttk.Label(c1, width=5, anchor="w", text=f"{self.vol_var.get()}%", style="Card.TLabel")
-        self.vol_label.pack(side="left", padx=(6, 0))
-        scale.bind("<ButtonRelease-1>", self.on_volume_release)
-        Tooltip(scale, "Volume (release to apply)")
-
-        # ---- card 2: mouse. X/Y are a percent of the screen, or pixels ----
-        c2 = self.card("Mouse")
-        self.mx_var, self.my_var, self.munit = tk.StringVar(value="50"), tk.StringVar(value="50"), tk.StringVar(value="%")
-        for lbl, var in (("X", self.mx_var), ("Y", self.my_var)):
-            ttk.Label(c2, text=lbl, style="Card.TLabel").pack(side="left", padx=(0, 4))
-            entry = ttk.Entry(c2, textvariable=var, width=6)
-            entry.pack(side="left", padx=(0, 10))
-            entry.bind("<Return>", lambda _e: self.go_mouse())
-        unit_btn = ttk.Button(c2, width=3, textvariable=self.munit, command=self.toggle_unit)
-        unit_btn.pack(side="left", padx=(0, 6))
-        Tooltip(unit_btn, "Click to switch between % of screen and pixels")
-        self.tool_button(c2, "Move  \u25B6", "Move the mouse pointer to X, Y", self.go_mouse, accent=True)
-        ttk.Separator(c2, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
-        self.tool_button(c2, "Click", "Left-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("left"))
-        self.tool_button(c2, "Right-click", "Right-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("right"))
-        self.tool_button(c2, "Double-click", "Double-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("double"))
-
-        # ---- card 3: keyboard shortcuts + sharing copied text with the phone ----
-        c3card = self.card("Keyboard and clipboard")
-        c3 = ttk.Frame(c3card, style="Card.TFrame")
-        c3.pack(fill="x", pady=(0, 6))
-        self.tool_button(c3, "\u23CE  Enter", "Press Enter in the window you click into, after a 3 second delay",
-                         lambda: self.delayed_action("enter", "Enter", "click into the window first"))
-        self.tool_button(c3, "Select all", "Ctrl+A in the window you click into, after a 3 second delay",
-                         lambda: self.delayed_action("select:all", "Select all (Ctrl+A)", "click into the window first"))
-        self.tool_button(c3, "Copy", "Ctrl+C in the window you click into, after a 3 second delay",
-                         lambda: self.delayed_action("copy", "Copy (Ctrl+C)", "click into the window first"))
-        ttk.Separator(c3, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
-        self.share_var = tk.BooleanVar(value=self.share_clip)
-        share_cb = ttk.Checkbutton(c3, text="Share copied text with phone", variable=self.share_var, command=self.on_share_toggle,
-                                   style="Card.TCheckbutton")
-        share_cb.pack(side="left", padx=(0, 8))
-        Tooltip(share_cb, "Text you copy on this PC is sent to the phone (not text from password managers)")
-        self.tool_button(c3, "Send clipboard now", "Send the text that is on this PC's clipboard to the phone right now (also a quick test)",
-                         self.share_clipboard_now)
-        c3b = ttk.Frame(c3card, style="Card.TFrame")
-        c3b.pack(fill="x")
-        ttk.Label(c3b, text="Shortcut", style="Card.TLabel").pack(side="left", padx=(0, 6))
-        self.keys_var = tk.StringVar(value=str(self.cfg.get("last_keys", "ctrl+shift+t")))
-        keys_entry = ttk.Entry(c3b, textvariable=self.keys_var, width=22)
-        keys_entry.pack(side="left", padx=(0, 6))
-        keys_entry.bind("<Return>", lambda _e: self.press_shortcut())
-        Tooltip(keys_entry, "e.g. ctrl+z, ctrl+shift+t, alt+tab, win+d, f5, ctrl+k ctrl+c (one after the other), down*5")
-        self.tool_button(c3b, "Press", "Press this shortcut in the window you click into, after a 3 second delay", self.press_shortcut)
-        ttk.Label(c3b, text="The phone can send any shortcut too (keys:...)", style="CardMuted.TLabel").pack(side="left", padx=(10, 0))
-
-        # ---- card: remote control (lock this PC's own keyboard/mouse, remote cursor, live view) ----
-        c5 = self.card("Remote control")
-        r5a = ttk.Frame(c5, style="Card.TFrame")
-        r5a.pack(fill="x", pady=(0, 6))
-        self.lock_var = tk.BooleanVar(value=InputLock.armed)
-        lock_cb = ttk.Checkbutton(r5a, text="Lock this PC's keyboard and mouse while the phone is controlling it; unlock after",
-                                  variable=self.lock_var, command=self.on_lock_toggle, style="Card.TCheckbutton")
-        lock_cb.pack(side="left")
-        Tooltip(lock_cb, "Only the phone's commands work while locked. Ctrl+Alt+Del always works, and so does the unlock keys below.")
-        self.lock_idle_var = tk.StringVar(value=str(InputLock.idle_s))
-        lspin = ttk.Spinbox(r5a, from_=LOCK_IDLE_MIN, to=LOCK_IDLE_MAX, increment=10, width=5, textvariable=self.lock_idle_var,
-                            command=self.on_lock_idle_change)
-        lspin.pack(side="left", padx=6)
-        lspin.bind("<Return>", self.on_lock_idle_change)
-        lspin.bind("<FocusOut>", self.on_lock_idle_change)
-        ttk.Label(r5a, text="s without phone commands", style="Card.TLabel").pack(side="left")
-        self.lock_state_lbl = ttk.Label(r5a, text="", style="Ind.TLabel")
-        self.lock_state_lbl.configure(background=PAL["card"])
-        self.lock_state_lbl.pack(side="right")
-        r5b = ttk.Frame(c5, style="Card.TFrame")
-        r5b.pack(fill="x", pady=(0, 6))
-        ttk.Label(r5b, text="Unlock on this PC with", style="Card.TLabel").pack(side="left", padx=(0, 6))
-        self.unlock_var = tk.StringVar(value=self.unlock_text)
-        un_entry = ttk.Entry(r5b, textvariable=self.unlock_var, width=20, show="\u2022")
-        un_entry.pack(side="left")
-        un_entry.bind("<Return>", self.on_unlock_change)
-        un_entry.bind("<FocusOut>", self.on_unlock_change)
-        Tooltip(un_entry, "Keep this secret: whoever presses it at the PC gets control back. Example: ctrl+alt+shift+u")
-        self.unlock_show = False
-
-        def toggle_show():
-            self.unlock_show = not self.unlock_show
-            un_entry.config(show="" if self.unlock_show else "\u2022")
-        ttk.Button(r5b, text="Show", width=6, command=toggle_show).pack(side="left", padx=(4, 0))
-        ttk.Separator(r5b, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
-        self.live_lbl = ttk.Label(r5b, text="Live view: off", style="CardMuted.TLabel")
-        self.live_lbl.pack(side="left")
-        Tooltip(self.live_lbl, "Started from the phone (Live switch on the Remote screen); stops by itself when the phone stops watching")
-        r5c = ttk.Frame(c5, style="Card.TFrame")
-        r5c.pack(fill="x")
-        self.cursor_var = tk.BooleanVar(value=self.cursor_on)
-        cur_cb = ttk.Checkbutton(r5c, text="Show a remote cursor with a name tag while the phone is in control", variable=self.cursor_var,
-                                 command=self.on_cursor_toggle, style="Card.TCheckbutton")
-        cur_cb.pack(side="left", padx=(0, 14))
-        Tooltip(cur_cb, "A blue pointer with a tag showing the phone's name and the last command. It also shows in screenshots and the live view.")
-        self.cursor_hide_var = tk.BooleanVar(value=self.cursor_hide_pointer)
-        ch_cb = ttk.Checkbutton(r5c, text="Hide the normal pointer meanwhile", variable=self.cursor_hide_var,
-                                command=self.on_cursor_toggle, style="Card.TCheckbutton")
-        ch_cb.pack(side="left")
-        Tooltip(ch_cb, "The normal Windows pointer is put back as soon as the remote cursor goes away (and if the app ever crashes, at its next start)")
-
-        # ---- card 4: idle overlay wallpaper + keep the PC awake ----
-        c4 = self.card("Idle overlay and sleep")
-        r1 = ttk.Frame(c4, style="Card.TFrame")
-        r1.pack(fill="x", pady=(0, 6))
-        self.ov_var = tk.BooleanVar(value=self.overlay_on)
-        ttk.Checkbutton(r1, text="Cover the whole screen with a wallpaper after", variable=self.ov_var, command=self.on_overlay_toggle,
-                        style="Card.TCheckbutton").pack(side="left")
-        self.ov_delay_var = tk.StringVar(value=str(self.overlay_delay))
-        spin = ttk.Spinbox(r1, from_=OVERLAY_MIN_S, to=OVERLAY_MAX_S, increment=5, width=5, textvariable=self.ov_delay_var, command=self.on_delay_change)
-        spin.pack(side="left", padx=6)
-        spin.bind("<Return>", self.on_delay_change)
-        spin.bind("<FocusOut>", self.on_delay_change)
-        ttk.Label(r1, text="seconds without activity", style="Card.TLabel").pack(side="left", padx=(0, 10))
-        self.tool_button(r1, "Preview", "Show the overlay in 2 seconds (keep the mouse still; it clears on the next move)", self.preview_overlay)
-        Tooltip(spin, "Seconds of no keyboard/mouse use (and no phone command) before the overlay comes back")
-        r2 = ttk.Frame(c4, style="Card.TFrame")
-        r2.pack(fill="x", pady=(0, 6))
-        ttk.Label(r2, text="Wallpaper:", style="Card.TLabel").pack(side="left", padx=(0, 6))
-        self.ov_img_label = ttk.Label(r2, text=os.path.basename(self.overlay_image) if self.overlay_image else "built-in (dark, with a clock)",
-                                      style="CardMuted.TLabel")
-        self.ov_img_label.pack(side="left", padx=(0, 10))
-        self.tool_button(r2, "Choose image...", "Pick a PNG or GIF picture", self.choose_wallpaper)
-        self.tool_button(r2, "Use built-in", "Go back to the built-in wallpaper", self.default_wallpaper)
-        r3 = ttk.Frame(c4, style="Card.TFrame")
-        r3.pack(fill="x")
-        self.aw_var = tk.BooleanVar(value=self.awake_on)
-        aw_cb = ttk.Checkbutton(r3, text="Prevent the PC from going to sleep", variable=self.aw_var, command=self.on_awake_toggle, style="Card.TCheckbutton")
-        aw_cb.pack(side="left", padx=(0, 16))
-        Tooltip(aw_cb, "Stops Windows' automatic sleep timer. Nothing runs in the background; closing this app ends it.")
-        self.aws_var = tk.BooleanVar(value=self.awake_screen)
-        aws_cb = ttk.Checkbutton(r3, text="Keep the screen on too", variable=self.aws_var, command=self.on_awake_toggle, style="Card.TCheckbutton")
-        aws_cb.pack(side="left")
-        Tooltip(aws_cb, "Also stops the screen from turning off (otherwise it may turn off, and a locked screen cannot be captured)")
-
-        # ---- settings (hidden once configured, to save space) ----
-        self.settings = ttk.LabelFrame(self, text="Settings", style="Card.TLabelframe", padding=(12, 8))
-        self.settings.columnconfigure(1, weight=1)
-        ttk.Label(self.settings, text="Connection", style="CardHead.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
-        ttk.Label(self.settings, text="Supabase URL", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=2)
-        self.url_var = tk.StringVar(value=self.cfg.get("url", ""))
-        ttk.Entry(self.settings, textvariable=self.url_var).grid(row=1, column=1, sticky="ew", pady=2)
-        ttk.Label(self.settings, text="Anon / publishable key", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=2)
-        self.key_var = tk.StringVar(value=self.cfg.get("key", ""))
-        ttk.Entry(self.settings, textvariable=self.key_var, show="\u2022").grid(row=2, column=1, sticky="ew", pady=2)
-        row = ttk.Frame(self.settings, style="Card.TFrame")
-        row.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 2))
-        ttk.Button(row, text="Save and create pairing string", style="Accent.TButton", command=self.save).pack(side="left")
-        ttk.Button(row, text="Copy pairing string", command=self.copy_pairing).pack(side="left", padx=6)
-        ttk.Button(row, text="New code (unpairs phone)", command=self.regenerate).pack(side="left")
-        self.pair_label = ttk.Label(self.settings, text="", style="CardMuted.TLabel", justify="left")
-        self.pair_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 6))
-        ttk.Separator(self.settings, orient="horizontal").grid(row=5, column=0, columnspan=2, sticky="ew", pady=4)
-        ttk.Label(self.settings, text="What the phone may do", style="CardHead.TLabel").grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 4))
-        self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
-        ttk.Checkbutton(self.settings, variable=self.run_var, command=self.save_run_setting, style="Card.TCheckbutton",
-                        text="Run commands (screenshot, live view, volume, mouse, click, keys, select all, copy, paste, overlay, keep-awake, input lock, cursor, display info)").grid(
-            row=7, column=0, columnspan=2, sticky="w", pady=1)
-        self.fs_var = tk.BooleanVar(value=FsState.enabled)
-        ttk.Checkbutton(self.settings, variable=self.fs_var, command=self.save_fs_setting, style="Card.TCheckbutton",
-                        text="Browse the shared folder (folder and file NAMES only, never file contents)").grid(
-            row=8, column=0, columnspan=2, sticky="w", pady=1)
-        self.extract_var = tk.BooleanVar(value=ExtractState.enabled)
-        ttk.Checkbutton(self.settings, variable=self.extract_var, command=self.save_extract_setting, style="Card.TCheckbutton",
-                        text="Extract zip files (only into the saved folders; existing files are overwritten)").grid(
-            row=9, column=0, columnspan=2, sticky="w", pady=1)
-        self.zip_var = tk.BooleanVar(value=ZipState.enabled)
-        ttk.Checkbutton(self.settings, variable=self.zip_var, command=self.save_zip_setting, style="Card.TCheckbutton",
-                        text="Download zip files uploaded from the phone (saved in the zip folder only; never opened or extracted)").grid(
-            row=10, column=0, columnspan=2, sticky="w", pady=1)
-        self.fetch_var = tk.BooleanVar(value=FetchState.enabled)
-        ttk.Checkbutton(self.settings, variable=self.fetch_var, command=self.save_fetch_setting, style="Card.TCheckbutton",
-                        text=f"Send files to the phone when it asks (only from the shared folder, up to {fmt_size(FETCH_MAX_BYTES)})").grid(
-            row=11, column=0, columnspan=2, sticky="w", pady=1)
-        ttk.Separator(self.settings, orient="horizontal").grid(row=12, column=0, columnspan=2, sticky="ew", pady=4)
-        ttk.Label(self.settings, text="This PC", style="CardHead.TLabel").grid(row=13, column=0, columnspan=2, sticky="w", pady=(2, 4))
+        # ---- the tabs. Control, Remote, Pairing and Settings scroll when the window is small. ----
         first_run = "autostart" not in self.cfg
-        self.autostart_var = tk.BooleanVar(value=bool(self.cfg.get("autostart", True)))
-        ttk.Checkbutton(self.settings, variable=self.autostart_var, command=self.save_autostart_setting, style="Card.TCheckbutton",
-                        text="Start PC Remote when Windows starts (opens minimized, like Discord)").grid(
-            row=14, column=0, columnspan=2, sticky="w", pady=1)
-
-        # ---- tabs: Log | Files ----
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=16, pady=(2, 14))
-        frame = ttk.Frame(self.notebook, style="Card.TFrame")
-        self.notebook.add(frame, text="  Activity log  ")
+        self.pages = {}
+        self.build_control_page()
+        self.build_remote_page()
         self.build_files_tab()
         self.build_zips_tab()
-        logbar = ttk.Frame(frame, style="Card.TFrame")
-        logbar.pack(side="top", fill="x", padx=8, pady=(6, 0))
-        ttk.Label(logbar, text="What the phone asked for, and what happened", style="CardMuted.TLabel").pack(side="left")
-        clear_b = ttk.Button(logbar, text="Clear", command=self.clear_log)
-        clear_b.pack(side="right")
-        self.text = tk.Text(frame, state="disabled", wrap="word", font=("Consolas", 10), relief="flat", borderwidth=0,
-                            background=PAL["card"], foreground=PAL["text"], padx=12, pady=8, spacing1=1, spacing3=1,
-                            highlightthickness=0, insertbackground=PAL["text"])
-        sb = ttk.Scrollbar(frame, command=self.text.yview)
-        self.text.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.text.pack(side="left", fill="both", expand=True)
-        self.text.tag_configure("head", foreground=PAL["muted"])
-        self.text.tag_configure("ok", foreground=PAL["ok"])
-        self.text.tag_configure("warn", foreground=PAL["warn"])
-        self.text.tag_configure("err", foreground=PAL["err"])
-        self.text.tag_configure("dim", foreground=PAL["muted"])
+        self.build_pairing_page()
+        self.build_settings_page()
+        self.build_activity_page()
+        self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_changed)
 
         self.log(f"PC Remote MVP v{APP_VERSION} (build {BUILD})\nFeatures: {FEATURES}\n", "dim")
         self.log(f"Copied-text sharing with the phone: {'ON' if self.share_clip else 'OFF'} (checkbox under the toolbar)\n\n", "dim")
         self.refresh_pairing_label()
-        if not self.pairing_string():
-            self.toggle_settings()          # first run: show the setup form
+        if not self.cfg.get("phones") and not self.cfg.get("account"):
+            self.show_page("pairing")       # first run: start on the Pairing tab (it asks for a username and password)
         if IS_WIN:
             ClipState.owner = self.winfo_id()      # a real window must own clipboard data that we set
         self.after(200, self.drain)
@@ -2322,6 +2279,266 @@ class App(tk.Tk):
         if "--minimized" in sys.argv:
             self.after(200, self.iconify)                       # started by Windows at sign-in: stay out of the way
 
+    # ---- the pages ----
+    def new_page(self, key, title):
+        """A scrolling tab; returns the frame its cards go into."""
+        pg = ScrollPage(self.notebook)
+        self.notebook.add(pg, text=f"  {title}  ")
+        self.pages[key] = pg
+        return pg.body
+
+    def autowrap(self, lbl):
+        """A label that re-wraps its text to its own width, so nothing is ever cut off on the right."""
+        lbl.bind("<Configure>", lambda e: lbl.configure(wraplength=max(140, e.width - 4)))
+        return lbl
+
+    def note(self, parent, text, pad=(0, 0), indent=0):
+        lbl = ttk.Label(parent, text=text, style="CardMuted.TLabel", justify="left")
+        lbl.pack(fill="x", padx=(indent, 0), pady=pad)
+        return self.autowrap(lbl)
+
+    def option_row(self, parent, var, command, title, desc="", tip=None):
+        """A tick box with its explanation underneath (wrapped), instead of one very long line."""
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 8))
+        cb = ttk.Checkbutton(row, text=title, variable=var, command=command, style="Card.TCheckbutton")
+        cb.pack(anchor="w")
+        if tip:
+            Tooltip(cb, tip)
+        if desc:
+            self.note(row, desc, indent=24)
+        return row
+
+    def show_page(self, key):
+        pg = self.pages.get(key)
+        if pg is not None:
+            self.notebook.select(pg)
+            if hasattr(pg, "to_top"):
+                pg.to_top()
+
+    def build_control_page(self):
+        p = self.new_page("control", "Control")
+
+        # Screen and sound
+        c1 = self.card("Screen and sound", p)
+        self.tool_button(c1, "\U0001F4F7  Screenshot", "Take a screenshot now", lambda: self.run_action("screenshot", "PC"), accent=True)
+        self.tool_button(c1, "\U0001F5A5  Display info", "Show screen size and scaling", lambda: self.run_action("display:info", "PC"))
+        self.tool_button(c1, "\U0001F4C1  Screenshots", "Open the screenshots folder", self.open_shots_folder)
+        c1b = ttk.Frame(c1.master, style="Card.TFrame")
+        c1b.pack(fill="x", pady=(8, 0))
+        self.tool_button(c1b, "\U0001F507  Mute", "Mute / unmute", lambda: self.run_action("volume:mute", "PC"))
+        self.vol_var = tk.IntVar(value=self.cfg.get("volume", 50))
+        scale = ttk.Scale(c1b, from_=0, to=100, length=220, variable=self.vol_var, command=self.on_volume_drag, style="Card.Horizontal.TScale")
+        scale.pack(side="left", padx=(8, 0))
+        self.vol_label = ttk.Label(c1b, width=5, anchor="w", text=f"{self.vol_var.get()}%", style="Card.TLabel")
+        self.vol_label.pack(side="left", padx=(6, 0))
+        scale.bind("<ButtonRelease-1>", self.on_volume_release)
+        Tooltip(scale, "Volume (release to apply)")
+
+        # Mouse. X/Y are a percent of the screen, or pixels
+        c2 = self.card("Mouse", p)
+        self.mx_var, self.my_var, self.munit = tk.StringVar(value="50"), tk.StringVar(value="50"), tk.StringVar(value="%")
+        m1 = ttk.Frame(c2, style="Card.TFrame")
+        m1.pack(fill="x")
+        for lbl, var in (("X", self.mx_var), ("Y", self.my_var)):
+            ttk.Label(m1, text=lbl, style="Card.TLabel").pack(side="left", padx=(0, 4))
+            entry = ttk.Entry(m1, textvariable=var, width=6)
+            entry.pack(side="left", padx=(0, 10))
+            entry.bind("<Return>", lambda _e: self.go_mouse())
+        unit_btn = ttk.Button(m1, width=3, textvariable=self.munit, command=self.toggle_unit)
+        unit_btn.pack(side="left", padx=(0, 6))
+        Tooltip(unit_btn, "Click to switch between % of screen and pixels")
+        self.tool_button(m1, "Move  ▶", "Move the mouse pointer to X, Y", self.go_mouse, accent=True)
+        m2 = ttk.Frame(c2.master, style="Card.TFrame")
+        m2.pack(fill="x", pady=(8, 0))
+        self.tool_button(m2, "Click", "Left-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("left"))
+        self.tool_button(m2, "Right-click", "Right-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("right"))
+        self.tool_button(m2, "Double-click", "Double-click at the pointer's position, after a 3 second delay", lambda: self.delayed_click("double"))
+        self.note(c2.master, "Clicks wait 3 seconds so you can move the pointer onto the target first.", pad=(6, 0))
+
+        # Keyboard and clipboard
+        c3 = self.card("Keyboard", p)
+        k1 = ttk.Frame(c3, style="Card.TFrame")
+        k1.pack(fill="x")
+        self.tool_button(k1, "⏎  Enter", "Press Enter in the window you click into, after a 3 second delay",
+                         lambda: self.delayed_action("enter", "Enter", "click into the window first"))
+        self.tool_button(k1, "Select all", "Ctrl+A in the window you click into, after a 3 second delay",
+                         lambda: self.delayed_action("select:all", "Select all (Ctrl+A)", "click into the window first"))
+        self.tool_button(k1, "Copy", "Ctrl+C in the window you click into, after a 3 second delay",
+                         lambda: self.delayed_action("copy", "Copy (Ctrl+C)", "click into the window first"))
+        k2 = ttk.Frame(c3.master, style="Card.TFrame")
+        k2.pack(fill="x", pady=(8, 0))
+        ttk.Label(k2, text="Shortcut", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.keys_var = tk.StringVar(value=str(self.cfg.get("last_keys", "ctrl+shift+t")))
+        keys_entry = ttk.Entry(k2, textvariable=self.keys_var, width=24)
+        keys_entry.pack(side="left", padx=(0, 6))
+        keys_entry.bind("<Return>", lambda _e: self.press_shortcut())
+        Tooltip(keys_entry, "e.g. ctrl+z, ctrl+shift+t, alt+tab, win+d, f5, ctrl+k ctrl+c (one after the other), down*5")
+        self.tool_button(k2, "Press", "Press this shortcut in the window you click into, after a 3 second delay", self.press_shortcut)
+        self.note(c3.master, "The phone can send any shortcut too (keys:...). Pressing waits 3 seconds so you can click into the target window.", pad=(6, 0))
+
+        # Clipboard
+        c3c = self.card("Clipboard", p)
+        self.share_var = tk.BooleanVar(value=self.share_clip)
+        self.option_row(c3c, self.share_var, self.on_share_toggle, "Share copied text with the phone",
+                        "Text you copy on this PC is sent to the phone (never text from password managers).")
+        self.tool_button(c3c, "Send clipboard now", "Send the text that is on this PC's clipboard to the phone right now (also a quick test)",
+                         self.share_clipboard_now)
+
+    def build_remote_page(self):
+        p = self.new_page("remote", "Remote")
+
+        # Local lock
+        c = self.card("Lock this PC while the phone is in control", p)
+        self.lock_var = tk.BooleanVar(value=InputLock.armed)
+        self.option_row(c, self.lock_var, self.on_lock_toggle, "Lock this PC's keyboard and mouse while the phone is controlling it",
+                        "Only the phone's commands work meanwhile, so nobody can use the PC. Ctrl+Alt+Del always works, and so do your unlock keys below.")
+        r = ttk.Frame(c, style="Card.TFrame")
+        r.pack(fill="x", pady=(0, 6))
+        ttk.Label(r, text="Give the PC back after", style="Card.TLabel").pack(side="left")
+        self.lock_idle_var = tk.StringVar(value=str(InputLock.idle_s))
+        lspin = ttk.Spinbox(r, from_=LOCK_IDLE_MIN, to=LOCK_IDLE_MAX, increment=10, width=5, textvariable=self.lock_idle_var,
+                            command=self.on_lock_idle_change)
+        lspin.pack(side="left", padx=6)
+        lspin.bind("<Return>", self.on_lock_idle_change)
+        lspin.bind("<FocusOut>", self.on_lock_idle_change)
+        ttk.Label(r, text="seconds without phone commands", style="Card.TLabel").pack(side="left")
+        r2 = ttk.Frame(c, style="Card.TFrame")
+        r2.pack(fill="x", pady=(0, 4))
+        ttk.Label(r2, text="Unlock on this PC with", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.unlock_var = tk.StringVar(value=self.unlock_text)
+        un_entry = ttk.Entry(r2, textvariable=self.unlock_var, width=20, show="•")
+        un_entry.pack(side="left")
+        un_entry.bind("<Return>", self.on_unlock_change)
+        un_entry.bind("<FocusOut>", self.on_unlock_change)
+        Tooltip(un_entry, "Keep this secret: whoever presses it at the PC gets control back. Example: ctrl+alt+shift+u")
+        self.unlock_show = False
+
+        def toggle_show():
+            self.unlock_show = not self.unlock_show
+            un_entry.config(show="" if self.unlock_show else "•")
+        ttk.Button(r2, text="Show", width=6, command=toggle_show).pack(side="left", padx=(4, 0))
+        self.lock_state_lbl = ttk.Label(c, text="", style="Ind.TLabel")
+        self.lock_state_lbl.configure(background=PAL["card"])
+        self.lock_state_lbl.pack(anchor="w", pady=(4, 0))
+
+        # Remote cursor
+        c = self.card("Remote cursor", p)
+        self.cursor_var = tk.BooleanVar(value=self.cursor_on)
+        self.option_row(c, self.cursor_var, self.on_cursor_toggle, "Show a remote cursor with a name tag while the phone is in control",
+                        "A blue pointer with a tag showing the phone's name and the last command. It also shows in screenshots and the live view.")
+        self.cursor_hide_var = tk.BooleanVar(value=self.cursor_hide_pointer)
+        self.option_row(c, self.cursor_hide_var, self.on_cursor_toggle, "Hide the normal pointer meanwhile",
+                        "The normal Windows pointer is put back as soon as the remote cursor goes away (and if the app ever crashes, at its next start).")
+
+        # Live view
+        c = self.card("Live view", p)
+        self.live_lbl = ttk.Label(c, text="Live view: off", style="Card.TLabel")
+        self.live_lbl.pack(anchor="w")
+        self.note(c, "Started from the phone (the Live switch on its Remote screen). Nothing is captured until then, and it stops by itself "
+                     "about 20 seconds after the phone stops watching.", pad=(2, 0))
+
+        # Idle overlay
+        c4 = self.card("Idle overlay", p)
+        r1 = ttk.Frame(c4, style="Card.TFrame")
+        r1.pack(fill="x", pady=(0, 6))
+        self.ov_var = tk.BooleanVar(value=self.overlay_on)
+        ttk.Checkbutton(r1, text="Cover the whole screen with a wallpaper after", variable=self.ov_var, command=self.on_overlay_toggle,
+                        style="Card.TCheckbutton").pack(side="left")
+        self.ov_delay_var = tk.StringVar(value=str(self.overlay_delay))
+        spin = ttk.Spinbox(r1, from_=OVERLAY_MIN_S, to=OVERLAY_MAX_S, increment=5, width=5, textvariable=self.ov_delay_var, command=self.on_delay_change)
+        spin.pack(side="left", padx=6)
+        spin.bind("<Return>", self.on_delay_change)
+        spin.bind("<FocusOut>", self.on_delay_change)
+        ttk.Label(r1, text="seconds", style="Card.TLabel").pack(side="left")
+        Tooltip(spin, "Seconds of no keyboard/mouse use (and no phone command) before the overlay comes back")
+        self.note(c4, "Counted from the last keyboard, mouse or phone activity.", pad=(0, 6), indent=24)
+        r2 = ttk.Frame(c4, style="Card.TFrame")
+        r2.pack(fill="x")
+        ttk.Label(r2, text="Wallpaper:", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.ov_img_label = ttk.Label(r2, text=os.path.basename(self.overlay_image) if self.overlay_image else "built-in (dark, with a clock)",
+                                      style="CardMuted.TLabel")
+        self.ov_img_label.pack(side="left", padx=(0, 10))
+        r3 = ttk.Frame(c4.master, style="Card.TFrame")
+        r3.pack(fill="x", pady=(8, 0))
+        self.tool_button(r3, "Choose image...", "Pick a PNG or GIF picture", self.choose_wallpaper)
+        self.tool_button(r3, "Use built-in", "Go back to the built-in wallpaper", self.default_wallpaper)
+        self.tool_button(r3, "Preview", "Show the overlay in 2 seconds (keep the mouse still; it clears on the next move)", self.preview_overlay)
+
+        # Keep awake
+        c6 = self.card("Sleep", p)
+        self.aw_var = tk.BooleanVar(value=self.awake_on)
+        self.option_row(c6, self.aw_var, self.on_awake_toggle, "Prevent the PC from going to sleep",
+                        "Stops Windows' automatic sleep timer. Nothing runs in the background; closing this app ends it.")
+        self.aws_var = tk.BooleanVar(value=self.awake_screen)
+        self.option_row(c6, self.aws_var, self.on_awake_toggle, "Keep the screen on too",
+                        "Otherwise the screen may turn off, and a locked screen cannot be captured.")
+
+    def build_settings_page(self):
+        p = self.new_page("settings", "Settings")
+
+        c = self.card("Server", p)
+        url, key = default_server()
+        self.url_var = tk.StringVar(value=self.cfg.get("url", ""))
+        self.key_var = tk.StringVar(value=self.cfg.get("key", ""))
+        if url and key:
+            self.note(c, f"This app uses the shared server {url.replace('https://', '')}. There is nothing to set up: "
+                         "create your account on the Pairing tab and scan the code with the phone.")
+        else:
+            self.note(c, "No shared server is built into this copy of the app, so enter the Supabase address and key of the project you want to use. "
+                         "(To build one in, fill in pc/project_config.py before building.)", pad=(0, 6))
+            ttk.Label(c, text="Supabase URL", style="Card.TLabel").pack(anchor="w")
+            ttk.Entry(c, textvariable=self.url_var).pack(fill="x", pady=(2, 6))
+            ttk.Label(c, text="Anon / publishable key", style="Card.TLabel").pack(anchor="w")
+            ttk.Entry(c, textvariable=self.key_var, show="•").pack(fill="x", pady=(2, 6))
+            ttk.Button(c, text="Save server", style="Accent.TButton", command=self.save).pack(anchor="w")
+
+        c = self.card("What the phone may do", p)
+        self.run_var = tk.BooleanVar(value=self.cfg.get("run_commands", True))
+        self.option_row(c, self.run_var, self.save_run_setting, "Run commands",
+                        "Screenshot, live view, volume, mouse, click, keys, select all, copy, paste, overlay, keep-awake, input lock, cursor, display info.")
+        self.fs_var = tk.BooleanVar(value=FsState.enabled)
+        self.option_row(c, self.fs_var, self.save_fs_setting, "Browse the shared folders",
+                        "Folder and file NAMES only, never file contents.")
+        self.extract_var = tk.BooleanVar(value=ExtractState.enabled)
+        self.option_row(c, self.extract_var, self.save_extract_setting, "Extract zip files",
+                        "Only into the saved folders; existing files are overwritten.")
+        self.zip_var = tk.BooleanVar(value=ZipState.enabled)
+        self.option_row(c, self.zip_var, self.save_zip_setting, "Download zip files uploaded from the phone",
+                        "Saved in the zip folder only; never opened or extracted.")
+        self.fetch_var = tk.BooleanVar(value=FetchState.enabled)
+        self.option_row(c, self.fetch_var, self.save_fetch_setting, "Send files to the phone when it asks",
+                        f"Only from the shared folders, up to {fmt_size(FETCH_MAX_BYTES)}.")
+
+        c = self.card("This PC", p)
+        self.autostart_var = tk.BooleanVar(value=bool(self.cfg.get("autostart", True)))
+        self.option_row(c, self.autostart_var, self.save_autostart_setting, "Start PC Remote when Windows starts",
+                        "Opens minimized, like Discord.")
+
+        c = self.card("About", p)
+        self.note(c, f"PC Remote v{APP_VERSION} (build {BUILD})\nSettings are kept in {CFG_DIR}")
+
+    def build_activity_page(self):
+        frame = ttk.Frame(self.notebook, style="Card.TFrame")
+        self.notebook.add(frame, text="  Activity  ")
+        logbar = ttk.Frame(frame, style="Card.TFrame")
+        logbar.pack(side="top", fill="x", padx=8, pady=(6, 0))
+        ttk.Label(logbar, text="What the phone asked for, and what happened", style="CardMuted.TLabel").pack(side="left")
+        clear_b = ttk.Button(logbar, text="Clear", command=self.clear_log)
+        clear_b.pack(side="right")
+        self.text = tk.Text(frame, state="disabled", wrap="word", font=("Consolas", 10), relief="flat", borderwidth=0,
+                            background=PAL["card"], foreground=PAL["text"], padx=12, pady=8, spacing1=1, spacing3=1,
+                            highlightthickness=0, insertbackground=PAL["text"])
+        sb = ttk.Scrollbar(frame, command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        self.text.tag_configure("head", foreground=PAL["muted"])
+        self.text.tag_configure("ok", foreground=PAL["ok"])
+        self.text.tag_configure("warn", foreground=PAL["warn"])
+        self.text.tag_configure("err", foreground=PAL["err"])
+        self.text.tag_configure("dim", foreground=PAL["muted"])
+
     # ---- small GUI helpers ----
     def apply_theme(self):
         """One flat, light look for the whole window (the 'clam' theme lets every colour be set)."""
@@ -2348,8 +2565,8 @@ class App(tk.Tk):
         style.configure("BannerWarn.TLabel", background="#FEF3C7", foreground="#92400E", padding=(10, 4), font=(UI_FONT, 10, "bold"))
         style.configure("BannerErr.TLabel", background="#FEE2E2", foreground="#991B1B", padding=(10, 4), font=(UI_FONT, 10, "bold"))
         style.configure("Alert.TLabel", background="#FEF3C7", foreground="#92400E", padding=(10, 5), font=(UI_FONT, 10, "bold"))
-        style.configure("TButton", background=P["card"], foreground=P["text"], padding=(12, 6), relief="flat", borderwidth=1, bordercolor=P["line"])
-        style.map("TButton", background=[("pressed", "#E5E7EB"), ("active", "#F3F4F6")], bordercolor=[("active", "#D1D5DB")])
+        style.configure("TButton", background="#F3F4F6", foreground=P["text"], padding=(12, 6), relief="flat", borderwidth=1, bordercolor="#D1D5DB")
+        style.map("TButton", background=[("pressed", "#D1D5DB"), ("active", "#E5E7EB")], bordercolor=[("active", "#9CA3AF")])
         style.configure("Accent.TButton", background=P["accent"], foreground="#FFFFFF", bordercolor=P["accent"])
         style.map("Accent.TButton", background=[("pressed", P["accent_dark"]), ("active", P["accent_dark"])],
                   bordercolor=[("active", P["accent_dark"])], foreground=[("disabled", "#BFDBFE")])
@@ -2369,10 +2586,10 @@ class App(tk.Tk):
         style.map("Treeview", background=[("selected", P["accent_soft"])], foreground=[("selected", P["text"])])
         style.configure("TScrollbar", background="#D1D5DB", troughcolor=P["card"], bordercolor=P["card"], arrowcolor=P["muted"])
 
-    def card(self, title):
-        """A white rounded-looking panel with a small heading; returns the frame the buttons go into."""
-        lf = ttk.LabelFrame(self, text=title, style="Card.TLabelframe", padding=(12, 8))
-        lf.pack(fill="x", padx=16, pady=(0, 8))
+    def card(self, title, parent):
+        """A white panel with a small heading; returns the frame the controls go into. (Its .master is the panel itself.)"""
+        lf = ttk.LabelFrame(parent, text=title, style="Card.TLabelframe", padding=(12, 8))
+        lf.pack(fill="x", padx=10, pady=(0, 10))
         inner = ttk.Frame(lf, style="Card.TFrame")
         inner.pack(fill="x")
         return inner
@@ -2439,12 +2656,6 @@ class App(tk.Tk):
         self.click_block_until = time.time() + 2.0
         self.run_action(command, "PC")
 
-    def toggle_settings(self):
-        if self.settings.winfo_manager():
-            self.settings.pack_forget()
-        else:
-            self.settings.pack(fill="x", padx=16, pady=(0, 8), before=self.notebook)
-
     def log(self, msg, tag=None):
         self.text.config(state="normal")
         self.text.insert("end", msg, tag) if tag else self.text.insert("end", msg)
@@ -2472,11 +2683,325 @@ class App(tk.Tk):
         c = self.cfg
         return f"{c['url']}|{c['key']}|{c['room']}" if c.get("url") and c.get("key") and c.get("room") else ""
 
-    def refresh_pairing_label(self):
-        if self.pairing_string():
-            self.pair_label.config(text=f"Pairing code: {self.cfg['room']}\nClick 'Copy pairing string' and paste it into the phone app.")
+    # ---- Pairing tab: needs the account password. Makes the one-time QR code / long text that the phone redeems. ----
+    def build_pairing_page(self):
+        body = self.new_page("pairing", "Pairing")
+        self.pair_unlocked = False
+        self.pair_unlocked_at = 0.0
+        self.pair_fail, self.pair_block_until = 0, 0.0
+        self.pair_gen, self.pair_token, self.pair_exp, self.pair_text = 0, None, 0.0, ""
+        self.pair_gate = ttk.Frame(body)
+        self.pair_main = ttk.Frame(body)
+        self.gate_user, self.gate_pw, self.gate_pw2 = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.gate_msg = None
+        self._build_pair_main()
+        self.render_pair_gate()
+        self.pair_gate.pack(fill="x")
+
+    def render_pair_gate(self):
+        for w in self.pair_gate.winfo_children():
+            w.destroy()
+        acct = self.cfg.get("account")
+        self.gate_pw.set("")
+        self.gate_pw2.set("")
+        if not acct:
+            c = self.card("Create your account", self.pair_gate)
+            self.note(c, "Pick a username and a password. They protect this Pairing tab (and the Pairing section of the phone app), so only you "
+                         "can make or scan pairing codes. They stay on this PC: nothing is sent to the server.", pad=(0, 8))
+            self.gate_user.set(self.gate_user.get() or clean_name(os.environ.get("USERNAME", "")))
+            ttk.Label(c, text="Username", style="Card.TLabel").pack(anchor="w")
+            ttk.Entry(c, textvariable=self.gate_user).pack(fill="x", pady=(2, 6))
+            ttk.Label(c, text=f"Password (at least {PW_MIN} characters)", style="Card.TLabel").pack(anchor="w")
+            e1 = ttk.Entry(c, textvariable=self.gate_pw, show="•")
+            e1.pack(fill="x", pady=(2, 6))
+            ttk.Label(c, text="Password again", style="Card.TLabel").pack(anchor="w")
+            e2 = ttk.Entry(c, textvariable=self.gate_pw2, show="•")
+            e2.pack(fill="x", pady=(2, 6))
+            e2.bind("<Return>", lambda _e: self.pair_create_account())
+            self.gate_msg = ttk.Label(c, text="", style="Card.TLabel", foreground=PAL["err"], justify="left")
+            self.gate_msg.pack(fill="x")
+            self.autowrap(self.gate_msg)
+            ttk.Button(c, text="Create account", style="Accent.TButton", command=self.pair_create_account).pack(anchor="w", pady=(6, 0))
         else:
-            self.pair_label.config(text="Enter URL and key, then click 'Save and create pairing string'.")
+            c = self.card("Sign in to pair a phone", self.pair_gate)
+            self.note(c, f"Account: {acct.get('user', '')}. Enter your password to make a pairing code.", pad=(0, 8))
+            ttk.Label(c, text="Password", style="Card.TLabel").pack(anchor="w")
+            e1 = ttk.Entry(c, textvariable=self.gate_pw, show="•")
+            e1.pack(fill="x", pady=(2, 6))
+            e1.bind("<Return>", lambda _e: self.pair_try_unlock())
+            self.gate_msg = ttk.Label(c, text="", style="Card.TLabel", foreground=PAL["err"], justify="left")
+            self.gate_msg.pack(fill="x")
+            self.autowrap(self.gate_msg)
+            row = ttk.Frame(c, style="Card.TFrame")
+            row.pack(fill="x", pady=(6, 0))
+            ttk.Button(row, text="Unlock", style="Accent.TButton", command=self.pair_try_unlock).pack(side="left")
+            ttk.Button(row, text="Forgot password...", command=self.pair_forgot).pack(side="left", padx=8)
+
+    def pair_create_account(self):
+        user = clean_name(self.gate_user.get())
+        problem = password_problem(user, self.gate_pw.get(), self.gate_pw2.get())
+        if problem:
+            self.gate_msg.config(text=problem)
+            return
+        self.cfg["account"] = make_account(user, self.gate_pw.get())
+        if not self.cfg.get("remote_name"):
+            self.cfg["remote_name"] = self.remote_name = user          # the name tag of the remote cursor
+        save_cfg(self.cfg)
+        self.pair_unlock()
+
+    def pair_try_unlock(self):
+        acct = self.cfg.get("account") or {}
+        wait = self.pair_block_until - time.time()
+        if wait > 0:
+            self.gate_msg.config(text=f"Too many wrong passwords. Try again in {int(wait) + 1} seconds.")
+            return
+        if check_password(acct, self.gate_pw.get()):
+            self.pair_fail = 0
+            self.pair_unlock()
+            return
+        self.pair_fail += 1
+        if self.pair_fail >= 5:
+            self.pair_block_until = time.time() + 30 * (self.pair_fail - 4)
+            self.gate_msg.config(text="Wrong password. Wait a little before trying again.")
+        else:
+            self.gate_msg.config(text="Wrong password.")
+        self.gate_pw.set("")
+
+    def pair_forgot(self):
+        if not messagebox.askyesno("PC Remote", "There is no way to recover a forgotten password.\n\nYou can start again: this removes the account AND "
+                                   "makes a new secret key, so every phone paired so far stops working until it is paired again.\n\nContinue?"):
+            return
+        self.cfg.pop("account", None)
+        self.cfg.pop("phones", None)
+        self.new_key()
+        self.render_pair_gate()
+
+    def pair_unlock(self):
+        self.pair_unlocked, self.pair_unlocked_at = True, time.time()
+        self.pair_gate.pack_forget()
+        self.refresh_pairing_label()
+        self.pair_main.pack(fill="x")
+        self.pages["pairing"].to_top()
+
+    def pair_lock(self):
+        self.pair_cancel()
+        self.pair_unlocked = False
+        self.pair_main.pack_forget()
+        self.render_pair_gate()
+        self.pair_gate.pack(fill="x")
+
+    def on_tab_changed(self, _e=None):
+        if self.pair_unlocked and self.notebook.select() != str(self.pages["pairing"]):
+            self.pair_lock()                                              # leaving the tab locks it again
+
+    def _build_pair_main(self):
+        m = self.pair_main
+        c = self.card("Pair a phone", m)
+        self.note(c, "On the phone: open Pairing, sign in, tap \"Scan code\" and point the camera at the code below. "
+                     "The code works once and only for 10 minutes. You can also copy the long text and paste it on the phone.", pad=(0, 8))
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(fill="x")
+        self.pair_btn = ttk.Button(row, text="Create pairing code", style="Accent.TButton", command=self.pair_create)
+        self.pair_btn.pack(side="left")
+        self.pair_cancel_btn = ttk.Button(row, text="Cancel", command=self.pair_cancel)
+        self.qr_box = ttk.Frame(c, style="Card.TFrame")
+        self.qr_canvas = tk.Canvas(self.qr_box, width=10, height=10, highlightthickness=1, highlightbackground=PAL["line"], background="#FFFFFF")
+        self.qr_canvas.pack(pady=(10, 6))
+        self.pair_status = ttk.Label(self.qr_box, text="", style="Card.TLabel", justify="left")
+        self.pair_status.pack(fill="x")
+        self.autowrap(self.pair_status)
+        self.pair_text_var = tk.StringVar()
+        trow = ttk.Frame(self.qr_box, style="Card.TFrame")
+        trow.pack(fill="x", pady=(6, 0))
+        ttk.Entry(trow, textvariable=self.pair_text_var, state="readonly").pack(side="left", fill="x", expand=True)
+        ttk.Button(trow, text="Copy long text", command=self.copy_pair_text).pack(side="left", padx=(6, 0))
+
+        c = self.card("This PC's connection", m)
+        self.pair_info = ttk.Label(c, text="", style="Card.TLabel", justify="left")
+        self.pair_info.pack(fill="x")
+        self.autowrap(self.pair_info)
+        self.pair_phones = ttk.Label(c, text="", style="CardMuted.TLabel", justify="left")
+        self.pair_phones.pack(fill="x", pady=(6, 0))
+        self.autowrap(self.pair_phones)
+        row = ttk.Frame(c.master, style="Card.TFrame")
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Button(row, text="New secret key (disconnects all phones)", command=self.regenerate).pack(side="left")
+
+        c = self.card("Account", m)
+        self.pair_user = ttk.Label(c, text="", style="Card.TLabel")
+        self.pair_user.pack(anchor="w")
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Button(row, text="Change password", command=self.pair_change_password).pack(side="left")
+        ttk.Button(row, text="Lock now", command=self.pair_lock).pack(side="left", padx=8)
+
+        c = self.card("Older phone app", m)
+        self.note(c, "Phones with an older version of the app (before v0.15) use one long text instead of a code. "
+                     "It contains the permanent secret key, so keep it private.", pad=(0, 6))
+        ttk.Button(c, text="Copy classic pairing string", command=self.copy_pairing).pack(anchor="w")
+
+    def refresh_pairing_label(self):
+        """Update the Pairing tab's connection card."""
+        if not hasattr(self, "pair_info"):
+            return
+        acct = self.cfg.get("account") or {}
+        self.pair_user.config(text=f"Signed in as {acct.get('user', '')}")
+        if self.server_ok():
+            host = self.cfg["url"].replace("https://", "")
+            self.pair_info.config(text=f"Server: {host}\nSecret key ends in ...{self.cfg.get('room', '')[-4:]}"
+                                       "  (the phone gets the full key through the pairing code; it is never shown)")
+        else:
+            self.pair_info.config(text="No server yet: open Settings and enter the project's address and key.")
+        phones = self.cfg.get("phones") or []
+        self.pair_phones.config(text=("Paired from this PC:\n" + "\n".join(f"  • {p.get('name', 'phone')}  -  {p.get('at', '')}" for p in phones[-8:]))
+                                if phones else "No phone has been paired with a code yet.")
+
+    def server_ok(self):
+        c = self.cfg
+        return bool(str(c.get("url", "")).startswith("https://") and c.get("key"))
+
+    def ensure_room(self):
+        if not self.cfg.get("room"):
+            self.cfg["room"] = new_room()
+            save_cfg(self.cfg)
+
+    def pair_create(self):
+        if not self.server_ok():
+            messagebox.showinfo("PC Remote", "There is no server yet. Open Settings and enter the project's address and key first.")
+            return
+        self.ensure_room()
+        self.pair_cancel()
+        self.pair_unlocked_at = time.time()
+        gen = self.pair_gen
+        token = secrets.token_urlsafe(24)
+        url, key, room = self.cfg["url"], self.cfg["key"], self.cfg["room"]
+        label = f"{(self.cfg.get('account') or {}).get('user', 'PC')}'s PC"[:60]
+        self.pair_btn.config(state="disabled")
+        self.pair_status.config(text="Making the code...")
+        self.qr_box.pack(fill="x")
+
+        def job():
+            try:
+                rpc(url, key, "create_pair_offer", {"p_token": token, "p_room": room, "p_label": label}, timeout=20)
+            except Exception as e:
+                hint = " - run supabase/upgrade_v015.sql in Supabase" if "404" in str(e) else ""
+                self.events.put(("pair", room, ("error", f"{str(e)[:150]}{hint}", gen)))
+                return
+            self.events.put(("pair", room, ("offer", (token, pair_payload(url, key, token, label)), gen)))
+        threading.Thread(target=job, daemon=True).start()
+
+    def pair_cancel(self):
+        self.pair_gen += 1                                                # also stops the background watcher and the countdown
+        self.pair_token, self.pair_text, self.pair_exp = None, "", 0.0
+        self.pair_text_var.set("")
+        self.qr_canvas.delete("all")
+        self.qr_box.pack_forget()
+        self.pair_cancel_btn.pack_forget()
+        self.pair_btn.config(state="normal")
+
+    def copy_pair_text(self):
+        if self.pair_text:
+            self.clipboard_clear()
+            self.clipboard_append(self.pair_text)
+            self.pair_status.config(text="Long text copied. Paste it into the phone's Pairing section.")
+
+    def on_pair_event(self, room, data):
+        kind, val, gen = data
+        if gen != self.pair_gen or room != self.cfg.get("room"):
+            return                                                         # an old code
+        if kind == "error":
+            self.pair_btn.config(state="normal")
+            self.pair_status.config(text=f"Could not make a code: {val}")
+        elif kind == "offer":
+            token, text = val
+            self.pair_token, self.pair_text, self.pair_exp = token, text, time.time() + PAIR_MINUTES * 60
+            self.pair_text_var.set(text)
+            self.qr_box.pack(fill="x")
+            try:
+                n = draw_qr(self.qr_canvas, text, 420)
+                self.qr_canvas.pack(pady=(10, 6))
+                if n > 97:
+                    self.pair_status.config(text="This code is dense. If the phone cannot scan it, use a shorter (sb_publishable_...) key or copy the long text.")
+            except Exception as e:
+                self.qr_canvas.pack_forget()
+                self.pair_status.config(text=f"Could not draw the QR code ({e}). Copy the long text instead.")
+            self.pair_cancel_btn.pack(side="left", padx=8)
+            self.pair_btn.config(state="disabled")
+            threading.Thread(target=self._pair_watch, args=(token, gen, room), daemon=True).start()
+            self._pair_tick(gen)
+        elif kind == "paired":
+            name = val or "a phone"
+            phones = self.cfg.setdefault("phones", [])
+            phones.append({"name": name[:60], "at": datetime.now().strftime("%d %b %H:%M")})
+            del phones[:-20]
+            save_cfg(self.cfg)
+            self.pair_cancel()
+            self.refresh_pairing_label()
+            self.log(f"[{datetime.now():%H:%M:%S}] ✔ Paired with {name}\n\n", "ok")
+            self.show_banner(f"✔ Paired with {name}", "ok", 8000)
+            self.qr_box.pack(fill="x")
+            self.qr_canvas.pack_forget()
+            self.pair_status.config(text=f"✔ Paired with {name}. You can close this tab or pair another phone.")
+        elif kind == "expired":
+            self.pair_cancel()
+            self.qr_box.pack(fill="x")
+            self.qr_canvas.pack_forget()
+            self.pair_status.config(text="That code has expired. Press \"Create pairing code\" for a new one.")
+
+    def _pair_watch(self, token, gen, room):
+        url, key = self.cfg.get("url"), self.cfg.get("key")
+        while gen == self.pair_gen and time.time() < self.pair_exp + 5:
+            try:
+                rows = rpc(url, key, "pair_offer_state", {"p_token": token}, timeout=15) or []
+                row = rows[0] if isinstance(rows, list) and rows else {}
+                state = row.get("state")
+                if state == "paired":
+                    self.events.put(("pair", room, ("paired", row.get("phone") or "", gen)))
+                    return
+                if state == "expired":
+                    self.events.put(("pair", room, ("expired", None, gen)))
+                    return
+            except Exception:
+                time.sleep(2)
+            time.sleep(2)
+
+    def _pair_tick(self, gen):
+        if gen != self.pair_gen or not self.pair_token:
+            return
+        left = int(self.pair_exp - time.time())
+        if left <= 0:
+            return
+        self.pair_status.config(text=f"Waiting for the phone...  {left // 60}:{left % 60:02d} left. Scan the code, or paste the long text on the phone.")
+        self.after(1000, self._pair_tick, gen)
+
+    def pair_change_password(self):
+        acct = self.cfg.get("account") or {}
+        win = tk.Toplevel(self)
+        win.title("Change password")
+        win.transient(self)
+        win.resizable(False, False)
+        win.configure(background=PAL["card"], padx=16, pady=14)
+        vals = {k: tk.StringVar() for k in ("old", "new", "again")}
+        for i, (k, label) in enumerate((("old", "Current password"), ("new", "New password"), ("again", "New password again"))):
+            ttk.Label(win, text=label, style="Card.TLabel").grid(row=i * 2, column=0, sticky="w", pady=(0 if i == 0 else 6, 0))
+            ttk.Entry(win, textvariable=vals[k], show="•", width=32).grid(row=i * 2 + 1, column=0, sticky="ew")
+        msg = ttk.Label(win, text="", style="Card.TLabel", foreground=PAL["err"])
+        msg.grid(row=6, column=0, sticky="w", pady=(6, 0))
+
+        def go():
+            if not check_password(acct, vals["old"].get()):
+                msg.config(text="The current password is wrong.")
+                return
+            problem = password_problem(acct.get("user", "ok"), vals["new"].get(), vals["again"].get())
+            if problem:
+                msg.config(text=problem)
+                return
+            self.cfg["account"] = make_account(acct.get("user", ""), vals["new"].get())
+            save_cfg(self.cfg)
+            win.destroy()
+            self.pair_status.config(text="Password changed (also change it on the phone if you want them to match).")
+        ttk.Button(win, text="Change", style="Accent.TButton", command=go).grid(row=7, column=0, sticky="w", pady=(10, 0))
+        win.grab_set()
 
     def save(self):
         url, key = self.url_var.get().strip().rstrip("/"), self.key_var.get().strip()
@@ -2489,6 +3014,7 @@ class App(tk.Tk):
         self.cfg.setdefault("room", new_room())
         save_cfg(self.cfg)
         self.refresh_pairing_label()
+        self.status.config(text="Server saved", foreground=PAL["accent"])
 
     def save_run_setting(self):
         self.cfg["run_commands"] = bool(self.run_var.get())
@@ -2517,30 +3043,47 @@ class App(tk.Tk):
     def regenerate(self):
         if not self.cfg.get("url"):
             return
-        if messagebox.askyesno("PC Remote", "Create a new code? The current phone will stop working until you re-pair."):
-            self.cfg["room"] = new_room()
-            save_cfg(self.cfg)
-            self.last_id = self.acked_id = 0
-            self.history_done = False
-            self.zip_rows, self.zip_seen, self.zip_progress = [], None, {}
-            self.render_zips()
-            self.hb_force = True
-            self.text.config(state="normal")
-            self.text.delete("1.0", "end")
-            self.text.config(state="disabled")
-            self.refresh_pairing_label()
+        if messagebox.askyesno("PC Remote", "Make a new secret key? Every phone paired so far stops working until it is paired again."):
+            self.new_key()
+
+    def new_key(self):
+        """A new room: old phones can no longer reach this PC, and everything stored on the server for the old room is wiped."""
+        old, url, key = self.cfg.get("room"), self.cfg.get("url"), self.cfg.get("key")
+        if old and url and key:
+            def wipe():
+                try:
+                    rpc(url, key, "forget_room", {"p_room": old}, timeout=20)
+                except Exception:
+                    pass                                                  # an old server without forget_room: nothing else to do
+            threading.Thread(target=wipe, daemon=True).start()
+        self.cfg["room"] = new_room()
+        self.cfg["phones"] = []
+        save_cfg(self.cfg)
+        self.last_id = self.acked_id = 0
+        self.history_done = False
+        self.zip_rows, self.zip_seen, self.zip_progress = [], None, {}
+        self.render_zips()
+        self.hb_force = True
+        self.text.config(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.config(state="disabled")
+        self.pair_cancel()
+        self.refresh_pairing_label()
 
     def copy_pairing(self):
         s = self.pairing_string()
         if s:
             self.clipboard_clear()
             self.clipboard_append(s)
-            self.status.config(text="Pairing string copied to clipboard", foreground=PAL["accent"])
+            self.pair_status.config(text="Classic pairing string copied (for phones with the older app).")
+            self.qr_box.pack(fill="x")
+            self.qr_canvas.pack_forget()
 
     # ---- Files tab: choose a folder, send its structure to the phone, show it here ----
     def build_files_tab(self):
         tab = ttk.Frame(self.notebook, style="Card.TFrame")
         self.files_tab = tab
+        self.pages["files"] = tab
         self.notebook.add(tab, text="  Files  ")
         bar = ttk.Frame(tab, style="Card.TFrame")
         bar.pack(fill="x", padx=10, pady=(10, 4))
@@ -2550,18 +3093,37 @@ class App(tk.Tk):
         self.fs_hidden_var = tk.BooleanVar(value=bool(self.cfg.get("fs_hidden", False)))
         ttk.Checkbutton(bar, text="Include hidden", variable=self.fs_hidden_var, command=self.save_fs_hidden,
                         style="Card.TCheckbutton").pack(side="left", padx=14)
-        self.fs_root_label = ttk.Label(tab, text=FsState.root or "No folder shared yet. Click the blue button, pick a folder, and it is sent to the phone.",
-                                       style="CardMuted.TLabel")
+        self.fs_root_label = ttk.Label(tab, text="", style="CardMuted.TLabel")
         self.fs_root_label.pack(fill="x", padx=12, pady=(0, 4))
+        self.autowrap(self.fs_root_label)
+        self.fs_update_label()
         box = ttk.Frame(tab, style="Card.TFrame")
         box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        panel = ttk.LabelFrame(box, text="Extract a zip into a saved folder", style="Card.TLabelframe", padding=8)
-        panel.pack(side="right", fill="y", padx=(10, 0))
+        side_page = ScrollPage(box)                              # scrolls when the window is short: nothing below the fold is out of reach
+        side_page.canvas.configure(width=300)
+        side_page.pack(side="right", fill="y", padx=(10, 0))
+        side = side_page.body
+        side_page.canvas.configure(background=PAL["card"])
+        side.configure(style="Card.TFrame")
+        shared = ttk.LabelFrame(side, text="Folders shared with the phone", style="Card.TLabelframe", padding=8)
+        shared.pack(fill="x", padx=(0, 4), pady=(0, 8))
+        self.shared_list = tk.Listbox(shared, height=3, width=30, exportselection=False, relief="flat", borderwidth=0, highlightthickness=1,
+                                      highlightbackground=PAL["line"], highlightcolor=PAL["accent"], selectbackground=PAL["accent_soft"],
+                                      selectforeground=PAL["text"], activestyle="none", font=(UI_FONT, 10))
+        self.shared_list.pack(fill="x", pady=2)
+        for r in FsState.roots:
+            self.shared_list.insert("end", r)
+        srow = ttk.Frame(shared, style="Card.TFrame")
+        srow.pack(fill="x", pady=(4, 0))
+        ttk.Button(srow, text="Send selected", command=self.fs_send_selected).pack(side="left")
+        ttk.Button(srow, text="Stop sharing", command=self.fs_unshare).pack(side="left", padx=6)
+        panel = ttk.LabelFrame(side, text="Extract a zip into a saved folder", style="Card.TLabelframe", padding=8)
+        panel.pack(fill="x", padx=(0, 4))
         ttk.Label(panel, text="1  Click a folder, then a .zip file\n2  Click a saved folder\n3  Extract", style="CardMuted.TLabel").pack(anchor="w", pady=(0, 6))
-        self.dest_list = tk.Listbox(panel, height=8, width=32, exportselection=False, relief="flat", borderwidth=0, highlightthickness=1,
+        self.dest_list = tk.Listbox(panel, height=4, width=30, exportselection=False, relief="flat", borderwidth=0, highlightthickness=1,
                                     highlightbackground=PAL["line"], highlightcolor=PAL["accent"], selectbackground=PAL["accent_soft"],
                                     selectforeground=PAL["text"], activestyle="none", font=(UI_FONT, 10))
-        self.dest_list.pack(fill="both", expand=True, pady=2)
+        self.dest_list.pack(fill="x", pady=2)
         row = ttk.Frame(panel, style="Card.TFrame")
         row.pack(fill="x", pady=(4, 0))
         ttk.Button(row, text="Add folder...", command=self.dest_add).pack(side="left")
@@ -2582,7 +3144,7 @@ class App(tk.Tk):
             self.fs_list_local(self.fs_path_of.get(sel[0], ""))          # clicking a folder lists its files here (not sent to the phone)
 
     def fs_list_local(self, path):
-        if not path or not FsState.root or not _fs_inside(path, FsState.root):
+        if not path or not FsState.allows(path):
             return
         try:
             folders, files, cut = _fs_list(path, bool(self.fs_hidden_var.get()))
@@ -2657,26 +3219,59 @@ class App(tk.Tk):
         if self.cfg.get("url"):
             save_cfg(self.cfg)
 
+    def fs_update_label(self):
+        n = len(FsState.roots)
+        self.fs_root_label.config(text=("Nothing is shared yet. Click the blue button, pick a folder, and it is sent to the phone." if not n else
+                                        f"{n} folder{'s' if n != 1 else ''} shared with the phone. The phone can only open these (and what is inside them)."))
+
+    def fs_save_roots(self):
+        FsState.root = FsState.roots[-1] if FsState.roots else ""
+        self.cfg["fs_roots"] = list(FsState.roots)
+        self.cfg.pop("fs_root", None)
+        save_cfg(self.cfg)
+        self.shared_list.delete(0, "end")
+        for r in FsState.roots:
+            self.shared_list.insert("end", r)
+        self.fs_update_label()
+
     def fs_choose(self):
         if not self.pairing_string():
-            messagebox.showinfo("PC Remote", "Pair with the phone first (settings).")
+            messagebox.showinfo("PC Remote", "Set up the server and pair a phone first (Pairing tab).")
             return
         path = filedialog.askdirectory(title="Folder to share with the phone", mustexist=True, initialdir=FsState.root or None)
         if not path:
             return
         path = os.path.normpath(path)
-        FsState.root = path
-        self.cfg["fs_root"] = path
-        save_cfg(self.cfg)
-        self.fs_root_label.config(text=path)
-        self.fs_send_again()
+        if path in FsState.roots:
+            FsState.roots.remove(path)
+        FsState.roots.append(path)                  # added to the list: folders shared earlier keep working on the phone
+        self.fs_save_roots()
+        self.fs_send(path)
 
     def fs_send_again(self):
-        if not FsState.root:
+        if not FsState.roots:
             self.fs_choose()
             return
+        self.fs_send(FsState.root)
+
+    def fs_send_selected(self):
+        pick = self.shared_list.curselection()
+        if pick:
+            self.fs_send(FsState.roots[pick[0]])
+        else:
+            self.fs_send_again()
+
+    def fs_unshare(self):
+        pick = self.shared_list.curselection()
+        if not pick:
+            messagebox.showinfo("PC Remote", "Click one of the shared folders first.")
+            return
+        del FsState.roots[pick[0]]
+        self.fs_save_roots()
+
+    def fs_send(self, path):
         hid = "1" if self.fs_hidden_var.get() else "0"
-        self.run_action(f"fs:tree:push:2:{hid}:{FsState.root}", "PC")        # goes through the same safe code as a phone request
+        self.run_action(f"fs:tree:push:2:{hid}:{path}", "PC")        # goes through the same safe code as a phone request
         self.notebook.select(self.files_tab)
 
     def _fs_insert(self, parent, path, name, folder):
@@ -2903,6 +3498,8 @@ class App(tk.Tk):
             if int(now * 4) % 4 == 0:
                 self.update_live_label()
                 self.update_lock_label()
+            if self.pair_unlocked and not self.pair_token and now - self.pair_unlocked_at > PAIR_UNLOCK_S:
+                self.pair_lock()                             # the Pairing tab locks itself when it has not been used for a while
             self.overlay_step()
             if self.hb_force or time.time() >= self.hb_next:
                 self.heartbeat()
@@ -3485,6 +4082,7 @@ class App(tk.Tk):
     def build_zips_tab(self):
         tab = ttk.Frame(self.notebook, style="Card.TFrame")
         self.zips_tab = tab
+        self.pages["zips"] = tab
         self.notebook.add(tab, text="  Zips  ")
         bar = ttk.Frame(tab, style="Card.TFrame")
         bar.pack(fill="x", padx=10, pady=(10, 4))
@@ -3953,6 +4551,9 @@ class App(tk.Tk):
                     continue
                 if kind == "stream":
                     self.on_stream_event(*data)
+                    continue
+                if kind == "pair":
+                    self.on_pair_event(room, data)
                     continue
                 if kind == "send":
                     if room == self.cfg.get("room"):

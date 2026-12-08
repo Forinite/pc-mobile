@@ -27,7 +27,7 @@ android {
         minSdk = 24
         targetSdk = 34
         versionCode = 100 + runNumber
-        versionName = "0.14.$runNumber"
+        versionName = "0.15.$runNumber"
     }
     buildTypes {
         getByName("debug") { signingConfig = signingConfigs.getByName("shared") }
@@ -37,4 +37,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    // QR decoding for the pairing scanner (pure Java, no Google Play services needed). The camera itself is the platform's own.
+    implementation("com.google.zxing:core:3.5.3")
 }
