@@ -49,6 +49,8 @@ interface FilesHost {
     fun sendCommand(text: String, label: String, onDone: (String?) -> Unit)
     /** Download the PC's answer to a request id; "" = not there yet. Background thread only; throws on network errors. */
     fun fetchFs(req: String): String
+    /** Save a folder of the PC in the Quick bar. */
+    fun addQuickFolder(path: String)
     /** POST to a Supabase SQL function. Background thread only; throws on errors. */
     fun rpc(fn: String, body: JSONObject, timeoutMs: Int): String
 }
@@ -326,7 +328,8 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val cmdCd = "cd /d \"$path\""
         val psCd = "cd \"$path\""
         val items = arrayOf("Copy path", "Copy  $cmdCd   (Command Prompt)", "Copy  $psCd   (PowerShell)",
-            "Run the cd on the PC now (pastes it + Enter into the focused window)", "Add as a saved extract folder")
+            "Run the cd on the PC now (pastes it + Enter into the focused window)", "Add as a saved extract folder",
+            "Add to the Quick bar")
         AlertDialog.Builder(activity).setTitle(path).setItems(items) { _, which ->
             when (which) {
                 0 -> copyText(path, "the path")
@@ -337,6 +340,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
                     else host.sendCommand("enter", "Enter") { e2 -> toast(if (e2 == null) "cd sent to the PC (click into its Command Prompt first)" else "Not sent: $e2") }
                 }
                 4 -> askDest("add", path)
+                5 -> host.addQuickFolder(path)
             }
         }.setNegativeButton("Cancel", null).show()
     }

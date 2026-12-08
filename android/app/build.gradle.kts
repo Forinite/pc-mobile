@@ -23,11 +23,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.pcremote"
+        applicationId = "com.example.pcremote2"   // different from the old app, so both can be installed and neither sees the other's saved data
         minSdk = 24
         targetSdk = 34
         versionCode = 100 + runNumber
-        versionName = "0.15.$runNumber"
+        versionName = "0.16.$runNumber"
     }
     buildTypes {
         getByName("debug") { signingConfig = signingConfigs.getByName("shared") }

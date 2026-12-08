@@ -107,6 +107,7 @@ class MainActivity : Activity() {
     private lateinit var portraitRoot: LinearLayout
     private lateinit var appRoot: LinearLayout            // tab bar + (Remote | Files); hidden as a whole in landscape mode
     private lateinit var files: FilesScreen
+    private lateinit var quickBar: QuickBar
     private lateinit var tools: ToolsScreen              // third tab: idle overlay, keep awake, zip upload (ToolsScreen.kt)
     private lateinit var tabTools: TextView
     private lateinit var statusChips: StatusChips        // small "PC online" / "charging" indicators under the app bar
@@ -207,6 +208,7 @@ class MainActivity : Activity() {
                 return if (rows.length() == 0) "" else rows.getJSONObject(0).getString("body")
             }
             override fun rpc(fn: String, body: JSONObject, timeoutMs: Int): String = this@MainActivity.rpc(fn, body, timeoutMs)
+            override fun addQuickFolder(path: String) { quickBar.addFolder(path) }
         })
 
         tools = ToolsScreen(this, object : ToolsHost {
@@ -223,6 +225,8 @@ class MainActivity : Activity() {
                 }
                 try { startActivityForResult(pick, REQ_ZIP) } catch (e: Exception) { toast("No file picker found on this phone.") }
             }
+            override fun quickShown(): Boolean = ::quickBar.isInitialized && quickBar.isOn()
+            override fun setQuickShown(on: Boolean) { if (on) quickBar.show() else quickBar.hide() }
             override fun onStatus(status: PcStatus) { if (::statusChips.isInitialized) statusChips.update(status) }
         })
 
@@ -497,6 +501,15 @@ class MainActivity : Activity() {
         container.addView(appRoot, FrameLayout.LayoutParams(match, match))
         container.addView(landscapeRoot, FrameLayout.LayoutParams(match, match))
 
+        quickBar = QuickBar(this, object : QuickHost {
+            override fun roomId(): String = room
+            override fun sendCommand(text: String, label: String, onDone: (String?) -> Unit) {
+                send(text, false, label = label, onFail = { why -> onDone(why) }) { onDone(null) }
+            }
+            override fun rpc(fn: String, body: JSONObject, timeoutMs: Int): String = this@MainActivity.rpc(fn, body, timeoutMs)
+        })
+        container.addView(quickBar, FrameLayout.LayoutParams(match, match))
+
         // ---- full-screen text editor: hidden until you tap edit; covers everything so the whole text is visible ----
         editorOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -610,6 +623,7 @@ class MainActivity : Activity() {
         ui.post(poller); ui.post(clipPoller); ui.postDelayed(idleCheck, 15000)
         files.onResume()
         tools.onResume()
+        quickBar.onResume()
         if (liveMode) {                                  // back in the app with live view on: ask the PC again and keep watching
             liveStartCmdMs = SystemClock.elapsedRealtime()
             send("stream:on:$livePreset", false, label = "live view on ($livePreset)")
@@ -627,6 +641,7 @@ class MainActivity : Activity() {
         ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller); ui.removeCallbacks(idleCheck)
         files.onPause()
         tools.onPause()
+        quickBar.onPause()
         liveGen++                                        // stop polling; the PC stops streaming by itself ~20 s after we stop looking
     }
 
@@ -652,12 +667,6 @@ class MainActivity : Activity() {
             override fun room(): String = this@MainActivity.room
             override fun connect(url: String, key: String, room: String) { adopt(url, key, room); toastShort("Paired with the PC") }
             override fun unpair() { forgetPairing() }
-            override fun legacy(raw: String): Boolean {
-                val p = raw.trim().split("|")
-                if (p.size != 3 || !p[0].startsWith("https://") || p[1].isBlank() || p[2].length < 12) return false
-                adopt(p[0], p[1], p[2])
-                return true
-            }
             override fun version(): String = versionName()
         })
     }
@@ -667,7 +676,7 @@ class MainActivity : Activity() {
         val before = room
         baseUrl = url.trim().trimEnd('/'); apiKey = key.trim(); room = newRoom.trim()
         prefs.edit().putString("pairing", "$baseUrl|$apiKey|$room").apply()     // same stored format as before: start-up code is unchanged
-        if (room != before) { setLive(false); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged() }
+        if (room != before) { setLive(false); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged(); quickBar.onRoomChanged() }
         updatePairStatus()
         pairBox.visibility = View.GONE
     }
@@ -676,7 +685,7 @@ class MainActivity : Activity() {
         val had = room.isNotEmpty()
         baseUrl = ""; apiKey = ""; room = ""
         prefs.edit().remove("pairing").apply()
-        if (had) { setLive(false); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged() }
+        if (had) { setLive(false); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged(); quickBar.onRoomChanged() }
         updatePairStatus()
     }
 

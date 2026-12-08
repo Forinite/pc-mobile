@@ -13,14 +13,14 @@ the app never see it (the phone learns it from the QR code). If you leave the fi
 
 ## 2. Build both apps with GitHub Actions
 Push this folder to a GitHub repo. Go to **Actions** and run (or just push):
-- **Build PC exe** → download artifact `PCRemoteMVP-exe` → `PCRemoteMVP.exe` (standalone, no Python needed).
+- **Build PC exe** → download artifact `PCRemote2-exe` → `PCRemote2.exe` (standalone, no Python needed).
 - **Build Android APK** → download artifact `PCRemote-apk` → `app-debug.apk` → install on the phone.
 
 No secrets are needed for either build. (Local exe build: run `pc\build_exe.bat` on Windows with Python installed.)
 The phone app has its own QR scanner (`QrScan.kt`: full-screen camera, no Google Play services). It uses one small library, ZXing's QR decoder (`com.google.zxing:core`, declared in `android/app/build.gradle.kts`); Gradle downloads it. The first scan asks for the camera permission; the camera is only on while the scanner is open.
 
 ## 3. Use (every person, their own PC and phone)
-1. Run `PCRemoteMVP.exe`. Windows SmartScreen may warn because the exe is unsigned: **More info → Run anyway**.
+1. Run `PCRemote2.exe`. Windows SmartScreen may warn because the exe is unsigned: **More info → Run anyway**.
 2. **Pairing** tab: the first time, pick a username and password. Press **Create pairing code**: a QR code and a long text appear.
 3. Phone app: **Pairing** → create the phone's own username and password the first time → **Scan code** and point it at the PC. (Or paste the long text and tap **Connect**.)
 4. Type text and tap **Send** (or the quick buttons). It appears on the PC within ~2 seconds, and the phone flips to ✔✔.
@@ -168,6 +168,25 @@ Only `.zip` files are supported (password-protected zips are refused). Files are
 
 **Protocol (for reference):** the PC button sends the tree under the fixed request id `push` (`put_fs`); the phone checks `fetch_fs('push')` while the Files tab is open and ignores one it already has (by its `stamp`). Phone refreshes use `fs:tree|list:<id>:<levels>:<hidden>:<folder>` as an ordinary message, answered under that id. Only the newest 20 answers per pairing are kept on the server.
 
+## v0.16: fresh start (new identity), Quick bar, lid closed
+**New identity, no leftovers.** This version is a different app as far as Windows and Android are concerned, so it can sit next to the old one and they never mix:
+PC settings folder `%APPDATA%\\PCRemote2` (the old `PCRemote` folder is simply not read), start-with-Windows entry and single-instance lock `PCRemote2`, exe `PCRemote2.exe`,
+Android package `com.example.pcremote2` (named "PC Remote 2"; installs beside the old app instead of replacing it) and the pairing text starts with `pcr2.` (the old format is refused with a clear message).
+The server written in `pc/project_config.py` now **always wins** over anything saved on the PC: if a saved copy points somewhere else, the old room and phone list are dropped on start.
+The old classic `url|key|room` pairing string is gone. Uninstall the old phone app and delete the old exe/folder whenever you like; nothing here reads them.
+
+**Quick bar** (floating button on the PC and on the phone). Run `supabase/upgrade_v016.sql` once (or use a fresh `setup.sql`, which includes it).
+- PC: hover the round ⚡ button → one icon per group drops down (scrolls after 6); click a group → its shortcuts open sideways. Drag the button anywhere. Right-click a shortcut: open / rename / automatic name again / remove; right-click the button or **+**: add the link you copied, a folder, a terminal in a folder, hide the bar. Everything is also in the new **Quick bar** tab, where you can bring a hidden bar back.
+- Phone: tap the ⚡ button (drag to move). At the top: **PC | Phone** (PC = a tap makes the PC open it; Phone = links open on the phone, the PC is not involved) and **✕** (hide the bar completely). Long-press a shortcut for rename / remove / open on the PC or phone. **+** adds a link (prefilled from your clipboard), a folder path or a terminal. In the Files tab, long-press a folder → *Add to the Quick bar*. Bring a hidden bar back in the **Tools** tab (switches for the phone bar and the PC bar, and one button that opens both).
+- The phone and PC bars hide separately. *Open the Quick bar* (PC tab button or phone button) shows both; the phone's open button also tells the PC, and the PC's tells the phone (the phone app has to be open).
+- **Groups and names** are worked out by the PC and the phone from the same saved list with the same code, so they always agree. Links are grouped by website without `www.`; when a group has several links the part they all share goes into the group's title (`github.com/Forinite`) and each shortcut's name is what is left (`pc-mobile actions`, `syncplay actions`, `stopwatch`). Add the bare `github.com` and it becomes the group title, the others' names grow to `Forinite pc-mobile actions`… . A name you type yourself is never changed; **Automatic name** takes it back. Same names get a number; two folders with the same name get their parent folder in brackets.
+- Icons are a coloured letter (colour from the website name, always the same) and a folder / terminal symbol. No website icons are downloaded.
+- The phone bar lives inside the app (it is not drawn over other apps). Shortcuts are stored on the server under your secret room code like everything else. At most 100.
+- Tests: `python tests/test_quick.py` checks the grouping against `tests/quick_golden.txt`; the phone code (`QuickNames.kt`) is checked against the same file.
+
+**Laptop lid.** Remote tab → *Sleep* → "Keep running with the lid closed" (or the phone's Tools tab). It sets Windows' "when I close the lid" action to *Do nothing* for the current power plan (plugged in and on battery) and puts the old setting back when you untick it or close the app (if the app is killed instead, set it back in Control Panel → Power Options → *Choose what closing the lid does*).
+Be aware: with the lid closed and no external monitor the screen is off, so screenshots / live view can be black; a closed laptop in a bag gets hot; some work PCs have a policy that refuses the change (the Activity log says so).
+
 ## v0.15: one shared Supabase project, QR pairing, accounts, new PC layout, several shared folders
 **Pairing by QR code.** The PC makes a one-time token and stores it on the server (`create_pair_offer`). The QR code (and the long text under it, which says the same thing) contains
 the server address, its public key and that token, and nothing secret that lasts. The phone sends the token to the server (`redeem_pair_offer`), which answers with the PC's room code
@@ -235,7 +254,7 @@ Two ways around it:
 - Keep the exe but add an exception in your antivirus for it, or report it to the vendor as a false positive.
 
 ## Which version am I running?
-- PC: the window title and the first line of the log show `v0.12 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemoteMVP-exe` artifact.
+- PC: the window title and the first line of the log show `v0.12 (build N)` and the feature list. `build dev` means a local run; CI builds show the run number. If you don't see Click / Right-click buttons, you are running an old exe: download the newest `PCRemote2-exe` artifact.
 - Phone: "Version 0.12.N" under the title.
 
 ## Updating the phone app without uninstalling

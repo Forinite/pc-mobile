@@ -51,12 +51,14 @@ data class PcStatus(
     val overlayVisible: Boolean,     // the wallpaper is covering the PC screen right now
     val awakeOn: Boolean,
     val awakeScreen: Boolean,
+    val lidKeep: Boolean = false,
     val lockArmed: Boolean = false,  // v0.14: lock the PC's own keyboard/mouse while the phone is in control
     val lockEngaged: Boolean = false,
     val lockIdle: Int = 120,
     val streaming: Boolean = false,  // live view running on the PC
     val cursorOn: Boolean = true,    // remote cursor with a name tag
     val name: String = "",
+    val quickBar: Boolean = false,   // the Quick bar is showing on the PC
 ) {
     companion object {
         val UNKNOWN = PcStatus(false, false, null, null, false, null, false, 15, false, false, false)
@@ -72,6 +74,9 @@ interface ToolsHost {
     fun rpc(fn: String, body: JSONObject, timeoutMs: Int): String
     /** Open the phone's file picker; the chosen file comes back through ToolsScreen.startUpload(). */
     fun pickZip()
+    /** The phone's own Quick bar (QuickBar.kt). */
+    fun quickShown(): Boolean
+    fun setQuickShown(on: Boolean)
     /** Called (UI thread) whenever a new status arrived, so other screens can show the small indicators too. */
     fun onStatus(status: PcStatus)
 }
@@ -154,6 +159,9 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
     private lateinit var overlaySwitch: Switch
     private lateinit var delayInput: EditText
     private lateinit var awakeSwitch: Switch
+    private lateinit var lidSwitch: Switch
+    private lateinit var quickPcSwitch: Switch
+    private lateinit var quickPhoneSwitch: Switch
     private lateinit var screenSwitch: Switch
     private lateinit var lockSwitch: Switch
     private lateinit var lockIdleInput: EditText
@@ -325,6 +333,31 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             if (!updating) send(if (on) "awake:screen:on" else "awake:screen:off", "keep screen on " + if (on) "on" else "off")
         }
         aw.addView(screenSwitch)
+        lidSwitch = switchRow("Keep running with the laptop lid closed")
+        lidSwitch.setOnCheckedChangeListener { _, on ->
+            if (!updating) send(if (on) "lid:on" else "lid:off", "lid closed: " + if (on) "keep running" else "sleep as normal")
+        }
+        aw.addView(lidSwitch)
+
+        // ---- quick bar ----
+        val qb = section("Quick bar",
+            "A floating button with your saved links, folders and terminals. Each side (phone, PC) can be hidden on its own; the button below brings both back.")
+        quickPhoneSwitch = switchRow("Show the Quick bar on this phone")
+        quickPhoneSwitch.isChecked = host.quickShown()
+        quickPhoneSwitch.setOnCheckedChangeListener { _, on -> if (!updating) host.setQuickShown(on) }
+        qb.addView(quickPhoneSwitch)
+        quickPcSwitch = switchRow("Show the Quick bar on the PC")
+        quickPcSwitch.setOnCheckedChangeListener { _, on ->
+            if (!updating) send(if (on) "quickbar:on" else "quickbar:off", "quick bar on the PC: " + if (on) "shown" else "hidden")
+        }
+        qb.addView(quickPcSwitch)
+        qb.addView(UiButton(activity, UiKind.TONAL, compact = true).apply {
+            text = "Open the Quick bar on both"
+            setOnClickListener {
+                host.setQuickShown(true); quickPhoneSwitch.isChecked = true
+                send("quickbar:on", "quick bar on the PC: shown")
+            }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply { topMargin = dp(6) })
 
         // ---- zip upload ----
         val zp = section("Send zip files to the PC",
@@ -396,9 +429,10 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             hasBattery = flag("hb"), ac = flag("ac"), charging = flag("chg") == true,
             percent = if (o.isNull("bat")) null else o.optInt("bat"),
             overlayOn = o.optBoolean("ov"), overlaySecs = o.optInt("ovs", 15), overlayVisible = o.optBoolean("ovv"),
-            awakeOn = o.optBoolean("aw"), awakeScreen = o.optBoolean("awd"),
+            awakeOn = o.optBoolean("aw"), awakeScreen = o.optBoolean("awd"), lidKeep = o.optBoolean("lid"),
             lockArmed = o.optBoolean("lk"), lockEngaged = o.optBoolean("lke"), lockIdle = o.optInt("lki", 120),
             streaming = o.optBoolean("st"), cursorOn = o.optBoolean("cu", true), name = o.optString("nm", ""),
+            quickBar = o.optBoolean("qb"),
         )
     }
 
@@ -439,6 +473,9 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             overlaySwitch.isChecked = s.overlayOn
             awakeSwitch.isChecked = s.awakeOn
             screenSwitch.isChecked = s.awakeScreen
+            lidSwitch.isChecked = s.lidKeep
+            quickPcSwitch.isChecked = s.quickBar
+            quickPhoneSwitch.isChecked = host.quickShown()
             if (s.known && !delayInput.hasFocus()) delayInput.setText(s.overlaySecs.toString())
             lockSwitch.isChecked = s.lockArmed
             cursorSwitch.isChecked = s.cursorOn

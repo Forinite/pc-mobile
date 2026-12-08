@@ -15,6 +15,7 @@ import hmac
 import json
 import math
 import os
+import subprocess
 import queue
 import re
 import secrets
@@ -27,6 +28,8 @@ import urllib.request
 import uuid
 import zlib
 import struct
+import quick
+import quickbar
 from array import array
 from dataclasses import dataclass
 from operator import itemgetter
@@ -35,7 +38,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 from typing import Optional
 
-CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PCRemoteMVP")
+CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PCRemote2")
 CFG_FILE = os.path.join(CFG_DIR, "config.json")
 SHOT_DIR = os.path.join(CFG_DIR, "screenshots")
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no look-alike characters
@@ -43,13 +46,13 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.15"
+APP_VERSION = "0.16"
 # ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
 PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = ("screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
+FEATURES = ("quick bar (links, folders, terminals), keep running with the lid closed, screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
             "select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders "
             "(folders can be added from the phone), files sent to the phone, idle overlay wallpaper, keep-awake, local input lock, "
             "remote cursor, start with Windows, QR pairing with accounts, online/charging indicators, zip upload from phone, display info")
@@ -1209,6 +1212,48 @@ class KeepAwake:
             cls._stop = None
 
 
+class LidControl:
+    """Keep the laptop running when its lid is closed, by setting the power plan's "when I close the lid" action to "do nothing".
+
+    Uses powercfg (part of Windows, no extra install; changing the plan you are using normally needs no administrator rights).
+    The setting the PC had before is remembered and put back when you turn this off or close PC Remote, so a laptop does not stay
+    awake in a bag by accident. Needs a laptop: PCs with no lid simply ignore the setting.
+    """
+    SUB, SETTING = "SUB_BUTTONS", "LIDACTION"          # 0 = do nothing, 1 = sleep, 2 = hibernate, 3 = shut down
+
+    @classmethod
+    def _run(cls, *args):
+        flags = 0x08000000 if IS_WIN else 0                  # CREATE_NO_WINDOW: no console flashing up
+        return subprocess.run(["powercfg", *args], capture_output=True, text=True, timeout=20, creationflags=flags)
+
+    @classmethod
+    def read(cls):
+        """(on-battery action, plugged-in action) of the current plan, e.g. (1, 1), or None if it cannot be read."""
+        try:
+            out = cls._run("/query", "SCHEME_CURRENT", cls.SUB, cls.SETTING).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return parse_lid_query(out)
+
+    @classmethod
+    def write(cls, ac, dc):
+        try:
+            a = cls._run("/setacvalueindex", "SCHEME_CURRENT", cls.SUB, cls.SETTING, str(ac))
+            b = cls._run("/setdcvalueindex", "SCHEME_CURRENT", cls.SUB, cls.SETTING, str(dc))
+            c = cls._run("/setactive", "SCHEME_CURRENT")
+            return a.returncode == 0 and b.returncode == 0 and c.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+
+def parse_lid_query(text):
+    """Read the two hex values out of `powercfg /query` output (works in any language: only the 0x... numbers are used)."""
+    vals = re.findall(r":\s*0x([0-9a-fA-F]{8})\s*$", text or "", re.M)
+    if len(vals) >= 2:
+        return int(vals[-2], 16), int(vals[-1], 16)                # the last two lines are the AC then DC "current setting" values
+    return None
+
+
 class ControlState:
     post = None             # set by the app: post(name, value) hands a settings change to the window thread (Tk is not thread-safe)
 
@@ -1242,6 +1287,56 @@ def act_awake(arg):
         ControlState.post("awake", arg)
         return Result(True, texts[arg])
     return Result(False, AWAKE_USAGE)
+
+
+LID_USAGE = "usage: lid:on (keep running with the lid closed) or lid:off"
+
+
+def act_lid(arg):
+    """lid:on|off"""
+    if not IS_WIN:
+        return Result(False, "the lid setting is only supported on Windows")
+    arg = (arg or "").strip()
+    if arg in ("on", "off"):
+        ControlState.post("lid", arg)
+        return Result(True, "Lid closed: the PC keeps running" if arg == "on" else "Lid closed: the PC sleeps again (normal setting restored)")
+    return Result(False, LID_USAGE)
+
+
+class QuickState:
+    store = None                 # the App sets this; the phone's quick:run:<id> looks shortcuts up here
+
+
+QUICK_USAGE = "usage: quick:run:<id> (open a Quick bar shortcut on this PC)"
+
+
+def act_quick(arg):
+    """quick:run:<id> - open one saved shortcut (link, folder or terminal) on this PC."""
+    verb, _, rest = (arg or "").partition(":")
+    item_id = rest.strip()
+    store = QuickState.store
+    if verb.strip() != "run" or not item_id or store is None:
+        return Result(False, QUICK_USAGE)
+    item = quick.find_item(store.items, item_id)
+    if item is None:
+        store.refresh_now()                                  # added a moment ago on the phone: fetch the list and look again
+        item = quick.find_item(store.items, item_id)
+    if item is None:
+        return Result(False, "That Quick bar shortcut no longer exists")
+    try:
+        ok, text = quick.open_item(item)
+    except OSError as e:
+        return Result(False, f"Could not open it: {e}")
+    return Result(ok, text)
+
+
+def act_quickbar(arg):
+    """quickbar:on|off|toggle - show or hide the Quick bar on this PC."""
+    arg = (arg or "").strip()
+    if arg in ("on", "off", "toggle"):
+        ControlState.post("qbar", arg)
+        return Result(True, {"on": "Quick bar shown on the PC", "off": "Quick bar hidden on the PC", "toggle": "Quick bar toggled on the PC"}[arg])
+    return Result(False, "usage: quickbar:on, quickbar:off or quickbar:toggle")
 
 
 # ---- zip files uploaded from the phone ----
@@ -1791,8 +1886,9 @@ def act_name(arg):
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
 ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "click": act_click, "display": act_display,
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
-           "overlay": act_overlay, "awake": act_awake, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
-           "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name}
+           "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
+           "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
+           "quick": act_quick, "quickbar": act_quickbar}
 EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name")       # argument kept EXACTLY as sent (text, paths, a name)
 
 
@@ -1821,7 +1917,7 @@ def execute(text):
 
 # ---- start with Windows (like Discord): one value under HKCU\...\Run, no admin rights, removed when switched off ----
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_NAME = "PCRemoteMVP"
+RUN_NAME = "PCRemote2"
 
 
 def autostart_command():
@@ -1918,7 +2014,7 @@ def single_instance():
     if not IS_WIN:
         return True
     ctypes.set_last_error(0)
-    _INSTANCE_MUTEX = _kernel32.CreateMutexW(None, False, "Local\\PCRemoteMVP.single-instance")
+    _INSTANCE_MUTEX = _kernel32.CreateMutexW(None, False, "Local\\PCRemote2.single-instance")
     return ctypes.get_last_error() != 183                        # ERROR_ALREADY_EXISTS
 
 
@@ -1960,7 +2056,7 @@ class Tooltip:
 # ======================================================================================
 # v0.15: accounts, pairing by QR code, scrolling pages
 # ======================================================================================
-PAIR_PREFIX = "pcr1."          # the long pairing text (and the QR code) start with this
+PAIR_PREFIX = "pcr2."          # the long pairing text (and the QR code) start with this
 PAIR_MINUTES = 10              # how long one pairing code works (the server enforces the same 10 minutes)
 PBKDF2_ITERS = 200_000
 PW_MIN = 6
@@ -2101,13 +2197,18 @@ class ScrollPage(ttk.Frame):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(f"PC Remote MVP v{APP_VERSION} (build {BUILD})")
+        self.title(f"PC Remote 2 v{APP_VERSION} (build {BUILD})")
         self.geometry("900x940")
         self.minsize(720, 560)
         self.cfg = load_cfg()
         durl, dkey = default_server()
-        if durl and dkey and not self.cfg.get("url"):
-            self.cfg["url"], self.cfg["key"] = durl, dkey              # the shared project built into this copy of the app
+        if durl and dkey and (self.cfg.get("url"), self.cfg.get("key")) != (durl, dkey):
+            # The server built into this copy of the app always wins over anything saved earlier. A different server means the old
+            # secret key and paired phones belong to somewhere else, so they are dropped rather than carried over.
+            for stale in ("room", "phones", "account_unused"):
+                self.cfg.pop(stale, None)
+            self.cfg["url"], self.cfg["key"] = durl, dkey
+            save_cfg(self.cfg)
         if self.cfg.get("url") and self.cfg.get("key") and not self.cfg.get("room"):
             self.cfg["room"] = new_room()
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
@@ -2130,6 +2231,12 @@ class App(tk.Tk):
         self.overlay_image = str(self.cfg.get("overlay_image", "") or "")
         self.awake_on = bool(self.cfg.get("awake_on", False))
         self.awake_screen = bool(self.cfg.get("awake_screen", False))
+        self.lid_keep = bool(self.cfg.get("lid_keep", False))
+        self.quick_open_req = 0                 # bumped when this PC wants the phone's Quick bar opened too (reported as "qo")
+        self.quick_store = quickbar.QuickStore(self.quick_server, rpc, self.cfg, save_cfg, lambda: None)
+        QuickState.store = self.quick_store
+        self.quick_bar = quickbar.QuickBar(self, self.quick_store, UI_FONT)
+        self.quick_on = bool(self.cfg.get("qbar_on", True))
         self.overlay_win = self.overlay_canvas = self.overlay_img = self.ov_clock_item = self.ov_date_item = None
         self.overlay_job = None
         self.overlay_shown_at = self.overlay_hidden_at = 0.0
@@ -2207,7 +2314,7 @@ class App(tk.Tk):
             ttk.Label(header, image=self.logo).pack(side="left", padx=(0, 10))
         titles = ttk.Frame(header)
         titles.pack(side="left")
-        ttk.Label(titles, text="PC Remote", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(titles, text="PC Remote 2", style="Title.TLabel").pack(anchor="w")
         ttk.Label(titles, text=f"v{APP_VERSION}  ·  build {BUILD}", style="Muted.TLabel").pack(anchor="w")
         self.settings_btn = ttk.Button(header, text="⚙  Settings", command=lambda: self.show_page("settings"))
         self.settings_btn.pack(side="right")
@@ -2235,6 +2342,7 @@ class App(tk.Tk):
         self.build_remote_page()
         self.build_files_tab()
         self.build_zips_tab()
+        self.build_quick_page()
         self.build_pairing_page()
         self.build_settings_page()
         self.build_activity_page()
@@ -2252,6 +2360,8 @@ class App(tk.Tk):
         self.after(POLL_MS, self.tick)
         self.update_online_label()
         KeepAwake.apply(self.awake_on, self.awake_screen)         # restore "prevent sleep" from the last run
+        if self.lid_keep:
+            threading.Thread(target=self._lid_set, args=(True,), daemon=True).start()   # restore the lid setting from the last run
         if self.awake_on:
             self.log(f"Keep awake: ON (restored from the last run{', screen kept on too' if self.awake_screen else ''})\n", "dim")
         if self.overlay_on:
@@ -2275,6 +2385,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         atexit.register(SystemCursor.restore)
         self.after(300, self.create_overlays)
+        self.after(700, self.quick_start)
         self.after(500, self.cursor_tick)
         if "--minimized" in sys.argv:
             self.after(200, self.iconify)                       # started by Windows at sign-in: stay out of the way
@@ -2473,6 +2584,11 @@ class App(tk.Tk):
         self.aws_var = tk.BooleanVar(value=self.awake_screen)
         self.option_row(c6, self.aws_var, self.on_awake_toggle, "Keep the screen on too",
                         "Otherwise the screen may turn off, and a locked screen cannot be captured.")
+        self.lid_var = tk.BooleanVar(value=self.lid_keep)
+        self.option_row(c6, self.lid_var, self.on_lid_toggle, "Keep running when the laptop lid is closed",
+                        "Changes the power plan's lid action to \"do nothing\" while PC Remote is open, and puts your old setting back when you turn "
+                        "this off or close the app. Leave the laptop somewhere with air around it: a closed, running laptop gets hot. "
+                        "With the lid closed and no external monitor the screen is off, so screenshots may be black.")
 
     def build_settings_page(self):
         p = self.new_page("settings", "Settings")
@@ -2684,6 +2800,153 @@ class App(tk.Tk):
         return f"{c['url']}|{c['key']}|{c['room']}" if c.get("url") and c.get("key") and c.get("room") else ""
 
     # ---- Pairing tab: needs the account password. Makes the one-time QR code / long text that the phone redeems. ----
+    # ---- Quick bar ----
+    def quick_server(self):
+        c = self.cfg
+        return (c["url"], c["key"], c["room"]) if c.get("url") and c.get("key") and c.get("room") else None
+
+    def save_cfg_now(self):
+        save_cfg(self.cfg)
+
+    def quick_start(self):
+        self.quick_store.sync(force=True, done=lambda: self.events.put(("quick", None, None)))
+        if self.quick_on:
+            self.quick_bar.show()
+
+    def set_quickbar(self, on, note=True):
+        """Show or completely hide the floating bar on this PC (the phone's own bar is separate)."""
+        self.quick_on = bool(on)
+        self.cfg["qbar_on"] = self.quick_on
+        save_cfg(self.cfg)
+        if self.quick_on:
+            self.quick_bar.show()
+        else:
+            self.quick_bar.hide()
+        if hasattr(self, "qbar_var"):
+            self.qbar_var.set(self.quick_on)
+        self.hb_force = True
+        if note:
+            self.log(f"[{datetime.now():%H:%M:%S}] Quick bar on this PC: {'shown' if self.quick_on else 'hidden'}\n", "dim")
+
+    def quick_open_both(self):
+        """The 'open' button: this PC's bar, and ask the phone to open its own too."""
+        self.set_quickbar(True)
+        self.quick_open_req += 1
+        self.hb_force = True
+
+    def quick_add(self, kind, target, name=""):
+        it = self.quick_store.add(kind, target, name)
+        if it is None:
+            self.log("Quick bar: nothing added (not a valid web address, or it is already saved)\n", "err") if kind == "url" else None
+        self.quick_bar.redraw()
+        self.refresh_quick_tab()
+        return it
+
+    def quick_add_clipboard(self):
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            text = ""
+        self.quick_add("url", text.strip())
+
+    def quick_add_folder(self):
+        d = filedialog.askdirectory(parent=self, title="Folder for the Quick bar")
+        if d:
+            self.quick_add("folder", os.path.normpath(d))
+
+    def quick_add_terminal(self):
+        d = filedialog.askdirectory(parent=self, title="Folder to open the terminal in (Cancel = your home folder)")
+        self.quick_add("terminal", os.path.normpath(d) if d else "")
+
+    def build_quick_page(self):
+        body = self.new_page("quick", "Quick bar")
+        c = self.card("Quick bar", body)
+        self.note(c, "A floating button for your most-used links, folders and terminals. Hover over it to see the groups, click a group "
+                     "to see its shortcuts. The phone has the same bar and the same shortcuts.", pad=(0, 6))
+        self.qbar_var = tk.BooleanVar(value=self.quick_on)
+        self.option_row(c, self.qbar_var, lambda: self.set_quickbar(bool(self.qbar_var.get())), "Show the bar on this PC",
+                        "Hiding it here does not touch the phone's bar. You can bring it back here at any time.")
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 4))
+        b = ttk.Button(row, text="Open the Quick bar (PC and phone)", style="Accent.TButton", command=self.quick_open_both)
+        b.pack(side="left")
+        Tooltip(b, "Shows the bar here and asks the phone to open its bar too (the phone app must be open).")
+
+        a = self.card("Add a shortcut", body)
+        self.quick_link_var = tk.StringVar()
+        r1 = ttk.Frame(a, style="Card.TFrame")
+        r1.pack(fill="x", pady=(0, 6))
+        e = ttk.Entry(r1, textvariable=self.quick_link_var)
+        e.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        e.bind("<Return>", lambda _e: self.quick_add_typed())
+        ttk.Button(r1, text="Add link", command=self.quick_add_typed).pack(side="left", padx=(0, 6))
+        ttk.Button(r1, text="Add the link I copied", command=self.quick_add_clipboard).pack(side="left")
+        r2 = ttk.Frame(a, style="Card.TFrame")
+        r2.pack(fill="x")
+        ttk.Button(r2, text="Add a folder\u2026", command=self.quick_add_folder).pack(side="left", padx=(0, 6))
+        ttk.Button(r2, text="Add a terminal\u2026", command=self.quick_add_terminal).pack(side="left")
+        self.note(a, "Names are chosen automatically from the web address. Rename one and that name stays; the others keep adjusting.", pad=(8, 0))
+
+        s = self.card("Your shortcuts", body)
+        self.quick_tree = ttk.Treeview(s, show="tree", height=10, selectmode="browse")
+        self.quick_tree.pack(fill="x", pady=(0, 6))
+        self.quick_tree.bind("<Double-1>", lambda _e: self.quick_tree_open())
+        r3 = ttk.Frame(s, style="Card.TFrame")
+        r3.pack(fill="x")
+        for text, cmd in (("Open", self.quick_tree_open), ("Rename\u2026", self.quick_tree_rename),
+                          ("Automatic name", self.quick_tree_reset), ("Remove", self.quick_tree_remove)):
+            ttk.Button(r3, text=text, command=cmd).pack(side="left", padx=(0, 6))
+        self.quick_ids = {}
+        self.refresh_quick_tab()
+
+    def quick_add_typed(self):
+        if self.quick_add("url", self.quick_link_var.get()):
+            self.quick_link_var.set("")
+
+    def refresh_quick_tab(self):
+        if not hasattr(self, "quick_tree"):
+            return
+        tree = self.quick_tree
+        for n in tree.get_children():
+            tree.delete(n)
+        self.quick_ids = {}
+        for g in self.quick_store.view():
+            parent = tree.insert("", "end", text=f"{g['title']}  ({len(g['items'])})", open=True)
+            for it in g["items"]:
+                label = it["name"] + ("" if not it["custom"] else "  (your name)")
+                self.quick_ids[tree.insert(parent, "end", text=label)] = it["id"]
+
+    def _quick_selected(self):
+        sel = self.quick_tree.selection()
+        return self.quick_ids.get(sel[0]) if sel else None
+
+    def quick_tree_open(self):
+        i = self._quick_selected()
+        it = quick.find_item(self.quick_store.items, i) if i else None
+        if it:
+            ok, text = quick.open_item(it)
+            if not ok:
+                self.log(f"Quick bar: {text}\n", "err")
+
+    def quick_tree_rename(self):
+        i = self._quick_selected()
+        if i:
+            self.quick_bar.rename(i)
+
+    def quick_tree_reset(self):
+        i = self._quick_selected()
+        if i:
+            self.quick_store.rename(i, "")
+            self.quick_bar.redraw()
+            self.refresh_quick_tab()
+
+    def quick_tree_remove(self):
+        i = self._quick_selected()
+        if i:
+            self.quick_store.remove(i)
+            self.quick_bar.redraw()
+            self.refresh_quick_tab()
+
     def build_pairing_page(self):
         body = self.new_page("pairing", "Pairing")
         self.pair_unlocked = False
@@ -2835,10 +3098,6 @@ class App(tk.Tk):
         ttk.Button(row, text="Change password", command=self.pair_change_password).pack(side="left")
         ttk.Button(row, text="Lock now", command=self.pair_lock).pack(side="left", padx=8)
 
-        c = self.card("Older phone app", m)
-        self.note(c, "Phones with an older version of the app (before v0.15) use one long text instead of a code. "
-                     "It contains the permanent secret key, so keep it private.", pad=(0, 6))
-        ttk.Button(c, text="Copy classic pairing string", command=self.copy_pairing).pack(anchor="w")
 
     def refresh_pairing_label(self):
         """Update the Pairing tab's connection card."""
@@ -3010,6 +3269,8 @@ class App(tk.Tk):
             return
         if (url, key) != (self.cfg.get("url"), self.cfg.get("key")):
             self.history_done = False       # new server: whatever is already there is backlog, not commands
+            self.cfg["room"] = new_room()   # the old secret key belongs to the old server
+            self.cfg["phones"] = []
         self.cfg.update(url=url, key=key)
         self.cfg.setdefault("room", new_room())
         save_cfg(self.cfg)
@@ -3069,15 +3330,6 @@ class App(tk.Tk):
         self.text.config(state="disabled")
         self.pair_cancel()
         self.refresh_pairing_label()
-
-    def copy_pairing(self):
-        s = self.pairing_string()
-        if s:
-            self.clipboard_clear()
-            self.clipboard_append(s)
-            self.pair_status.config(text="Classic pairing string copied (for phones with the older app).")
-            self.qr_box.pack(fill="x")
-            self.qr_canvas.pack_forget()
 
     # ---- Files tab: choose a folder, send its structure to the phone, show it here ----
     def build_files_tab(self):
@@ -3501,6 +3753,7 @@ class App(tk.Tk):
             if self.pair_unlocked and not self.pair_token and now - self.pair_unlocked_at > PAIR_UNLOCK_S:
                 self.pair_lock()                             # the Pairing tab locks itself when it has not been used for a while
             self.overlay_step()
+            self.quick_store.sync(done=lambda: self.events.put(("quick", None, None)))
             if self.hb_force or time.time() >= self.hb_next:
                 self.heartbeat()
         except Exception as e:                               # never let this loop die
@@ -3525,6 +3778,42 @@ class App(tk.Tk):
                      + (" (screen kept on too)" if self.awake_on and self.awake_screen else "") + "\n", "dim")
         self.hb_force = True
 
+    # ---- lid close ----
+    def _lid_set(self, on):
+        """(worker thread) change the power plan; remember the old values so they can be put back."""
+        if not IS_WIN:
+            return False
+        if on:
+            now = LidControl.read()
+            if now is None:
+                return False
+            if now != (0, 0) or "lid_orig" not in self.cfg:
+                if now != (0, 0):
+                    self.cfg["lid_orig"] = list(now)
+            ok = LidControl.write(0, 0)
+        else:
+            orig = self.cfg.get("lid_orig") or [1, 1]
+            ok = LidControl.write(int(orig[0]), int(orig[1]))
+        return ok
+
+    def set_lid(self, on, note=True):
+        self.lid_keep = bool(on)
+        self.cfg["lid_keep"] = self.lid_keep
+        self.lid_var.set(self.lid_keep)
+        save_cfg(self.cfg)
+        self.hb_force = True
+
+        def job():
+            ok = self._lid_set(self.lid_keep)
+            if not ok and IS_WIN:
+                self.events.put(("log", self.cfg.get("room"), ("Could not change the lid setting (Windows refused it, e.g. a work PC's policy).\n", "err")))
+        threading.Thread(target=job, daemon=True).start()
+        if note:
+            self.log(f"[{datetime.now():%H:%M:%S}] Lid closed: {'keep running' if self.lid_keep else 'normal (sleep)'}\n", "dim")
+
+    def on_lid_toggle(self):
+        self.set_lid(bool(self.lid_var.get()))
+
     def on_awake_toggle(self):
         self.set_awake(on=bool(self.aw_var.get()), screen=bool(self.aws_var.get()))
 
@@ -3547,6 +3836,10 @@ class App(tk.Tk):
                 self.set_awake(on=(val == "on"))
             elif val in ("screen:on", "screen:off"):
                 self.set_awake(screen=(val == "screen:on"))
+        elif name == "lid":
+            self.set_lid(val == "on")
+        elif name == "qbar":
+            self.set_quickbar(not self.quick_bar.visible if val == "toggle" else val == "on")
         elif name == "dests":                                   # the phone added / removed a saved extract folder
             self.dest_list.delete(0, "end")
             for d in ExtractState.dirs:
@@ -3994,6 +4287,8 @@ class App(tk.Tk):
         self.delayed_action(f"keys:{text}", label, "click into the window first")
 
     def on_close(self):
+        if self.lid_keep and IS_WIN:
+            self._lid_set(False)                          # put the normal lid action back (it is applied again at the next start)
         InputLock.release()
         SystemCursor.restore()
         if self.stream_stop_evt is not None:
@@ -4010,7 +4305,7 @@ class App(tk.Tk):
         p = self.power or {}
         return {"v": APP_VERSION, "bat": p.get("percent"), "hb": p.get("has_battery"), "ac": p.get("ac"), "chg": p.get("charging"),
                 "ov": self.overlay_on, "ovs": self.overlay_delay, "ovv": self.overlay_win is not None,
-                "aw": self.awake_on, "awd": self.awake_screen,
+                "aw": self.awake_on, "awd": self.awake_screen, "lid": self.lid_keep, "qb": self.quick_bar.visible, "qo": self.quick_open_req,
                 "lk": InputLock.armed, "lke": InputLock.engaged, "lki": InputLock.idle_s,
                 "st": self.stream_thread is not None and self.stream_thread.is_alive(), "stp": self.stream_preset,
                 "cu": self.cursor_on, "nm": self.remote_name}
@@ -4554,6 +4849,13 @@ class App(tk.Tk):
                     continue
                 if kind == "pair":
                     self.on_pair_event(room, data)
+                    continue
+                if kind == "log":
+                    self.log(data[0], data[1])
+                    continue
+                if kind == "quick":
+                    self.quick_bar.redraw()
+                    self.refresh_quick_tab()
                     continue
                 if kind == "send":
                     if room == self.cfg.get("room"):

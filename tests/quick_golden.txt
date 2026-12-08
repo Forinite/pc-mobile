@@ -1,0 +1,78 @@
+# Shared test cases for the Quick bar grouping. The PC (quick.py) and the phone (QuickNames.kt) must both produce exactly this.
+# ITEM <kind> <target> [ || <custom name> ]      GROUP <title> | <names separated by " ; ">      COLOR <key> <hex>
+
+CASE one link: nothing to compare with
+ITEM url https://www.github.com/Forinite/pc-mobile/actions
+GROUP github.com | Forinite pc-mobile actions
+
+CASE three links: the shared part becomes the group
+ITEM url www.github.com/Forinite/pc-mobile/actions
+ITEM url https://www.github.com/Forinite/syncplay/actions
+ITEM url https://github.com/Forinite/stopwatch
+GROUP github.com/Forinite | pc-mobile actions ; syncplay actions ; stopwatch
+
+CASE the bare site is added later
+ITEM url https://www.github.com/Forinite/pc-mobile/actions
+ITEM url https://www.github.com/Forinite/syncplay/actions
+ITEM url https://www.github.com/Forinite/stopwatch
+ITEM url https://www.github.com
+GROUP github.com | Forinite pc-mobile actions ; Forinite syncplay actions ; Forinite stopwatch ; github.com
+
+CASE a name typed by hand is kept, the others adjust
+ITEM url https://www.github.com/Forinite/pc-mobile/actions || Build status
+ITEM url https://www.github.com/Forinite/syncplay/actions
+ITEM url https://www.github.com/Forinite/stopwatch
+GROUP github.com/Forinite | Build status ; syncplay actions ; stopwatch
+
+CASE two pages of the same repo
+ITEM url https://github.com/Forinite/pc-mobile/actions
+ITEM url https://github.com/Forinite/pc-mobile/issues
+GROUP github.com/Forinite/pc-mobile | actions ; issues
+
+CASE mixed sites keep the order they were added in
+ITEM url https://www.youtube.com/watch?v=abc
+ITEM url https://github.com/Forinite
+ITEM url https://youtube.com/feed/subscriptions
+GROUP youtube.com | watch ; feed subscriptions
+GROUP github.com | Forinite
+
+CASE a link that is a prefix of the others
+ITEM url https://github.com/Forinite
+ITEM url https://github.com/Forinite/stopwatch
+GROUP github.com/Forinite | Forinite ; stopwatch
+
+CASE same page, different query: told apart by a number
+ITEM url https://github.com/a/x?tab=1
+ITEM url https://github.com/a/x?tab=2
+GROUP github.com/a/x | x ; x 2
+
+CASE port and user name are not part of the path
+ITEM url https://me@example.com:8080/a/b?x=1#top
+GROUP example.com:8080 | a b
+
+CASE folders, with the same name told apart by their parent
+ITEM folder C:\Users\Forinite\Desktop\pc-mobile
+ITEM folder C:\Users\Forinite\Documents\pc-mobile
+ITEM folder D:\Games\
+ITEM folder C:\Users\Forinite\My Docs\notes || Notes
+GROUP Folders | pc-mobile (Desktop) ; pc-mobile (Documents) ; Games ; Notes
+
+CASE terminals
+ITEM terminal 
+ITEM terminal C:\Users\Forinite\Desktop\pc-mobile
+GROUP Terminal | Terminal ; Terminal: pc-mobile
+
+CASE everything together keeps group order
+ITEM folder C:\a\b
+ITEM url https://example.org/x
+ITEM terminal C:\a\b
+GROUP Folders | b
+GROUP example.org | x
+GROUP Terminal | Terminal: b
+
+COLOR u:github.com #5BA630
+COLOR u:youtube.com #A64830
+COLOR folders #A6A230
+COLOR terminal #6DA630
+COLOR u:example.org #A63050
+COLOR u:a #3A30A6

@@ -13,9 +13,9 @@ jobs:
           python-version: '3.11'
       - run: python pc/stamp_build.py
       - run: pip install pyinstaller
-      - run: pyinstaller --onefile --windowed --name PCRemoteMVP --icon pc/icon.ico pc/pc_app.py
+      - run: pyinstaller --onefile --windowed --name PCRemote2 --icon pc/icon.ico pc/pc_app.py
       - uses: actions/upload-artifact@v4
         with:
-          name: PCRemoteMVP-exe
-          path: dist/PCRemoteMVP.exe
+          name: PCRemote2-exe
+          path: dist/PCRemote2.exe
           if-no-files-found: error

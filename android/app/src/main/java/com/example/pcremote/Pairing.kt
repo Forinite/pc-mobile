@@ -27,7 +27,6 @@ import javax.crypto.spec.PBEKeySpec
  * How pairing works: the PC makes a one-time token and stores it on the server. The QR code holds the server address,
  * its public key and that token. The phone sends the token to the server (redeem_pair_offer); the server answers with
  * the PC's secret room code ONCE and forgets the token. The room code is what links the phone to that PC from then on.
- * Old "url|key|room" pairing strings from the previous app version still work when pasted.
  */
 class PairingUi(
     private val activity: Activity,
@@ -41,8 +40,6 @@ class PairingUi(
         fun connect(url: String, key: String, room: String)
         /** Forget the pairing. UI thread. */
         fun unpair()
-        /** Old-style "url|key|room" text. Returns false when it is not valid. */
-        fun legacy(raw: String): Boolean
         fun version(): String
     }
 
@@ -309,8 +306,8 @@ class PairingUi(
                     }
                 }
             }
-        } else if (text.contains("|")) {
-            if (host.legacy(text)) render() else show(msg, "That is not a valid pairing string.", true)
+        } else if (text.contains("|") || text.startsWith("pcr1.")) {
+            show(msg, "That is from an older version of PC Remote. Update the PC app and make a new pairing code.", true)
         } else {
             show(msg, "That is not a PC Remote pairing code.", true)
         }
@@ -344,7 +341,7 @@ class PairingUi(
     }
 
     private companion object {
-        const val PREFIX = "pcr1."
+        const val PREFIX = "pcr2."
         const val ITERS = 100_000
         const val UNLOCK_MS = 10 * 60 * 1000L
     }
