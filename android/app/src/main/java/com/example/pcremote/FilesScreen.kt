@@ -107,6 +107,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     private lateinit var extractLabel: TextView                           // the file that is selected
     private lateinit var destChip: UiButton                               // shows the chosen saved folder; tap for the drop-down
     private lateinit var filterChip: UiButton                             // shows the file filter; tap for the drop-down menu
+    private lateinit var extractRow: LinearLayout                         // Get on phone / Extract buttons (only while a file is selected)
     private lateinit var extractBtn: UiButton                             // only while a .zip is selected
     private lateinit var getBtn: UiButton                                 // only while a file is selected: the PC sends it to this phone
     private lateinit var transferLine: TextView                           // progress of files coming from the PC
@@ -119,10 +120,11 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
     private fun buildUi() {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(12), dp(4), dp(12), dp(8))
+        setPadding(dp(16), dp(4), dp(16), dp(8))
         val match = LinearLayout.LayoutParams.MATCH_PARENT
         val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
-        fun btn(t: String, kind: UiKind = UiKind.TONAL, onClick: () -> Unit) = UiButton(activity, kind, compact = true, radiusDp = 18).apply {
+        fun btn(t: String, kind: UiKind = UiKind.CHIP, onClick: () -> Unit) = UiButton(activity, kind, compact = true, radiusDp = 18).apply {
+            textSize = 13f
             text = t
             setOnClickListener { onClick() }
         }
@@ -131,32 +133,38 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         statusView = TextView(activity).apply { textSize = 11f; setTextColor(Ui.muted); maxLines = 2 }
         row1.addView(statusView, LinearLayout.LayoutParams(0, wrap, 1f))
-        filterChip = btn(FILTERS[filterIdx] + " ▾", UiKind.OUTLINE) { pickFilter() }
-        row1.addView(filterChip, LinearLayout.LayoutParams(wrap, dp(34)).apply { setMargins(dp(6), 0, 0, 0) })
-        row1.addView(btn("Folders ▾") { pickRoot() }, LinearLayout.LayoutParams(wrap, dp(34)).apply { setMargins(dp(6), 0, 0, 0) })
+        filterChip = btn(FILTERS[filterIdx] + " ▾") { pickFilter() }
+        row1.addView(filterChip, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(dp(8), 0, 0, 0) })
+        row1.addView(btn("Folders ▾", UiKind.TONAL) { pickRoot() }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(dp(8), 0, 0, 0) })
         addView(row1, LinearLayout.LayoutParams(match, wrap))
 
         columnsHost = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        addView(columnsHost, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(6) })
+        addView(columnsHost, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(8) })
 
         // bottom card: the PC's saved extract folders (always, once a folder is shared), Extract for a .zip, Get for any file
-        extractBar = Ui.card(activity, radiusDp = 16, padDp = 10).apply { visibility = View.GONE }
-        extractLabel = TextView(activity).apply { textSize = 13f; setTextColor(Ui.text); maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }
-        extractBar.addView(extractLabel, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
-        val extractRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        destChip = UiButton(activity, UiKind.OUTLINE, compact = true, radiusDp = 12).apply {
+        extractBar = Ui.card(activity, radiusDp = 20, padDp = 14).apply { visibility = View.GONE }
+        extractLabel = TextView(activity).apply {
+            textSize = 14f; setTextColor(Ui.text); maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        }
+        extractBar.addView(extractLabel, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(12) })
+        destChip = UiButton(activity, UiKind.OUTLINE, compact = true, radiusDp = 14).apply {
+            background = Ui.ripple(Ui.shape(Ui.chip, Ui.dpf(activity, 14)), Ui.dpf(activity, 14))
+            setPadding(dp(14), 0, dp(14), 0)
+            textSize = 13f
             gravity = Gravity.CENTER_VERTICAL or Gravity.START
             ellipsize = TextUtils.TruncateAt.END
             setOnClickListener { pickDest() }
         }
-        extractRow.addView(destChip, LinearLayout.LayoutParams(0, dp(40), 1f))
-        extractBtn = UiButton(activity, UiKind.PRIMARY).apply { text = "Extract"; setOnClickListener { confirmExtract() } }
-        extractRow.addView(extractBtn, LinearLayout.LayoutParams(wrap, dp(40)).apply { setMargins(dp(8), 0, 0, 0) })
-        getBtn = UiButton(activity, UiKind.TONAL).apply {
-            text = "⬇ Get"; contentDescription = "Have the PC send this file to the phone"; setOnClickListener { askFetch(selFile) }
+        extractBar.addView(destChip, LinearLayout.LayoutParams(match, dp(46)))
+        extractRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        getBtn = UiButton(activity, UiKind.OUTLINE, radiusDp = 14).apply {
+            text = "⬇ Get on phone"; contentDescription = "Have the PC send this file to the phone"; setOnClickListener { askFetch(selFile) }
         }
-        extractRow.addView(getBtn, LinearLayout.LayoutParams(wrap, dp(40)).apply { setMargins(dp(8), 0, 0, 0) })
-        extractBar.addView(extractRow, LinearLayout.LayoutParams(match, wrap))
+        extractBtn = UiButton(activity, UiKind.PRIMARY, radiusDp = 14).apply { text = "Extract"; setOnClickListener { confirmExtract() } }
+        extractRow.addView(getBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        extractRow.addView(extractBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(8), 0, 0, 0) })
+        extractBar.addView(extractRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
         transferLine = TextView(activity).apply {
             textSize = 12f; setTextColor(Ui.muted); maxLines = 2; ellipsize = TextUtils.TruncateAt.END; visibility = View.GONE
             setPadding(dp(2), dp(8), 0, 0)
@@ -721,8 +729,10 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
 
         val col = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.shape(Ui.surface, Ui.dpf(activity, 12), Ui.line, dp(1))
+            background = Ui.shape(Ui.surface, Ui.dpf(activity, 20), Ui.line, dp(1))
         }
+        Ui.clipRounded(col, Ui.dpf(activity, 20))
+        val newest = i == total - 1
         val head = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -753,7 +763,11 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         if (node.unreadable) { list.addView(note("Not readable (access denied)")); rows++ }
         node.children?.sortedByDescending { it.mtime }?.forEach { c ->
             val selected = i < openNames.size && openNames[i] == c.name
-            list.addView(row("📁 ${c.name}", selected) { openFolder(i, c.name) }.apply {
+            val count = if (c.children != null) (c.children?.size ?: 0) + (c.files?.size ?: 0) else -1
+            val sub = if (count < 0) "" else if (count == 1) "1 item" else "$count items"
+            val folderRow = if (newest) bigRow("📁", c.name, sub, selected, true) { openFolder(i, c.name) }
+                else row("📁 ${c.name}", selected) { openFolder(i, c.name) }
+            list.addView(folderRow.apply {
                 setOnLongClickListener { folderMenu(join(path, c.name)); true }
             })
             rows++
@@ -761,7 +775,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val allFiles = node.files
         allFiles?.filter { matchesFilter(it.name) }?.sortedByDescending { it.mtime }?.forEach { f ->
             val full = join(path, f.name)
-            list.addView(fileRow(f, full == selFile) {
+            list.addView(fileRow(f, full == selFile, newest) {
                 selFile = if (selFile == full) "" else full         // tap again to un-select
                 rebuild()
             }.apply { setOnLongClickListener { fileMenu(full); true } })
@@ -791,7 +805,40 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         setOnClickListener { onClick() }
     }
 
-    private fun fileRow(f: FsFile, selected: Boolean, onClick: () -> Unit): View {
+    /** The newest column's row, as in the design: icon tile, name, small detail line, and an arrow for folders. */
+    private fun bigRow(icon: String, title: String, sub: String, selected: Boolean, chevron: Boolean, onClick: () -> Unit): View {
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(60)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            if (selected) setBackgroundColor(Ui.soft)
+            setOnClickListener { onClick() }
+        }
+        val tile = TextView(activity).apply {
+            text = icon; textSize = 16f; gravity = Gravity.CENTER
+            background = Ui.shape(if (selected) Ui.surface else Ui.chip, Ui.dpf(activity, 10))
+        }
+        row.addView(tile, LinearLayout.LayoutParams(dp(38), dp(38)))
+        val texts = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(activity).apply {
+            text = title; textSize = 15f; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(if (selected) Ui.onSoft else Ui.text)
+        })
+        if (sub.isNotEmpty()) texts.addView(TextView(activity).apply {
+            text = sub; textSize = 12f; maxLines = 1; setTextColor(Ui.muted)
+        })
+        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(12) })
+        if (chevron) row.addView(TextView(activity).apply { text = "›"; textSize = 22f; setTextColor(Ui.muted) })
+        return row
+    }
+
+    private fun fileRow(f: FsFile, selected: Boolean, newest: Boolean, onClick: () -> Unit): View {
+        if (newest) {
+            val info = listOf(fmtSize(f.size), fmtDate(f.mtime)).filter { it.isNotEmpty() }.joinToString("  ·  ")
+            return bigRow(fileIcon(f.name), f.name, info, selected, false, onClick)
+        }
         val sb = SpannableStringBuilder(fileIcon(f.name) + " " + f.name)
         val info = listOf(fmtSize(f.size), fmtDate(f.mtime)).filter { it.isNotEmpty() }.joinToString("  ·  ")
         if (info.isNotEmpty()) {
@@ -857,6 +904,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val isZip = selFile.lowercase(Locale.ROOT).endsWith(".zip")
         extractLabel.visibility = if (selFile.isEmpty()) View.GONE else View.VISIBLE
         extractLabel.text = (if (isZip) "📦 " else fileIcon(zipName()) + " ") + zipName()
+        extractRow.visibility = if (selFile.isEmpty()) View.GONE else View.VISIBLE
         getBtn.visibility = if (selFile.isEmpty()) View.GONE else View.VISIBLE
         extractBtn.visibility = if (isZip) View.VISIBLE else View.GONE
         if (dests.isEmpty()) {

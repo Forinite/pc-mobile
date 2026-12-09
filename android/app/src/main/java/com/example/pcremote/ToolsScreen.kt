@@ -3,6 +3,9 @@ package com.example.pcremote
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Handler
@@ -213,11 +216,22 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
 
     private fun label(t: String, size: Float = 14f, color: Int = Ui.text) = TextView(activity).apply { text = t; textSize = size; setTextColor(color) }
 
+    /** A bold heading with a muted hint, then a rounded card; the rows added to the card are separated by hairlines. */
     private fun section(title: String, hint: String): LinearLayout {
-        val card = Ui.card(activity)
-        card.addView(label(title, 15f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        card.addView(label(hint, 12f, Ui.muted).apply { setPadding(0, dp(2), 0, dp(6)) })
-        content.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+        val match = LinearLayout.LayoutParams.MATCH_PARENT
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        val head = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), 0, dp(4), 0) }
+        head.addView(label(title, 15f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+        head.addView(label(hint, 12f, Ui.muted).apply { setPadding(0, dp(2), 0, 0) })
+        content.addView(head, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(18) })
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.shape(Ui.surface, Ui.dpf(activity, 18), Ui.line, dp(1))
+            setPadding(dp(16), dp(4), dp(16), dp(12))
+            showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+            dividerDrawable = GradientDrawable().apply { setColor(Ui.line); setSize(0, dp(1)) }
+        }
+        content.addView(card, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
         return card
     }
 
@@ -225,7 +239,11 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         this.text = text
         textSize = 14f
         setTextColor(Ui.text)
-        setPadding(0, dp(6), 0, dp(6))
+        setPadding(0, dp(12), 0, dp(12))
+        val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+        val off = if (Ui.dark) 0xFF3A4350.toInt() else 0xFFCBD5E1.toInt()
+        thumbTintList = ColorStateList(states, intArrayOf(Color.WHITE, Color.WHITE))
+        trackTintList = ColorStateList(states, intArrayOf(Ui.primary, off))
     }
 
     private fun build() {
@@ -233,7 +251,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
         isFillViewport = false
         content.orientation = LinearLayout.VERTICAL
-        content.setPadding(dp(12), dp(8), dp(12), dp(16))
+        content.setPadding(dp(16), dp(8), dp(16), dp(16))
         addView(content, FrameLayout.LayoutParams(match, wrap))
 
         // header: the two small indicators and what the PC says about itself
@@ -262,7 +280,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             maxLines = 1
             filters = arrayOf<InputFilter>(InputFilter.LengthFilter(4))
         }
-        Ui.styleField(delayInput)
+        Ui.styleField(delayInput); delayInput.minHeight = dp(40)
         delayRow.addView(delayInput, LinearLayout.LayoutParams(dp(76), wrap).apply { setMargins(dp(8), 0, dp(8), 0) })
         delayRow.addView(label("seconds", 14f))
         delayRow.addView(UiButton(activity, UiKind.TONAL, compact = true).apply {
@@ -271,12 +289,12 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(dp(10), 0, 0, 0) })
         ov.addView(delayRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(4) })
         val ovBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        ovBtns.addView(UiButton(activity, UiKind.OUTLINE, compact = true).apply {
+        ovBtns.addView(UiButton(activity, UiKind.TONAL, radiusDp = 14).apply {
             text = "Show now"; setOnClickListener { send("overlay:show", "overlay: show now") }
-        }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        ovBtns.addView(UiButton(activity, UiKind.OUTLINE, compact = true).apply {
+        }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        ovBtns.addView(UiButton(activity, UiKind.OUTLINE, radiusDp = 14).apply {
             text = "Clear now"; setOnClickListener { send("overlay:hide", "overlay: clear now") }
-        }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { setMargins(dp(8), 0, 0, 0) })
+        }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(8), 0, 0, 0) })
         ov.addView(ovBtns, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
 
         // ---- remote control: lock the PC's own keyboard / mouse, remote cursor with your name ----
@@ -293,7 +311,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             inputType = InputType.TYPE_CLASS_NUMBER; setText("120"); gravity = Gravity.CENTER; maxLines = 1
             filters = arrayOf<InputFilter>(InputFilter.LengthFilter(4))
         }
-        Ui.styleField(lockIdleInput)
+        Ui.styleField(lockIdleInput); lockIdleInput.minHeight = dp(40)
         idleRow.addView(lockIdleInput, LinearLayout.LayoutParams(dp(76), wrap).apply { setMargins(dp(8), 0, dp(8), 0) })
         idleRow.addView(label("s idle", 14f))
         idleRow.addView(UiButton(activity, UiKind.TONAL, compact = true).apply {
@@ -313,7 +331,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             filters = arrayOf<InputFilter>(InputFilter.LengthFilter(24))
             setText(activity.getSharedPreferences("pc_remote", Context.MODE_PRIVATE).getString("cursor_name", "") ?: "")
         }
-        Ui.styleField(nameInput)
+        Ui.styleField(nameInput); nameInput.minHeight = dp(40)
         nameRow.addView(nameInput, LinearLayout.LayoutParams(0, wrap, 1f))
         nameRow.addView(UiButton(activity, UiKind.TONAL, compact = true).apply {
             text = "Save"; setOnClickListener { saveName() }
@@ -351,22 +369,22 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             if (!updating) send(if (on) "quickbar:on" else "quickbar:off", "quick bar on the PC: " + if (on) "shown" else "hidden")
         }
         qb.addView(quickPcSwitch)
-        qb.addView(UiButton(activity, UiKind.TONAL, compact = true).apply {
+        qb.addView(UiButton(activity, UiKind.TONAL, radiusDp = 14).apply {
             text = "Open the Quick bar on both"
             setOnClickListener {
                 host.setQuickShown(true); quickPhoneSwitch.isChecked = true
                 send("quickbar:on", "quick bar on the PC: shown")
             }
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply { topMargin = dp(6) })
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { topMargin = dp(8) })
 
         // ---- zip upload ----
         val zp = section("Send zip files to the PC",
             "Pick a .zip (up to ${fmtSize(MAX_ZIP_BYTES)}). The PC app shows it in its Zips tab, where you click Download - or tap a file below to make the PC download it. Keep this app open while it uploads.")
         val zipBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        sendBtn = UiButton(activity, UiKind.PRIMARY).apply { text = "📦  Send a zip…"; setOnClickListener { pick() } }
-        zipBtns.addView(sendBtn, LinearLayout.LayoutParams(0, dp(44), 1.2f))
-        zipBtns.addView(UiButton(activity, UiKind.TONAL).apply { text = "Download all waiting"; setOnClickListener { downloadAll() } },
-            LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(8), 0, 0, 0) })
+        sendBtn = UiButton(activity, UiKind.PRIMARY, radiusDp = 14).apply { text = "📦  Send a zip…"; setOnClickListener { pick() } }
+        zipBtns.addView(sendBtn, LinearLayout.LayoutParams(0, dp(48), 1.2f))
+        zipBtns.addView(UiButton(activity, UiKind.TONAL, radiusDp = 14).apply { text = "Download all waiting"; setOnClickListener { downloadAll() } },
+            LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(8), 0, 0, 0) })
         zp.addView(zipBtns, LinearLayout.LayoutParams(match, wrap))
         progressText = label("", 12f, Ui.muted).apply { setPadding(0, dp(8), 0, dp(2)); visibility = View.GONE }
         zp.addView(progressText, LinearLayout.LayoutParams(match, wrap))
@@ -543,8 +561,8 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         for (r in zips) {
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                background = Ui.ripple(Ui.shape(Ui.chip, Ui.dpf(activity, 12)), Ui.dpf(activity, 12))
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = Ui.ripple(Ui.shape(Ui.chip, Ui.dpf(activity, 14)), Ui.dpf(activity, 14))
+                setPadding(dp(14), dp(10), dp(14), dp(10))
                 setOnClickListener { zipMenu(r) }
             }
             row.addView(label(r.name, 14f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
