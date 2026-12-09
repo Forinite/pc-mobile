@@ -345,6 +345,7 @@ class MainActivity : Activity() {
             }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(0, 0, dp(8), 0) })
         }
         chip("⌨ Shortcuts", "Keyboard shortcuts for the PC (Ctrl+Z, Alt+Tab, your own…)") { shortcutsUi.open() }
+        chip("⌨ Keyboard", "Open the full PC keyboard") { quickBar.openKeyboard() }
         chip("Right-click", "Right-click at the pointer") { clickMouse("right") }
         chip("Double-click", "Double-click at the pointer") { pcAction("click:double", "Double-click sent") }
         chip("Enter ⏎", "Press Enter on the PC") { pcAction("enter", "Enter sent") }

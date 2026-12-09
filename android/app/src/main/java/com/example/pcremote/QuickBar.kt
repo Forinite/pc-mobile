@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
@@ -50,6 +51,9 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
     private var rev = -1L
     private var phoneMode = prefs.getBoolean("quick_phone", false)
     private var open = false
+    private val kbSheet = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+    private val held = linkedSetOf<String>()                  // modifiers tapped on the keyboard, used by the next key
+    private var keysOpen = false                              // the Keys tab is showing instead of a group
     private var group: String? = null
     private var lastQo = -1
     private var resumed = false
@@ -71,6 +75,7 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
             contentDescription = "Quick bar"
         }
         addView(panel, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(kbSheet, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         addView(circle, LayoutParams(size, size))
         cx = prefs.getFloat("quick_x", dp(12).toFloat()); cy = prefs.getFloat("quick_y", dp(220).toFloat())
         circle.setOnTouchListener(DragTap())
@@ -80,7 +85,8 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
     }
 
     // ---------------------------------------------------------------------- showing and hiding
-    fun isOn(): Boolean = visibility == View.VISIBLE
+    /** The Quick bar button is switched on (the keyboard can show on its own even when it is off). */
+    fun isOn(): Boolean = prefs.getBoolean("quick_on", true)
 
     fun show() {
         prefs.edit().putBoolean("quick_on", true).apply()
@@ -93,6 +99,7 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
     fun hide() {
         prefs.edit().putBoolean("quick_on", false).apply()
         open = false; group = null
+        closeKeyboard()
         visibility = View.GONE
     }
 
@@ -250,24 +257,8 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
         text = when (g.icon) { "folder" -> "📁"; "terminal" -> ">_"; else -> g.letter }
         textSize = if (g.icon == "letter") 18f else 15f
         typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
-        background = Ui.shape(Color.parseColor(g.color), dp(14).toFloat(), if (selected) Color.WHITE else 0, if (selected) dp(2) else 0)
+        background = Ui.shape(Color.parseColor(g.color), dp(14).toFloat(), if (selected) Ui.primary else 0, if (selected) dp(3) else 0)
         contentDescription = g.title
-        elevation = dp(3).toFloat()
-    }
-
-    private fun chip(label: String, onClick: () -> Unit, onLong: () -> Unit) = TextView(activity).apply {
-        text = label; textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; maxLines = 2
-        setPadding(dp(14), 0, dp(14), 0)
-        background = Ui.shape(BAR_BG, dp(14).toFloat())
-        elevation = dp(3).toFloat()
-        setOnClickListener { onClick() }
-        setOnLongClickListener { onLong(); true }
-    }
-
-    private fun small(label: String, fill: Int, onClick: () -> Unit) = TextView(activity).apply {
-        text = label; textSize = 13f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
-        background = Ui.shape(fill, dp(14).toFloat()); setPadding(dp(12), 0, dp(12), 0)
-        setOnClickListener { onClick() }
     }
 
     private fun visibleGroups(): List<QuickGroup> {
@@ -279,54 +270,237 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
 
     fun render() {
         panel.removeAllViews()
+        circle.text = if (open) "✕" else "⚡"
         if (!open) { panel.visibility = View.GONE; return }
         panel.visibility = View.VISIBLE
-        val cell = dp(CELL_DP)
-        val gap = dp(6)
-        val right = onRight()
-        panel.gravity = if (right) Gravity.END else Gravity.START
-
-        // top: which bar this is (PC actions / phone shortcuts) and the close button
-        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val pcBtn = small("PC", if (!phoneMode) Ui.primary else BAR_BG) { setMode(false) }
-        val phoneBtn = small("Phone", if (phoneMode) Ui.primary else BAR_BG) { setMode(true) }
-        val close = small("✕", Ui.danger) { hide() }
-        top.addView(pcBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)))
-        top.addView(phoneBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { leftMargin = dp(4) })
-        top.addView(close, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { leftMargin = dp(10) })
-        panel.addView(top, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = gap })
-
-        val col = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+        val pw = minOf(dp(PANEL_DP), (width - dp(24)).coerceAtLeast(dp(220)))
+        panel.layoutParams = LayoutParams(pw, wrap)
+        panel.background = Ui.shape(Ui.surface, dp(20).toFloat(), Ui.line, dp(1))
+        panel.elevation = dp(10).toFloat()
+        panel.setPadding(dp(12), dp(12), dp(12), dp(12))
         val groups = visibleGroups()
-        val maxPx = minOf((height * 0.55f).toInt(), dp(MAX_ROWS * (CELL_DP + 6)))
+        val keysOk = !phoneMode                                        // keys only make sense for the PC
+        val showKeys = keysOpen && keysOk
+        val selKey = if (showKeys) null else (groups.firstOrNull { it.key == group } ?: groups.firstOrNull())?.key
+
+        // ---- header: PC / Phone switch and close
+        val head = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val seg = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = Ui.shape(Ui.chip, dp(14).toFloat())
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        fun segBtn(t: String, on: Boolean, onClick: () -> Unit) = TextView(activity).apply {
+            text = t; textSize = 12.5f; gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(if (on) Color.WHITE else Ui.muted)
+            background = if (on) Ui.shape(Ui.primary, dp(11).toFloat()) else null
+            setPadding(dp(16), 0, dp(16), 0)
+            setOnClickListener { onClick() }
+        }
+        seg.addView(segBtn("PC", !phoneMode) { setMode(false) }, LinearLayout.LayoutParams(wrap, dp(30)))
+        seg.addView(segBtn("Phone", phoneMode) { setMode(true) }, LinearLayout.LayoutParams(wrap, dp(30)).apply { leftMargin = dp(2) })
+        head.addView(seg)
+        head.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+        head.addView(TextView(activity).apply {
+            text = "✕"; textSize = 14f; gravity = Gravity.CENTER; setTextColor(Ui.muted); contentDescription = "Close the Quick bar"
+            background = Ui.shape(Ui.chip, dp(17).toFloat())
+            setOnClickListener { hide() }
+        }, LinearLayout.LayoutParams(dp(34), dp(34)))
+        panel.addView(head, LinearLayout.LayoutParams(match, wrap))
+
+        // ---- tabs: one tile per group, plus the Keys tab (PC only)
+        val tabs = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         for (g in groups) {
-            val selected = g.key == group
-            val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            val icon = badge(g, selected).apply { setOnClickListener { group = if (group == g.key) null else g.key; render() } }
-            val chips = if (selected) HorizontalCap(activity, width - dp(CELL_DP + 40) - 0).apply {
-                isHorizontalScrollBarEnabled = false
-                val strip = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-                for (r in g.items) strip.addView(chip(r.name, { act(r) }, { rowMenu(r) }), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, cell).apply { setMargins(gap / 2, 0, gap / 2, 0) })
-                addView(strip)
-            } else null
-            if (right && chips != null) row.addView(chips, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, cell))
-            row.addView(icon, LinearLayout.LayoutParams(cell, cell))
-            if (!right && chips != null) row.addView(chips, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, cell))
-            col.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = gap })
+            tabs.addView(badge(g, g.key == selKey).apply { setOnClickListener { group = g.key; keysOpen = false; render() } },
+                LinearLayout.LayoutParams(dp(CELL_DP), dp(CELL_DP)).apply { rightMargin = dp(8) })
         }
-        if (groups.isEmpty()) {
-            col.addView(TextView(activity).apply {
-                text = if (phoneMode) "No links yet.\nTap + to add one." else "Nothing saved yet.\nTap + to add a link,\nfolder or terminal."
-                textSize = 12f; setTextColor(Color.WHITE); setPadding(dp(12), dp(8), dp(12), dp(8)); background = Ui.shape(BAR_BG, dp(12).toFloat())
+        if (keysOk) {
+            tabs.addView(TextView(activity).apply {
+                text = "⌨"; textSize = 20f; gravity = Gravity.CENTER; setTextColor(Ui.text); contentDescription = "Remote keys"
+                background = Ui.shape(Ui.chip, dp(14).toFloat(), if (showKeys) Ui.primary else 0, if (showKeys) dp(2) else 0)
+                setOnClickListener { keysOpen = true; render() }
+            }, LinearLayout.LayoutParams(dp(CELL_DP), dp(CELL_DP)))
+        }
+        panel.addView(HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false; addView(tabs) },
+            LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
+
+        // ---- content: the group's shortcuts, or the keypad
+        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        if (showKeys) buildKeypad(body, pw - dp(24))
+        else buildRows(body, groups.firstOrNull { it.key == selKey })
+        val maxPx = minOf((height * 0.5f).toInt(), dp(340))
+        panel.addView(VCap(activity, maxPx).apply { isVerticalScrollBarEnabled = false; addView(body) },
+            LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
+
+        // ---- footer: add something
+        if (!showKeys) {
+            panel.addView(UiButton(activity, UiKind.TONAL, radiusDp = 14).apply {
+                text = "+  Add"; contentDescription = "Add to the Quick bar"; setOnClickListener { plusMenu() }
+            }, LinearLayout.LayoutParams(match, dp(44)).apply { topMargin = dp(10) })
+        }
+    }
+
+    /** The selected group's shortcuts as a list: name, a small detail line, tap to run, press and hold for more. */
+    private fun buildRows(body: LinearLayout, g: QuickGroup?) {
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+        if (g == null || g.items.isEmpty()) {
+            body.addView(TextView(activity).apply {
+                text = if (phoneMode) "No links yet.\nTap + Add to save one." else "Nothing saved yet.\nTap + Add for a link, folder or terminal."
+                textSize = 13f; setTextColor(Ui.muted); setPadding(dp(4), dp(8), dp(4), dp(8))
             })
+            return
         }
-        panel.addView(VCap(activity, maxPx).apply { isVerticalScrollBarEnabled = false; addView(col) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        val plus = TextView(activity).apply {
-            text = "+"; textSize = 22f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
-            background = Ui.shape(BAR_BG, dp(14).toFloat()); contentDescription = "Add to the Quick bar"; setOnClickListener { plusMenu() }
+        body.addView(TextView(activity).apply {
+            text = g.title; textSize = 13f; setTextColor(Ui.muted); typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(4), 0, 0, dp(4))
+        })
+        for (r in g.items) {
+            val detail = when (r.kind) {
+                "url" -> try { Uri.parse(r.target).host ?: r.target } catch (e: Exception) { r.target }
+                "terminal" -> if (r.target.isBlank()) "Home folder" else r.target
+                else -> r.target
+            }
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = Ui.ripple(Ui.shape(Ui.chip, dp(12).toFloat()), dp(12).toFloat())
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setOnClickListener { act(r) }
+                setOnLongClickListener { rowMenu(r); true }
+            }
+            row.addView(TextView(activity).apply {
+                text = r.name; textSize = 14f; setTextColor(Ui.text); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+            row.addView(TextView(activity).apply {
+                text = detail; textSize = 12f; setTextColor(Ui.muted); maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE
+            })
+            body.addView(row, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(6) })
         }
-        panel.addView(plus, LinearLayout.LayoutParams(cell, cell).apply { gravity = if (right) Gravity.END else Gravity.START })
+    }
+
+    /** Remote keys: a small keypad for the PC. Each press sends "keys:<key>" exactly like the Keyboard shortcuts sheet; press and hold repeats it 5 times ("up*5"). */
+    private fun buildKeypad(body: LinearLayout, widthPx: Int) {
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+        fun key(label: String, keys: String, h: Int, size: Float = 15f) = TextView(activity).apply {
+            text = label; textSize = size; gravity = Gravity.CENTER; setTextColor(Ui.text)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = Ui.ripple(Ui.shape(Ui.chip, dp(12).toFloat()), dp(12).toFloat())
+            contentDescription = "Key $label"
+            setOnClickListener { performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP); sendKey(keys, label) }
+            setOnLongClickListener { sendKey("$keys*5", "$label x5"); true }
+        }
+        fun rowOf(items: List<Pair<String, String>>, h: Int, size: Float = 15f, top: Int = 6) {
+            val r = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            items.forEachIndexed { i, (l, k) ->
+                r.addView(key(l, k, h, size), LinearLayout.LayoutParams(0, dp(h), 1f).apply { if (i > 0) leftMargin = dp(6) })
+            }
+            body.addView(r, LinearLayout.LayoutParams(match, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(top) })
+        }
+        rowOf(listOf("Esc" to "esc", "↑" to "up", "⌫" to "backspace"), 50, top = 0)
+        rowOf(listOf("←" to "left", "⏎" to "enter", "→" to "right"), 50)
+        rowOf(listOf("Tab" to "tab", "↓" to "down", "Space" to "space"), 50)
+        rowOf(listOf("Del" to "delete", "Home" to "home", "End" to "end", "PgUp" to "pageup", "PgDn" to "pagedown"), 40, 12f, 10)
+        rowOf(listOf("⏮" to "prevtrack", "⏯" to "playpause", "⏭" to "nexttrack", "🔉" to "volumedown", "🔊" to "volumeup", "🔇" to "volumemute"), 40, 14f)
+        body.addView(UiButton(activity, UiKind.TONAL, radiusDp = 14).apply {
+            text = "⌨  Full keyboard"; contentDescription = "Open the full PC keyboard"
+            setOnClickListener { openKeyboard() }
+        }, LinearLayout.LayoutParams(match, dp(44)).apply { topMargin = dp(10) })
+        body.addView(TextView(activity).apply {
+            text = "Press and hold a key to repeat it 5 times."
+            textSize = 11f; setTextColor(Ui.muted); setPadding(dp(2), dp(8), 0, 0)
+        })
+    }
+
+    // ---------------------------------------------------------------------- full keyboard
+    fun openKeyboard() {
+        open = false; group = null; render()
+        buildKeyboard()
+        circle.visibility = if (isOn()) View.VISIBLE else View.GONE     // keyboard only: no floating button when the Quick bar is off
+        visibility = View.VISIBLE
+        kbSheet.visibility = View.VISIBLE
+        bringToFront()
+    }
+
+    private fun closeKeyboard() {
+        kbSheet.visibility = View.GONE; held.clear()
+        circle.visibility = View.VISIBLE
+        if (!isOn()) visibility = View.GONE
+    }
+
+    /** A bottom sheet with a whole PC keyboard. Tap Ctrl / Shift / Alt / Win to hold it for the next key (Ctrl, then C = Ctrl+C). */
+    private fun buildKeyboard() {
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+        val r = dp(20).toFloat()
+        kbSheet.removeAllViews()
+        kbSheet.background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(Ui.surface); setStroke(dp(1), Ui.line); cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+        }
+        kbSheet.elevation = dp(12).toFloat()
+        kbSheet.isClickable = true                                  // taps on the sheet's gaps must not fall through to the app
+        kbSheet.setPadding(dp(8), dp(10), dp(8), dp(14))
+
+        val head = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        head.addView(TextView(activity).apply {
+            text = "PC keyboard"; textSize = 14f; setTextColor(Ui.text); typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(6), 0, 0, 0)
+        }, LinearLayout.LayoutParams(0, wrap, 1f))
+        head.addView(TextView(activity).apply {
+            text = if (held.isEmpty()) "tap Ctrl / Shift / Alt / Win first for combos" else held.joinToString("+") { it.replaceFirstChar { c -> c.uppercase() } } + " + …"
+            textSize = 11f; setTextColor(if (held.isEmpty()) Ui.muted else Ui.primary)
+        })
+        head.addView(TextView(activity).apply {
+            text = "✕"; textSize = 14f; gravity = Gravity.CENTER; setTextColor(Ui.muted); contentDescription = "Close the keyboard"
+            background = Ui.shape(Ui.chip, dp(17).toFloat())
+            setOnClickListener { closeKeyboard() }
+        }, LinearLayout.LayoutParams(dp(34), dp(34)).apply { leftMargin = dp(8) })
+        kbSheet.addView(head, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(6) })
+
+        data class K(val label: String, val name: String, val w: Float = 1f)
+        fun letters(chars: String) = chars.map { K(it.toString(), it.toString()) }
+        val mods = listOf("ctrl", "shift", "alt", "win")
+        fun row(keys: List<K>, h: Int, size: Float = 14f) {
+            val lay = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            keys.forEachIndexed { i, k ->
+                val isMod = k.name in mods
+                val on = isMod && k.name in held
+                val v = TextView(activity).apply {
+                    text = k.label; textSize = size; gravity = Gravity.CENTER; maxLines = 1
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setTextColor(if (on) Ui.onSoft else Ui.text)
+                    background = Ui.ripple(Ui.shape(if (on) Ui.soft else Ui.chip, dp(8).toFloat(), if (on) Ui.primary else 0, if (on) dp(2) else 0), dp(8).toFloat())
+                    contentDescription = "Key ${k.label}"
+                    setOnClickListener {
+                        performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                        if (isMod) { if (!held.remove(k.name)) held.add(k.name) }
+                        else {
+                            val combo = (mods.filter { it in held } + k.name).joinToString("+")
+                            sendKey(combo, if (held.isEmpty()) k.label else held.joinToString("+") { it.replaceFirstChar { c -> c.uppercase() } } + "+" + k.label)
+                            held.clear()
+                        }
+                        buildKeyboard()
+                    }
+                    if (!isMod) setOnLongClickListener { sendKey("${k.name}*5", "${k.label} x5"); true }
+                }
+                lay.addView(v, LinearLayout.LayoutParams(0, dp(h), k.w).apply { if (i > 0) leftMargin = dp(3) })
+            }
+            kbSheet.addView(lay, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(3) })
+        }
+        row((1..12).map { K("F$it", "f$it") }, 32, 11f)
+        row(listOf(K("Esc", "esc", 1.5f)) + letters("1234567890") + listOf(K("⌫", "backspace", 1.5f)), 42)
+        row(listOf(K("Tab", "tab", 1.5f)) + letters("qwertyuiop") + listOf(K("Del", "delete", 1.5f)), 42)
+        row(letters("asdfghjkl") + listOf(K("⏎", "enter", 1.8f)), 42)
+        row(listOf(K("Shift", "shift", 1.6f)) + letters("zxcvbnm") + listOf(K(",", "comma"), K(".", "period")), 42)
+        row(listOf(K("Ctrl", "ctrl", 1.3f), K("Win", "win", 1.2f), K("Alt", "alt", 1.2f), K("Space", "space", 4f),
+            K("←", "left"), K("↑", "up"), K("↓", "down"), K("→", "right")), 42)
+    }
+
+    private fun sendKey(keys: String, label: String) {
+        host.sendCommand("keys:$keys", "key: $label") { err -> if (err != null) toast("Not sent: $err") }
     }
 
     private fun setMode(phone: Boolean) {
@@ -388,8 +562,8 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
         const val TAG = "PCRemote"
         const val CIRCLE_DP = 52
         const val CELL_DP = 46
+        const val PANEL_DP = 300
         const val MAX_ROWS = 6
         const val SYNC_MS = 8000L
-        val BAR_BG = 0xFF1F2937.toInt()
     }
 }
