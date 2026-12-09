@@ -109,10 +109,10 @@ class MainActivity : Activity() {
     private lateinit var files: FilesScreen
     private lateinit var quickBar: QuickBar
     private lateinit var tools: ToolsScreen              // third tab: idle overlay, keep awake, zip upload (ToolsScreen.kt)
-    private lateinit var tabTools: TextView
+    private lateinit var tabTools: NavItem
     private lateinit var statusChips: StatusChips        // small "PC online" / "charging" indicators under the app bar
-    private lateinit var tabRemote: TextView
-    private lateinit var tabFiles: TextView
+    private lateinit var tabRemote: NavItem
+    private lateinit var tabFiles: NavItem
     private lateinit var screenCard: FrameLayout          // the rounded box that holds the screenshot and its overlay chips
     private lateinit var activityLine: TextView           // portrait: last thing sent to the PC
     private lateinit var activityPanel: LinearLayout      // raw-message box + log, shown in a dialog
@@ -195,7 +195,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Ui.init(this)
-        val pad = dp(12)
+        val pad = dp(16)
         // Not scrollable on purpose: the screenshot box stays in the middle and takes whatever height the controls leave.
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, dp(4), pad, dp(8)) }
         files = FilesScreen(this, object : FilesHost {
@@ -264,7 +264,7 @@ class MainActivity : Activity() {
 
         // ---- the screen: a rounded box that takes all spare height. Status, pointer and the Screenshot button float on it. ----
         screenCard = FrameLayout(this)
-        Ui.clipRounded(screenCard, Ui.dpf(this, 16))
+        Ui.clipRounded(screenCard, Ui.dpf(this, 20))
         shotView = ScreenshotView(this).apply {
             minimumHeight = dp(160)
             onPointerChanged = { fx, fy -> updatePointerInfo(fx, fy) }
@@ -272,7 +272,7 @@ class MainActivity : Activity() {
         }
         screenCard.addView(shotView, FrameLayout.LayoutParams(match, match))
         shotInfo = TextView(this).apply {
-            text = "No screenshot yet"; textSize = 11f; setTextColor(Color.WHITE)
+            text = "No screenshot yet"; textSize = 11.5f; setTextColor(Color.WHITE)
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(200)
         }
         dotPortrait = StatusDot(this, dp(10))
@@ -280,33 +280,34 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = Ui.shape(Ui.scrim, Ui.dpf(this@MainActivity, 14))
-            setPadding(dp(8), dp(5), dp(10), dp(5))
+            setPadding(dp(8), 0, dp(10), 0)
+            minimumHeight = dp(30)
             setOnClickListener { toast("Screenshot status: $shotStateDetail") }   // tap for the details
         }
         statusChip.addView(dotPortrait, LinearLayout.LayoutParams(dp(10), dp(10)).apply { setMargins(0, 0, dp(6), 0) })
         statusChip.addView(shotInfo)
-        screenCard.addView(statusChip, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START).apply { setMargins(dp(10), dp(10), 0, 0) })
+        screenCard.addView(statusChip, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START).apply { setMargins(dp(12), dp(12), 0, 0) })
         pointerInfo = TextView(this).apply {
-            text = "Tap the screen to place the pointer"; textSize = 11f; setTextColor(Color.WHITE)
+            text = "Tap the screen to place the pointer"; textSize = 12f; setTextColor(Color.WHITE); gravity = Gravity.CENTER_VERTICAL; minHeight = dp(30)
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(190)
             background = Ui.shape(Ui.scrim, Ui.dpf(this@MainActivity, 14))
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(10), 0, dp(12), 0)
         }
-        screenCard.addView(pointerInfo, FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(10), 0, 0, dp(10)) })
-        shotBtn = UiButton(this, UiKind.PRIMARY, radiusDp = 22).apply {
-            text = "📷  Screenshot"
+        screenCard.addView(pointerInfo, FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(12), 0, 0, dp(12)) })
+        shotBtn = UiButton(this, UiKind.PRIMARY, radiusDp = 26).apply {
+            text = "📷"; textSize = 20f; setPadding(0, 0, 0, 0)
             contentDescription = "Take a new screenshot"
             elevation = Ui.dpf(this@MainActivity, 3)
             setOnClickListener { requestScreenshot() }
         }
-        screenCard.addView(shotBtn, FrameLayout.LayoutParams(wrap, dp(44), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(10), dp(10)) })
+        screenCard.addView(shotBtn, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(12), dp(12)) })
         qualityBtn = UiButton(this, UiKind.PRIMARY, compact = true, radiusDp = 18).apply {
             contentDescription = "Live view quality"
             elevation = Ui.dpf(this@MainActivity, 3)
             visibility = View.GONE
             setOnClickListener { pickQuality(this) }
         }
-        screenCard.addView(qualityBtn, FrameLayout.LayoutParams(wrap, dp(36), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(10), dp(14)) })
+        screenCard.addView(qualityBtn, FrameLayout.LayoutParams(wrap, dp(36), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(12), dp(16)) })
         // Screenshot | Live: two separate modes (top-right of the screen box)
         val modeSwitch = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -314,33 +315,34 @@ class MainActivity : Activity() {
             setPadding(dp(3), dp(3), dp(3), dp(3))
         }
         fun seg(t: String, desc: String, onClick: () -> Unit) = TextView(this).apply {
-            text = t; textSize = 11f; setTextColor(Color.WHITE); contentDescription = desc
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            text = t; textSize = 12f; setTextColor(Color.WHITE); contentDescription = desc
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), 0, dp(12), 0)
             setOnClickListener { onClick() }
         }
         modeShot = seg("📷 Shot", "Screenshot mode") { setLive(false) }
         modeLive = seg("🎥 Live", "Live view mode (streams the PC screen while it is on)") { setLive(true) }
-        modeSwitch.addView(modeShot)
-        modeSwitch.addView(modeLive)
-        screenCard.addView(modeSwitch, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(10), dp(10), 0) })
+        modeSwitch.addView(modeShot, LinearLayout.LayoutParams(wrap, dp(30)))
+        modeSwitch.addView(modeLive, LinearLayout.LayoutParams(wrap, dp(30)).apply { leftMargin = dp(2) })
+        screenCard.addView(modeSwitch, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(12), dp(12), 0) })
         root.addView(screenCard, LinearLayout.LayoutParams(match, 0, 1f).apply { topMargin = dp(2) })
 
         // ---- main actions: put the pointer on the screenshot, then Move / Click ----
         val rowA = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        moveBtn = UiButton(this, UiKind.PRIMARY).apply {
+        moveBtn = UiButton(this, UiKind.PRIMARY, radiusDp = 14).apply {
             text = "Move PC mouse here"; isEnabled = false; setOnClickListener { moveMouse() }
         }
-        rowA.addView(moveBtn, LinearLayout.LayoutParams(0, dp(44), 1.5f))
-        rowA.addView(UiButton(this, UiKind.TONAL).apply { text = "Click"; setOnClickListener { clickMouse("left") } },
-            LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(8), 0, 0, 0) })
+        rowA.addView(moveBtn, LinearLayout.LayoutParams(0, dp(48), 2.4f))
+        rowA.addView(UiButton(this, UiKind.TONAL, radiusDp = 14).apply { text = "Click"; setOnClickListener { clickMouse("left") } },
+            LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(8), 0, 0, 0) })
         root.addView(rowA, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
 
         // ---- everything else as a row of chips you can swipe sideways ----
         val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         fun chip(t: String, description: String, onClick: () -> Unit) {
-            chips.addView(UiButton(this, UiKind.OUTLINE, compact = true, radiusDp = 18).apply {
-                text = t; contentDescription = description; setOnClickListener { onClick() }
-            }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(0, 0, dp(6), 0) })
+            chips.addView(UiButton(this, UiKind.CHIP, compact = true, radiusDp = 18).apply {
+                text = t; textSize = 13f; contentDescription = description; setOnClickListener { onClick() }
+            }, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(0, 0, dp(8), 0) })
         }
         chip("⌨ Shortcuts", "Keyboard shortcuts for the PC (Ctrl+Z, Alt+Tab, your own…)") { shortcutsUi.open() }
         chip("Right-click", "Right-click at the pointer") { clickMouse("right") }
@@ -470,26 +472,18 @@ class MainActivity : Activity() {
 
         val container = FrameLayout(this)
         // ---- bottom navigation: Remote | Files (thumb reach). Landscape mode hides the whole appRoot. ----
-        fun navItem(icon: String, name: String, onClick: () -> Unit) = TextView(this).apply {
-            val sp = SpannableString("$icon\n$name")
-            sp.setSpan(RelativeSizeSpan(1.45f), 0, icon.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            text = sp
-            textSize = 11f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(4))
-            setOnClickListener { onClick() }
-        }
+        fun navItem(icon: String, name: String, onClick: () -> Unit) = NavItem(this, icon, name).apply { setOnClickListener { onClick() } }
         tabRemote = navItem("🖥", "Remote") { selectTab(0) }
         tabFiles = navItem("📁", "Files") { selectTab(1) }
         tabTools = navItem("🧰", "Tools") { selectTab(2) }
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Ui.surface)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(16), dp(8), dp(16), dp(16))
         }
-        nav.addView(tabRemote, LinearLayout.LayoutParams(0, match, 1f).apply { setMargins(dp(6), 0, dp(6), 0) })
-        nav.addView(tabFiles, LinearLayout.LayoutParams(0, match, 1f).apply { setMargins(dp(6), 0, dp(6), 0) })
-        nav.addView(tabTools, LinearLayout.LayoutParams(0, match, 1f).apply { setMargins(dp(6), 0, dp(6), 0) })
+        nav.addView(tabRemote, LinearLayout.LayoutParams(0, match, 1f))
+        nav.addView(tabFiles, LinearLayout.LayoutParams(0, match, 1f))
+        nav.addView(tabTools, LinearLayout.LayoutParams(0, match, 1f))
         val body = FrameLayout(this)
         body.addView(portraitRoot, FrameLayout.LayoutParams(match, match))
         body.addView(files, FrameLayout.LayoutParams(match, match))
@@ -497,7 +491,7 @@ class MainActivity : Activity() {
         appRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Ui.bg) }
         appRoot.addView(body, LinearLayout.LayoutParams(match, 0, 1f))
         appRoot.addView(View(this).apply { setBackgroundColor(Ui.line) }, LinearLayout.LayoutParams(match, dp(1)))
-        appRoot.addView(nav, LinearLayout.LayoutParams(match, dp(60)))
+        appRoot.addView(nav, LinearLayout.LayoutParams(match, dp(84)))
         container.addView(appRoot, FrameLayout.LayoutParams(match, match))
         container.addView(landscapeRoot, FrameLayout.LayoutParams(match, match))
 
@@ -581,10 +575,7 @@ class MainActivity : Activity() {
         styleNav(tabTools, i == 2)
     }
 
-    private fun styleNav(v: TextView, active: Boolean) {
-        v.setTextColor(if (active) Ui.onSoft else Ui.muted)
-        v.background = if (active) Ui.shape(Ui.soft, Ui.dpf(this, 16)) else null
-    }
+    private fun styleNav(v: NavItem, active: Boolean) = v.setActive(active)
 
     /** Volume slider: the PC changes when you let go. */
     private fun showVolume() {
@@ -832,8 +823,8 @@ class MainActivity : Activity() {
 
     private fun refreshModeUi() {
         fun paint(v: TextView, on: Boolean) {
-            v.background = if (on) Ui.shape(Ui.primary, Ui.dpf(this, 11)) else null
-            v.alpha = if (on) 1f else 0.75f
+            v.background = if (on) Ui.shape(Color.WHITE, Ui.dpf(this, 11)) else null
+            v.setTextColor(if (on) 0xFF111827.toInt() else Color.WHITE)
         }
         paint(modeShot, !liveMode)
         paint(modeLive, liveMode)

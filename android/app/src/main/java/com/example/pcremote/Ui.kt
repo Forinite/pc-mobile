@@ -80,14 +80,15 @@ object Ui {
     /** Rounded grey text field. */
     fun styleField(e: EditText) {
         val c = e.context
-        e.background = shape(chip, dpf(c, 12))
+        e.background = shape(chip, dpf(c, 14))
+        e.minHeight = dp(c, 48)
         e.setTextColor(text)
         e.setHintTextColor(muted)
         e.setPadding(dp(c, 12), dp(c, 10), dp(c, 12), dp(c, 10))
     }
 }
 
-enum class UiKind { PRIMARY, TONAL, OUTLINE, TEXT }
+enum class UiKind { PRIMARY, TONAL, OUTLINE, CHIP, TEXT }
 
 /** One button style for the whole app: solid blue, tonal, outlined, or plain text. Greyed out when disabled. */
 class UiButton(
@@ -113,6 +114,7 @@ class UiButton(
             UiKind.PRIMARY -> Triple(Ui.primary, Color.WHITE, 0)
             UiKind.TONAL -> Triple(Ui.soft, Ui.onSoft, 0)
             UiKind.OUTLINE -> Triple(Color.TRANSPARENT, Ui.text, Ui.line)
+            UiKind.CHIP -> Triple(Ui.surface, Ui.text, Ui.line)
             UiKind.TEXT -> Triple(Color.TRANSPARENT, Ui.primary, 0)
         }
         background = Ui.ripple(Ui.shape(fill, r, stroke, if (stroke != 0) Ui.dp(context, 1) else 0), r)
@@ -122,5 +124,27 @@ class UiButton(
     override fun setEnabled(enabled: Boolean) {
         super.setEnabled(enabled)
         alpha = if (enabled) 1f else 0.38f
+    }
+}
+
+/** One bottom-bar tab: icon in a 56x32 pill (filled when selected) with the name underneath. */
+class NavItem(context: Context, icon: String, name: String) : LinearLayout(context) {
+    private val pill = android.widget.TextView(context)
+    private val label = android.widget.TextView(context)
+
+    init {
+        orientation = VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        pill.text = icon; pill.textSize = 18f; pill.gravity = Gravity.CENTER
+        addView(pill, LayoutParams(Ui.dp(context, 56), Ui.dp(context, 32)))
+        label.text = name; label.textSize = 11.5f; label.gravity = Gravity.CENTER
+        addView(label, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { topMargin = Ui.dp(context, 4) })
+        setActive(false)
+    }
+
+    fun setActive(active: Boolean) {
+        pill.background = if (active) Ui.shape(Ui.soft, Ui.dpf(context, 16)) else null
+        label.setTextColor(if (active) Ui.text else Ui.muted)
+        label.typeface = Typeface.create("sans-serif-medium", if (active) Typeface.BOLD else Typeface.NORMAL)
     }
 }
