@@ -94,9 +94,9 @@ object QrScan {
             root.addView(TextView(activity).apply {
                 text = "Point the camera at the code on the PC"
                 setTextColor(Color.WHITE); textSize = 15f; gravity = Gravity.CENTER
-                setBackgroundColor(Ui.scrim); setPadding(dp(16), dp(12), dp(16), dp(12))
-            }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP))
-            root.addView(UiButton(activity, UiKind.TONAL).apply {
+                background = Ui.shape(Ui.scrim, Ui.dpf(activity, 18)); setPadding(dp(18), dp(10), dp(18), dp(10))
+            }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(48) })
+            root.addView(UiButton(activity, UiKind.TONAL, radiusDp = 14).apply {
                 text = "Cancel"
                 setOnClickListener { close() }
             }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(32) })

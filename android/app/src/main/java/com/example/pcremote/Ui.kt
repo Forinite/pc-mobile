@@ -95,7 +95,7 @@ class UiButton(
     context: Context,
     private val kind: UiKind = UiKind.TONAL,
     private val compact: Boolean = false,
-    private val radiusDp: Int = 12,
+    private val radiusDp: Int = if (compact) 12 else 14,
 ) : Button(context) {
     init {
         isAllCaps = false

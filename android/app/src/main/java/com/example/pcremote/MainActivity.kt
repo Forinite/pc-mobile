@@ -258,7 +258,7 @@ class MainActivity : Activity() {
         statusChips = StatusChips(this)
         root.addView(statusChips, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(4); leftMargin = dp(2) })
 
-        pairBox = Ui.card(this).apply { visibility = View.GONE }
+        pairBox = Ui.card(this, radiusDp = 20, padDp = 14).apply { visibility = View.GONE }
         pairBox.addView(pairing.view)                       // sign in, then scan the PC's QR code (see Pairing.kt)
         root.addView(pairBox, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(8) })
 
@@ -371,7 +371,7 @@ class MainActivity : Activity() {
         }
         clipCard.addView(clipPreview, LinearLayout.LayoutParams(match, wrap))
         val clipBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        clipBtns.addView(UiButton(this, UiKind.TONAL, compact = true).apply { text = "✎ Edit"; setOnClickListener { openEditor() } },
+        clipBtns.addView(UiButton(this, UiKind.TONAL, compact = true, radiusDp = 12).apply { text = "✎ Edit"; setOnClickListener { openEditor() } },
             LinearLayout.LayoutParams(0, dp(36), 1f))
         clipBtns.addView(UiButton(this, UiKind.OUTLINE, compact = true).apply { text = "Copy to phone"; setOnClickListener { copyToPhone() } },
             LinearLayout.LayoutParams(0, dp(36), 1.3f).apply { setMargins(dp(6), 0, 0, 0) })
@@ -417,7 +417,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
-        fun iconButton(glyph: String, description: String, textSz: Float = 18f, onClick: () -> Unit) = UiButton(this, UiKind.TONAL).apply {
+        fun iconButton(glyph: String, description: String, textSz: Float = 18f, onClick: () -> Unit) = UiButton(this, UiKind.TONAL, radiusDp = 12).apply {
             text = glyph
             textSize = textSz
             contentDescription = description
@@ -508,7 +508,7 @@ class MainActivity : Activity() {
         editorOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Ui.bg)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(12), dp(40), dp(12), dp(12))
             isClickable = true                               // swallow touches so nothing underneath reacts
             visibility = View.GONE
         }
@@ -516,7 +516,7 @@ class MainActivity : Activity() {
         editorBar.addView(UiButton(this, UiKind.TEXT).apply { text = "Done"; setOnClickListener { closeEditor() } })
         editorCount = label("", 12f).apply { gravity = Gravity.CENTER; setTextColor(Ui.muted) }
         editorBar.addView(editorCount, LinearLayout.LayoutParams(0, wrap, 1f))
-        editorBar.addView(UiButton(this, UiKind.PRIMARY).apply {
+        editorBar.addView(UiButton(this, UiKind.PRIMARY, radiusDp = 12).apply {
             text = "Paste on PC"
             setOnClickListener { if (pasteOnPc(editorInput.text.toString())) closeEditor() }
         })

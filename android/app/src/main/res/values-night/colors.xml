@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="app_bg">#FF0E1116</color>
+    <color name="app_surface">#FF171B22</color>
     <color name="app_primary">#FF3B82F6</color>
 </resources>

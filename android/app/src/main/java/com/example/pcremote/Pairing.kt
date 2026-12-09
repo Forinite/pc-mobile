@@ -9,6 +9,7 @@ import android.text.InputType
 import android.util.Base64
 import android.view.View
 import android.widget.EditText
+import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONArray
@@ -119,7 +120,7 @@ class PairingUi(
 
     private fun text(t: String, size: Float = 13f, color: Int = Ui.text, medium: Boolean = false) = TextView(activity).apply {
         this.text = t; textSize = size; setTextColor(color)
-        if (medium) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        if (medium) typeface = Typeface.create("sans-serif-medium", if (size >= 15f) Typeface.BOLD else Typeface.NORMAL)
     }
 
     private fun field(hint: String, password: Boolean = false, multiline: Boolean = false) = EditText(activity).apply {
@@ -133,7 +134,30 @@ class PairingUi(
         Ui.styleField(this)
     }
 
-    private fun add(v: View, top: Int = 8) = view.addView(v, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(top) })
+    private fun add(v: View, top: Int = 8) = view.addView(v, LinearLayout.LayoutParams(match, if (v is UiButton) dp(48) else wrap).apply { topMargin = dp(top) })
+
+    /** The three numbered steps from the design (number badge, bold line, muted detail). */
+    private fun steps(): LinearLayout {
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        listOf(
+            Triple("Open PC Remote on your PC", "Go to its Pairing tab.", 1),
+            Triple("Create a pairing code", "A QR code appears on the PC.", 2),
+            Triple("Scan it with this phone", "Takes about two seconds.", 3),
+        ).forEach { (title, detail, n) ->
+            val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            row.addView(TextView(activity).apply {
+                text = n.toString(); textSize = 14f; gravity = Gravity.CENTER; setTextColor(Ui.onSoft)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                background = Ui.shape(Ui.soft, Ui.dpf(activity, 16))
+            }, LinearLayout.LayoutParams(dp(32), dp(32)))
+            val col = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(text(title, 14.5f, medium = true))
+            col.addView(text(detail, 12f, Ui.muted))
+            row.addView(col, LinearLayout.LayoutParams(0, wrap, 1f).apply { leftMargin = dp(12) })
+            box.addView(row, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+        }
+        return box
+    }
 
     private fun message(t: String): TextView = text(t, 12f, Ui.danger).also { it.visibility = if (t.isEmpty()) View.GONE else View.VISIBLE }
 
@@ -216,7 +240,7 @@ class PairingUi(
         val paired = host.room().isNotEmpty()
         view.addView(text("Pair with your PC", 15f, medium = true))
         add(text(if (paired) "●  Paired · …${host.room().takeLast(4)}" else "●  Not paired yet", 12f, if (paired) Ui.ok else Ui.danger), 2)
-        add(text("On the PC open the Pairing tab, sign in and press \"Create pairing code\". Then scan the code here.", 12f, Ui.muted), 4)
+        add(steps(), 4)
         val msg = text("", 12f, Ui.danger).also { it.visibility = View.GONE }
         add(UiButton(activity, UiKind.PRIMARY).apply {
             text = "Scan code"
