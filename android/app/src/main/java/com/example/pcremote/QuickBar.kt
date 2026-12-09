@@ -53,6 +53,7 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
     private var open = false
     private val kbSheet = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
     private val held = linkedSetOf<String>()                  // modifiers tapped on the keyboard, used by the next key
+    private var kbFull = prefs.getBoolean("kb_full", false)   // false = the simple keyboard (default), true = every key
     private var keysOpen = false                              // the Keys tab is showing instead of a group
     private var group: String? = null
     private var lastQo = -1
@@ -446,13 +447,26 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
 
         val head = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         head.addView(TextView(activity).apply {
-            text = "PC keyboard"; textSize = 14f; setTextColor(Ui.text); typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            text = if (held.isEmpty()) "PC keyboard" else held.joinToString(" + ") { it.replaceFirstChar { c -> c.uppercase() } } + " + …"
+            textSize = 14f; setTextColor(if (held.isEmpty()) Ui.text else Ui.primary); typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(dp(6), 0, 0, 0)
         }, LinearLayout.LayoutParams(0, wrap, 1f))
-        head.addView(TextView(activity).apply {
-            text = if (held.isEmpty()) "tap Ctrl / Shift / Alt / Win first for combos" else held.joinToString("+") { it.replaceFirstChar { c -> c.uppercase() } } + " + …"
-            textSize = 11f; setTextColor(if (held.isEmpty()) Ui.muted else Ui.primary)
-        })
+        val seg = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = Ui.shape(Ui.chip, dp(13).toFloat())
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        fun segBtn(t: String, on: Boolean, full: Boolean) = TextView(activity).apply {
+            text = t; textSize = 12f; gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(if (on) Color.WHITE else Ui.muted)
+            background = if (on) Ui.shape(Ui.primary, dp(11).toFloat()) else null
+            setPadding(dp(12), 0, dp(12), 0)
+            setOnClickListener { kbFull = full; prefs.edit().putBoolean("kb_full", full).apply(); buildKeyboard() }
+        }
+        seg.addView(segBtn("Simple", !kbFull, false), LinearLayout.LayoutParams(wrap, dp(28)))
+        seg.addView(segBtn("Full", kbFull, true), LinearLayout.LayoutParams(wrap, dp(28)))
+        head.addView(seg)
         head.addView(TextView(activity).apply {
             text = "✕"; textSize = 14f; gravity = Gravity.CENTER; setTextColor(Ui.muted); contentDescription = "Close the keyboard"
             background = Ui.shape(Ui.chip, dp(17).toFloat())
@@ -490,13 +504,21 @@ class QuickBar(private val activity: Activity, private val host: QuickHost) : Fr
             }
             kbSheet.addView(lay, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(3) })
         }
-        row((1..12).map { K("F$it", "f$it") }, 32, 11f)
-        row(listOf(K("Esc", "esc", 1.5f)) + letters("1234567890") + listOf(K("⌫", "backspace", 1.5f)), 42)
-        row(listOf(K("Tab", "tab", 1.5f)) + letters("qwertyuiop") + listOf(K("Del", "delete", 1.5f)), 42)
-        row(letters("asdfghjkl") + listOf(K("⏎", "enter", 1.8f)), 42)
-        row(listOf(K("Shift", "shift", 1.6f)) + letters("zxcvbnm") + listOf(K(",", "comma"), K(".", "period")), 42)
-        row(listOf(K("Ctrl", "ctrl", 1.3f), K("Win", "win", 1.2f), K("Alt", "alt", 1.2f), K("Space", "space", 4f),
-            K("←", "left"), K("↑", "up"), K("↓", "down"), K("→", "right")), 42)
+        if (kbFull) {
+            row((1..12).map { K("F$it", "f$it") }, 32, 11f)
+            row(listOf(K("Esc", "esc", 1.5f)) + letters("1234567890") + listOf(K("⌫", "backspace", 1.5f)), 42)
+            row(listOf(K("Tab", "tab", 1.5f)) + letters("qwertyuiop") + listOf(K("Del", "delete", 1.5f)), 42)
+            row(letters("asdfghjkl") + listOf(K("⏎", "enter", 1.8f)), 42)
+            row(listOf(K("Shift", "shift", 1.6f)) + letters("zxcvbnm") + listOf(K(",", "comma"), K(".", "period")), 42)
+            row(listOf(K("Ctrl", "ctrl", 1.3f), K("Win", "win", 1.2f), K("Alt", "alt", 1.2f), K("Space", "space", 4f),
+                K("←", "left"), K("↑", "up"), K("↓", "down"), K("→", "right")), 42)
+        } else {
+            // simple: letters, Shift, Backspace, Space, Enter and the two basic modifiers; everything else is in Full or the Keys tab
+            row(letters("qwertyuiop"), 44, 15f)
+            row(letters("asdfghjkl"), 44, 15f)
+            row(listOf(K("Shift", "shift", 1.5f)) + letters("zxcvbnm") + listOf(K("⌫", "backspace", 1.5f)), 44, 15f)
+            row(listOf(K("Ctrl", "ctrl", 1.4f), K("Alt", "alt", 1.2f), K("Space", "space", 4f), K("⏎", "enter", 1.6f)), 44, 15f)
+        }
     }
 
     private fun sendKey(keys: String, label: String) {
