@@ -30,6 +30,7 @@ import zlib
 import struct
 import quick
 import quickbar
+import gitops
 from array import array
 from dataclasses import dataclass
 from operator import itemgetter
@@ -46,13 +47,13 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.16"
+APP_VERSION = "0.17"
 # ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
 PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = ("quick bar (links, folders, terminals), keep running with the lid closed, screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
+FEATURES = ("drag and drop, git commit and push, quick bar (links, folders, terminals), keep running with the lid closed, screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
             "select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders "
             "(folders can be added from the phone), files sent to the phone, idle overlay wallpaper, keep-awake, local input lock, "
             "remote cursor, start with Windows, QR pairing with accounts, online/charging indicators, zip upload from phone, display info")
@@ -628,6 +629,68 @@ def act_mouse(arg):
     return Result(True, f"Mouse moved to {x}, {y} of {w}x{h} ({pct})" + (" - limited to the screen edge" if clamped else ""))
 
 
+DRAG_USAGE = "usage: drag:X,Y>X,Y  (press at the first point, release at the last; more points in between make the path: drag:10%,10%>30%,20%>60%,60%)"
+DRAG_MAX_POINTS = 120
+DRAG_MAX_S = 2.5                      # a drag never takes longer than this, however long the path is
+
+
+def parse_drag(arg, w, h):
+    """"10%,10%>30%,20%>60%,60%" -> [(x, y), ...] in pixels of a w x h screen. 2 to DRAG_MAX_POINTS points; raises ValueError."""
+    toks = [t for t in (arg or "").split(">")]
+    if len(toks) < 2 or len(toks) > DRAG_MAX_POINTS or not all(t.strip() for t in toks):
+        raise ValueError(DRAG_USAGE)
+    try:
+        return [resolve_mouse(t, w, h)[:2] for t in toks]
+    except ValueError:
+        raise ValueError(DRAG_USAGE)
+
+
+def drag_steps(points, spacing=7.0, max_steps=260):
+    """The pointer positions to visit while the button is held: along the polyline, about `spacing` pixels apart."""
+    out = [points[0]]
+    total = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:]))
+    step = max(spacing, total / max_steps) if total else spacing
+    for a, b in zip(points, points[1:]):
+        d = math.hypot(b[0] - a[0], b[1] - a[1])
+        n = max(1, int(d / step))
+        for i in range(1, n + 1):
+            out.append((round(a[0] + (b[0] - a[0]) * i / n), round(a[1] + (b[1] - a[1]) * i / n)))
+    return out
+
+
+def act_drag(arg):
+    """Press the left button at the first point, move along the path, release at the last point (drag and drop)."""
+    if not IS_WIN:
+        return Result(False, "drag and drop is only supported on Windows")
+    with _real_pixels():
+        gm = _user32.GetSystemMetrics
+        vx, vy, w, h = gm(76), gm(77), gm(78), gm(79)
+        try:
+            pts = parse_drag(arg, w, h)
+        except ValueError as e:
+            return Result(False, str(e))
+        steps = drag_steps(pts)
+        pause = min(0.012, DRAG_MAX_S / max(1, len(steps)))
+        put = lambda p: _user32.SetCursorPos(vx + p[0], vy + p[1])
+        if not put(steps[0]):
+            raise RuntimeError("Windows refused to move the cursor (is a secure prompt open?)")
+        time.sleep(0.08)
+        _user32.mouse_event(0x0001, 0, 0, 0, 0)               # let the target see the pointer arrive first
+        time.sleep(0.04)
+        _user32.mouse_event(0x0002, 0, 0, 0, 0)               # left button down
+        try:
+            time.sleep(0.12)                                  # hold still briefly so the target registers the press
+            for p in steps[1:]:
+                put(p)
+                _user32.mouse_event(0x0001, 0, 0, 0, 0)       # a zero-distance "move" so apps get a mouse-move message for every step
+                time.sleep(pause)
+            time.sleep(0.12)                                  # settle on the drop point before letting go
+        finally:
+            _user32.mouse_event(0x0004, 0, 0, 0, 0)           # left button up - ALWAYS, so the button can never stay stuck down
+    a, b = pts[0], pts[-1]
+    return Result(True, f"Dragged from {a[0]}, {a[1]} to {b[0]}, {b[1]} ({len(pts)} point{'s' if len(pts) != 1 else ''}, screen {w}x{h})")
+
+
 def _cursor_pos():
     """Current pointer position in the same coordinates as screenshots / mouse:X,Y (top-left of the desktop = 0,0)."""
     pt = wintypes.POINT()
@@ -1036,6 +1099,61 @@ def act_fs(arg):
 
 
 # ======================================================================================
+# Git from the phone: look at a shared folder's repository, then add + commit + push it with this PC's own git.
+#   git:status:<request id>:<folder>
+#   git:run:<request id>:<push|commit|pushonly>:<folder>|<commit message>
+# The folder must be inside a folder shared on the Files tab (like browsing and extracting). The answer goes back like a folder answer.
+# ======================================================================================
+class GitState:
+    enabled = True          # the "Git from the phone" checkbox
+
+
+GIT_USAGE = "usage: git:status:<request id>:<folder>  or  git:run:<request id>:<push|commit|pushonly>:<folder>|<message>"
+
+
+def act_git(arg):
+    op, _, rest = (arg or "").partition(":")
+    op = op.strip().lower()
+    if op == "status":
+        req, _, path = rest.partition(":")
+        mode, msg = "", ""
+    elif op == "run":
+        req, _, rest2 = rest.partition(":")
+        mode, _, tail = rest2.partition(":")
+        path, _, msg = tail.partition("|")
+    else:
+        return Result(False, GIT_USAGE)
+    req, mode, path = req.strip(), mode.strip().lower(), path.strip()
+    if not req.isalnum() or len(req) > 32 or not path or (op == "run" and mode not in ("push", "commit", "pushonly")):
+        return Result(False, GIT_USAGE)
+
+    def fail(text):
+        return Result(False, "Git: " + text, fs=(req, _fs_reply(req, ok=False, op="git" + op, err=text)))
+
+    if not GitState.enabled and not CallState.from_pc:
+        return fail("git from the phone is switched off on the PC (see the settings)")
+    if len(path) == 2 and path[1] == ":":
+        path += "\\"
+    if not os.path.isabs(path):
+        return fail("use a full folder path")
+    path = os.path.abspath(path)
+    if not os.path.isdir(path):
+        return fail("folder not found: " + path)
+    if not FsState.allows(path):
+        return fail("that folder is outside the folders shared from the PC (" + FsState.shared_text() + ")")
+    try:
+        if op == "status":
+            st = gitops.status(path)
+            return Result(True, f"Git status of {path}: {st['total']} changed file(s) on {st['branch'] or '?'}",
+                          fs=(req, _fs_reply(req, ok=True, op="gitstatus", path=path, **st)))
+        ok, steps = gitops.run(path, mode, msg)
+    except gitops.GitError as e:
+        return fail(str(e))
+    text = "; ".join(steps)
+    return Result(ok, f"Git {mode} in {path}: {text}", fs=(req, _fs_reply(req, ok=ok, op="gitrun", path=path, steps=steps, err="" if ok else steps[-1])))
+
+
+# ======================================================================================
 # Extract a .zip into one of the SAVED folders. Safety rules (the phone can ask, but cannot widen them):
 #  - the zip must be inside the folder shared on the Files tab, and the target must be one of the saved folders
 #  - files that already exist ARE overwritten (this is how a folder gets updated); each file is written to a temporary
@@ -1147,7 +1265,7 @@ OVERLAY_MIN_S, OVERLAY_MAX_S, OVERLAY_DEFAULT_S = 5, 3600, 15
 HEARTBEAT_S = 5                       # the PC reports its status this often; the phone calls it "online" while the last report is < 20 s old
 OVERLAY_SETTLE_S = 0.3                # after the overlay is cleared for a phone command, wait this long so the real screen is on show (screenshots!)
 # Phone commands that mean "I am about to look at / use the screen": they clear the overlay first.
-SCREEN_COMMANDS = {"screenshot", "mouse", "click", "select", "copy", "paste", "enter", "keys", "stream"}
+SCREEN_COMMANDS = {"screenshot", "mouse", "drag", "click", "select", "copy", "paste", "enter", "keys", "stream"}
 OVERLAY_USAGE = f"usage: overlay:on, overlay:off, overlay:show, overlay:hide or overlay:delay:<{OVERLAY_MIN_S}-{OVERLAY_MAX_S} seconds>"
 AWAKE_USAGE = "usage: awake:on, awake:off, awake:screen:on or awake:screen:off"
 ZIP_USAGE = "usage: zip:download:<id> or zip:download:all"
@@ -1595,7 +1713,7 @@ def act_dest(arg):
 LOCK_USAGE = "usage: lock:on, lock:off or lock:idle:<10-3600 seconds>"
 LOCK_IDLE_MIN, LOCK_IDLE_MAX, LOCK_IDLE_DEFAULT = 10, 3600, 120
 UNLOCK_DEFAULT = "ctrl+alt+shift+u"
-CONTROL_COMMANDS = {"mouse", "click", "select", "copy", "paste", "enter", "keys"}      # "the phone is operating this PC"
+CONTROL_COMMANDS = {"mouse", "drag", "click", "select", "copy", "paste", "enter", "keys"}      # "the phone is operating this PC"
 _NORM_VK = {0xA0: 0x10, 0xA1: 0x10, 0xA2: 0x11, 0xA3: 0x11, 0xA4: 0x12, 0xA5: 0x12, 0x5C: 0x5B}
 _VK_NAMES = {v: n for n, v in _VK.items()}
 _MOUSE_NAMES = {0x201: "left mouse button", 0x204: "right mouse button", 0x207: "middle mouse button", 0x20B: "side mouse button",
@@ -1888,8 +2006,8 @@ ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mous
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
            "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
            "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
-           "quick": act_quick, "quickbar": act_quickbar}
-EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name")       # argument kept EXACTLY as sent (text, paths, a name)
+           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git}
+EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git")       # argument kept EXACTLY as sent (text, paths, a name)
 
 
 def parse_command(text):
@@ -2212,6 +2330,7 @@ class App(tk.Tk):
         if self.cfg.get("url") and self.cfg.get("key") and not self.cfg.get("room"):
             self.cfg["room"] = new_room()
         self.share_clip = bool(self.cfg.get("share_clip", True))   # send copied text to the phone
+        GitState.enabled = bool(self.cfg.get("allow_git", True))
         FsState.enabled = bool(self.cfg.get("allow_fs", True))     # folder browsing from the phone
         roots = [r for r in self.cfg.get("fs_roots", []) if isinstance(r, str) and r]
         old_root = str(self.cfg.get("fs_root", "") or "")           # v0.14 kept just one
@@ -2616,6 +2735,9 @@ class App(tk.Tk):
         self.fs_var = tk.BooleanVar(value=FsState.enabled)
         self.option_row(c, self.fs_var, self.save_fs_setting, "Browse the shared folders",
                         "Folder and file NAMES only, never file contents.")
+        self.git_var = tk.BooleanVar(value=GitState.enabled)
+        self.option_row(c, self.git_var, self.save_git_setting, "Git commit and push",
+                        "Only in the shared folders. Uses this PC's own git and its saved login; never force-pushes.")
         self.extract_var = tk.BooleanVar(value=ExtractState.enabled)
         self.option_row(c, self.extract_var, self.save_extract_setting, "Extract zip files",
                         "Only into the saved folders; existing files are overwritten.")
@@ -3289,6 +3411,13 @@ class App(tk.Tk):
             save_cfg(self.cfg)
         self.log(f"[{datetime.now():%H:%M:%S}] Folder browsing from the phone: {'ON' if FsState.enabled else 'OFF'}\n", "dim")
 
+    def save_git_setting(self):
+        GitState.enabled = bool(self.git_var.get())
+        self.cfg["allow_git"] = GitState.enabled
+        if self.cfg.get("url"):
+            save_cfg(self.cfg)
+        self.log(f"[{datetime.now():%H:%M:%S}] Git from the phone: {'ON' if GitState.enabled else 'OFF'}\n", "dim")
+
     def save_extract_setting(self):
         ExtractState.enabled = bool(self.extract_var.get())
         self.cfg["allow_extract"] = ExtractState.enabled
@@ -3871,7 +4000,7 @@ class App(tk.Tk):
         if not cmd:
             return
         name, arg = cmd
-        labels = {"mouse": "moving", "click": "click" if not arg else f"{arg} click", "select": "select all", "copy": "copy",
+        labels = {"mouse": "moving", "drag": "drag and drop", "click": "click" if not arg else f"{arg} click", "select": "select all", "copy": "copy",
                   "paste": "paste", "enter": "Enter"}
         if name == "keys":
             try:

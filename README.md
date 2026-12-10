@@ -168,6 +168,18 @@ Only `.zip` files are supported (password-protected zips are refused). Files are
 
 **Protocol (for reference):** the PC button sends the tree under the fixed request id `push` (`put_fs`); the phone checks `fetch_fs('push')` while the Files tab is open and ignores one it already has (by its `stamp`). Phone refreshes use `fs:tree|list:<id>:<levels>:<hidden>:<folder>` as an ordinary message, answered under that id. Only the newest 20 answers per pairing are kept on the server.
 
+## v0.17: drag and drop, git from the phone
+**Drag and drop** (portrait and landscape). Put the pointer where the thing is, then tap **Drag** (landscape: the ✥ icon): a blue dot stays there and the pointer turns blue. Move the pointer to where it should go (finger or joystick: the chip under the screenshot switches between them, in landscape too via press-and-hold) and tap **Drop**. The pointer turns normal again and the path is drawn in blue, but **nothing is sent yet**: you can still shift the drop spot by moving the pointer, then tap **Send drag**. **Cancel** (or Press-and-hold → *Cancel the drag*) stops at any point.
+- Path: *straight line* (default) or *follows my pointer* (the route you moved the pointer along is replayed). Change it with the chip under the screenshot or by pressing and holding the Drag button; it is remembered.
+- PC command: `drag:X,Y>X,Y[>X,Y…]` (percent or pixels). The PC presses the left button at the first point, moves along the path in small steps and releases at the last one. The button is always released, even if something goes wrong halfway. Counts as "phone is operating the PC" (input lock, overlay) like the mouse.
+- Some apps need a moment to accept a drag (they ignore a press that moves immediately). The PC holds still for ~0.1 s before moving and before letting go.
+
+**Git add / commit / push from the phone.** Files tab → press and hold a **folder** → *Git: add, commit & push…*. The PC (using its own `git` and the login it has already saved, the same way VS Code does; no terminal window needed) is asked what changed; the phone shows the branch, remote, changed files and a commit message box; then **Commit & push**, **Commit only** or **Push** (when only unpushed commits exist).
+- Needs Git installed on the PC and the repository logged in once (push from VS Code or a terminal one time so Windows saves the login). Prompts are switched off, so a missing login produces a clear message instead of hanging.
+- Safety: only folders inside the folders shared on the Files tab; only that folder's files are staged (`git add -A -- .`); never force-pushes, never pulls or rewrites history; secrets-looking files (`.env`, keys, `id_rsa`…) are flagged in red before you commit. A rejected push (the remote has newer commits) is explained; resolve it on the PC. On/off switch: PC Settings → "Git commit and push".
+- Commands: `git:status:<id>:<folder>` and `git:run:<id>:<push|commit|pushonly>:<folder>|<message>`. Answers come back through the same channel as folder browsing (needs `supabase/upgrade_fs.sql`, already part of `setup.sql`).
+- Tests: `tests/test_git.py` runs against real repositories with a local "remote".
+
 ## v0.16: fresh start (new identity), Quick bar, lid closed
 **New identity, no leftovers.** This version is a different app as far as Windows and Android are concerned, so it can sit next to the old one and they never mix:
 PC settings folder `%APPDATA%\\PCRemote2` (the old `PCRemote` folder is simply not read), start-with-Windows entry and single-instance lock `PCRemote2`, exe `PCRemote2.exe`,

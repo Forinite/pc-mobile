@@ -332,12 +332,14 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     }
 
     /** Press and hold a folder: copy its path / a cd command, run the cd on the PC, or save it as an extract folder. */
+    private val git by lazy { GitUi(activity, host) }
+
     private fun folderMenu(path: String) {
         val cmdCd = "cd /d \"$path\""
         val psCd = "cd \"$path\""
         val items = arrayOf("Copy path", "Copy  $cmdCd   (Command Prompt)", "Copy  $psCd   (PowerShell)",
             "Run the cd on the PC now (pastes it + Enter into the focused window)", "Add as a saved extract folder",
-            "Add to the Quick bar")
+            "Add to the Quick bar", "Git: add, commit & push…")
         AlertDialog.Builder(activity).setTitle(path).setItems(items) { _, which ->
             when (which) {
                 0 -> copyText(path, "the path")
@@ -349,6 +351,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
                 }
                 4 -> askDest("add", path)
                 5 -> host.addQuickFolder(path)
+                6 -> git.open(path)
             }
         }.setNegativeButton("Cancel", null).show()
     }

@@ -88,6 +88,14 @@ class MainActivity : Activity() {
     private lateinit var pointerInfo: TextView
     private lateinit var moveBtn: Button
     private lateinit var moveBtnL: Button                // the same "move" button inside landscape mode
+    private lateinit var dragBtn: Button                 // Drag -> Drop -> Send drag
+    private lateinit var dragBtnL: Button                // the same, as an icon in landscape mode
+    private lateinit var dragBar: LinearLayout           // hint + options, only while a drag is in progress (portrait)
+    private lateinit var dragHint: TextView
+    private lateinit var dragPathChip: Button
+    private lateinit var dragControlChip: Button
+    private var dragFollow = false                       // path style, remembered (prefs "drag_follow")
+    private var dragJoystick = false                     // joystick instead of finger while dragging (landscape starts with the joystick)
     private lateinit var dotBtnL: Button                 // landscape: big ring pointer <-> small dot pointer
     private var dotPref = false                          // remembered while the app runs; only applied in landscape
 
@@ -332,10 +340,31 @@ class MainActivity : Activity() {
         moveBtn = UiButton(this, UiKind.PRIMARY, radiusDp = 14).apply {
             text = "Move PC mouse here"; isEnabled = false; setOnClickListener { moveMouse() }
         }
-        rowA.addView(moveBtn, LinearLayout.LayoutParams(0, dp(48), 2.4f))
+        rowA.addView(moveBtn, LinearLayout.LayoutParams(0, dp(48), 2.1f))
         rowA.addView(UiButton(this, UiKind.TONAL, radiusDp = 14).apply { text = "Click"; setOnClickListener { clickMouse("left") } },
             LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(8), 0, 0, 0) })
+        dragBtn = UiButton(this, UiKind.TONAL, radiusDp = 14).apply {
+            text = "Drag"; contentDescription = "Drag and drop: tap to pick up at the pointer, tap again to set the drop spot. Press and hold for options."
+            setOnClickListener { dragButton() }
+            setOnLongClickListener { dragOptions(); true }
+        }
+        rowA.addView(dragBtn, LinearLayout.LayoutParams(0, dp(48), 1.15f).apply { setMargins(dp(8), 0, 0, 0) })
         root.addView(rowA, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
+
+        // while a drag is in progress: what it is doing + the choices (hidden otherwise)
+        dragBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        dragHint = TextView(this).apply { textSize = 13f; setTextColor(Ui.text); setPadding(dp(4), dp(8), dp(4), dp(2)) }
+        dragBar.addView(dragHint)
+        val dragChips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun dchip(onClick: () -> Unit) = UiButton(this, UiKind.CHIP, compact = true, radiusDp = 18).apply {
+            textSize = 13f; setOnClickListener { onClick() }
+        }.also { dragChips.addView(it, LinearLayout.LayoutParams(wrap, dp(36)).apply { setMargins(0, 0, dp(8), 0) }) }
+        dragPathChip = dchip { setDragFollow(!dragFollow) }
+        dragControlChip = dchip { setDragJoystick(!dragJoystick) }
+        dchip { cancelDrag() }.text = "✕ Cancel"
+        dragBar.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(dragChips) },
+            LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(4) })
+        root.addView(dragBar, LinearLayout.LayoutParams(match, wrap))
 
         // ---- everything else as a row of chips you can swipe sideways ----
         val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -434,6 +463,9 @@ class MainActivity : Activity() {
         column.addView(moveBtnL, iconSize())
         column.addView(iconButton("👆", "Click") { clickMouse("left") }, iconSize())
         column.addView(iconButton("R", "Right-click") { clickMouse("right") }, iconSize())
+        dragBtnL = iconButton("✥", "Drag and drop: tap to pick up at the pointer, again to set the drop spot, again to send. Press and hold for options.", 18f) { dragButton() }
+            .apply { setOnLongClickListener { dragOptions(); true } }
+        column.addView(dragBtnL, iconSize())
         dotBtnL = iconButton("○", "Switch the pointer between the big ring and a small dot") { toggleDot() }
         column.addView(dotBtnL, iconSize())
         // the screenshot view is placed in shotHolder when landscape starts; the tiny text chip floats over its top-left corner
@@ -546,6 +578,9 @@ class MainActivity : Activity() {
         container.addView(editorOverlay, FrameLayout.LayoutParams(match, match))
         setContentView(container)
 
+        dragFollow = prefs.getBoolean("drag_follow", false)
+        shotView.dragFollow = dragFollow
+        updateDragUi()
         prefs.getString("pairing", "")?.let { applyPairing(it) }
         livePreset = prefs.getString("live_preset", "med") ?: "med"
         refreshModeUi()
@@ -969,6 +1004,8 @@ class MainActivity : Activity() {
         prefs.edit().remove("shot_id").remove("shot_w").remove("shot_h").remove("shot_ms").remove("shot_room").apply()
         shotView.setShot(null)
         shotView.clearPointer()
+        applyDragInput()
+        updateDragUi()
         moveBtn.isEnabled = false
         moveBtnL.isEnabled = false
         shotInfo.text = "No screenshot yet"
@@ -987,7 +1024,8 @@ class MainActivity : Activity() {
         landscapeMode = true
         (shotView.parent as? ViewGroup)?.removeView(shotView)
         shotHolder.addView(shotView, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))   // index 0: the text chip stays on top
-        shotView.joystickEnabled = true                  // touches now drive the floating joystick
+        dragJoystick = true                              // landscape starts with the joystick, also while dragging
+        applyDragInput()                                 // touches now drive the floating joystick
         shotView.compactPointer = dotPref
         appRoot.visibility = View.GONE
         landscapeRoot.visibility = View.VISIBLE
@@ -998,7 +1036,8 @@ class MainActivity : Activity() {
     private fun exitLandscape() {
         if (!landscapeMode) return
         landscapeMode = false
-        shotView.joystickEnabled = false                 // portrait goes back to tap-to-place
+        dragJoystick = false
+        applyDragInput()                                 // portrait goes back to tap-to-place
         shotView.compactPointer = false
         shotHolder.removeView(shotView)
         screenCard.addView(shotView, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -1007,6 +1046,87 @@ class MainActivity : Activity() {
         appRoot.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         showSystemBars()
+    }
+
+    // ---------------- drag and drop ----------------
+    // Drag (pick up at the pointer: blue dot stays, pointer turns blue) -> Drop (drop spot chosen, can still be shifted,
+    // nothing sent yet) -> Send drag. "Cancel" or the options menu (press and hold the button) leave at any time.
+
+    /** Joystick or finger: normally only landscape uses the joystick; while dragging it is the person's choice. */
+    private fun applyDragInput() {
+        shotView.joystickEnabled = if (shotView.dragState != 0) dragJoystick else landscapeMode
+    }
+
+    private fun dragButton() {
+        when (shotView.dragState) {
+            0 -> {
+                if (!shotView.startDrag()) { toast("Place the pointer on the screenshot first - that is where the drag starts."); return }
+                shotView.dragFollow = dragFollow
+                applyDragInput()
+                if (landscapeMode) toastShort("Dragging: move to the drop spot, tap again")
+            }
+            1 -> { shotView.dropDrag(); if (landscapeMode) toastShort("Drop spot set - adjust it or tap again to send") }
+            else -> { sendDrag(); return }
+        }
+        updateDragUi()
+    }
+
+    private fun sendDrag() {
+        val pts = shotView.dragPoints()
+        if (pts.size < 2) return
+        val text = "drag:" + pts.joinToString(">") { String.format(Locale.US, "%.2f%%,%.2f%%", it.first * 100f, it.second * 100f) }
+        send(text, false, label = "drag and drop") { toastShort("Drag sent") }
+        shotView.cancelDrag()                           // done: the pointer stays where the drop was
+        applyDragInput()
+        updateDragUi()
+    }
+
+    private fun cancelDrag() {
+        shotView.cancelDrag()
+        applyDragInput()
+        updateDragUi()
+        if (landscapeMode) toastShort("Drag cancelled")
+    }
+
+    private fun setDragFollow(on: Boolean) {
+        dragFollow = on
+        prefs.edit().putBoolean("drag_follow", on).apply()
+        shotView.dragFollow = on
+        updateDragUi()
+    }
+
+    private fun setDragJoystick(on: Boolean) {
+        dragJoystick = on
+        applyDragInput()
+        updateDragUi()
+    }
+
+    private fun updateDragUi() {
+        val st = shotView.dragState
+        val label = when (st) { 0 -> "Drag"; 1 -> "Drop"; else -> "Send drag" }
+        dragBtn.text = label
+        dragBtnL.text = when (st) { 0 -> "✥"; 1 -> "⤓"; else -> "➤" }
+        dragBtnL.contentDescription = when (st) { 0 -> "Drag: pick up at the pointer"; 1 -> "Drop: set the drop spot"; else -> "Send the drag to the PC" }
+        dragBar.visibility = if (st == 0) View.GONE else View.VISIBLE
+        dragHint.text = if (st == 1) "Dragging - move the pointer to where it should be dropped, then tap Drop. Nothing is sent yet."
+            else "Drop spot set. Move the pointer to shift it, then tap Send drag."
+        dragPathChip.text = if (dragFollow) "Path: follows my pointer" else "Path: straight line"
+        dragControlChip.text = if (dragJoystick) "Moving with: joystick" else "Moving with: finger"
+    }
+
+    private fun dragOptions() {
+        val st = shotView.dragState
+        val items = ArrayList<String>()
+        items.add(if (dragFollow) "Path: follows my pointer  (tap for a straight line)" else "Path: straight line  (tap to follow my pointer)")
+        if (st != 0) items.add(if (dragJoystick) "Moving with the joystick  (tap for finger)" else "Moving with a finger  (tap for the joystick)")
+        if (st != 0) items.add("Cancel the drag")
+        AlertDialog.Builder(this).setTitle("Drag and drop").setItems(items.toTypedArray()) { _, which ->
+            when (which) {
+                0 -> setDragFollow(!dragFollow)
+                1 -> if (st != 0) setDragJoystick(!dragJoystick)
+                2 -> cancelDrag()
+            }
+        }.setNegativeButton("Close", null).show()
     }
 
     private fun toggleDot() {
@@ -1292,6 +1412,84 @@ class MainActivity : Activity() {
         var joystickEnabled = false
             set(value) { field = value; if (!value) hideJoystickNow() }
 
+        // ---- drag and drop: 0 = off, 1 = pressed down and moving (blue pointer), 2 = drop spot chosen (can still be shifted) ----
+        var dragState = 0
+            private set
+        var dragFollow = false                         // true: the path follows how the pointer was moved; false: straight line
+            set(value) { field = value; invalidate() }
+        private var dragStartX = 0f
+        private var dragStartY = 0f
+        private val dragTrail = ArrayList<Float>()      // x0,y0,x1,y1,... fractions recorded while moving (state 1)
+        private val trailLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f * density; color = DRAG_BLUE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+        private val trailShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 6f * density; color = Color.argb(120, 0, 0, 0); strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+        private val blueFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = DRAG_BLUE }
+        private val blueRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2.5f * density; color = DRAG_BLUE }
+        private val whiteRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2f * density; color = Color.WHITE }
+        private val path = android.graphics.Path()
+
+        /** Press down at the pointer's current spot. Returns false when there is no pointer yet. */
+        fun startDrag(): Boolean {
+            if (pointerX < 0f || pointerY < 0f) return false
+            dragStartX = pointerX; dragStartY = pointerY
+            dragTrail.clear(); dragTrail.add(pointerX); dragTrail.add(pointerY)
+            dragState = 1
+            invalidate()
+            return true
+        }
+
+        /** Fix the drop spot where the pointer is now. It can still be shifted afterwards (the pointer keeps moving it). */
+        fun dropDrag() { if (dragState == 1) { dragState = 2; invalidate() } }
+
+        fun cancelDrag() { dragState = 0; dragTrail.clear(); invalidate() }
+
+        /** The path to send, as fractions: start, (the recorded route when it follows the pointer), end. */
+        fun dragPoints(): List<Pair<Float, Float>> {
+            val out = ArrayList<Pair<Float, Float>>()
+            out.add(dragStartX to dragStartY)
+            if (dragFollow) {
+                var lx = dragStartX; var ly = dragStartY
+                var i = 2
+                while (i < dragTrail.size) {
+                    val x = dragTrail[i]; val y = dragTrail[i + 1]
+                    if (hypot(x - lx, y - ly) >= MIN_TRAIL_GAP) { out.add(x to y); lx = x; ly = y }
+                    i += 2
+                }
+                while (out.size > MAX_SENT_POINTS - 1) {          // too many: keep every other point
+                    val keep = out.filterIndexed { n, _ -> n % 2 == 0 }
+                    out.clear(); out.addAll(keep)
+                }
+            }
+            out.add(pointerX to pointerY)
+            return out
+        }
+
+        private fun recordTrail() {
+            if (dragState != 1) return
+            val n = dragTrail.size
+            if (hypot(pointerX - dragTrail[n - 2], pointerY - dragTrail[n - 1]) < 0.002f) return
+            if (n < 2 * MAX_TRAIL) { dragTrail.add(pointerX); dragTrail.add(pointerY) }
+        }
+
+        private fun drawDrag(canvas: Canvas) {
+            if (dragState == 0) return
+            val sx = rect.left + dragStartX * rect.width()
+            val sy = rect.top + dragStartY * rect.height()
+            val ex = rect.left + pointerX * rect.width()
+            val ey = rect.top + pointerY * rect.height()
+            path.reset()
+            path.moveTo(sx, sy)
+            if (dragFollow) {
+                var i = 2
+                while (i < dragTrail.size) { path.lineTo(rect.left + dragTrail[i] * rect.width(), rect.top + dragTrail[i + 1] * rect.height()); i += 2 }
+            }
+            path.lineTo(ex, ey)
+            canvas.drawPath(path, trailShadow)
+            canvas.drawPath(path, trailLine)
+            canvas.drawCircle(sx, sy, 8f * density, whiteRing)           // the blue dot left where the drag was picked up
+            canvas.drawCircle(sx, sy, 6f * density, blueFill)
+            if (dragState == 2) canvas.drawCircle(ex, ey, 14f * density, blueRing)   // the chosen drop spot
+        }
+
         /** true = small dot (to aim at tiny icons); false = the big ring + crosshair. */
         var compactPointer = false
             set(value) { field = value; invalidate() }
@@ -1318,6 +1516,7 @@ class MainActivity : Activity() {
         private val ringDark = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 5f * density; color = Color.BLACK }
         private val ringRed = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2.5f * density; color = Color.RED }
         private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.RED }
+        private val ringBlue = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2.5f * density; color = DRAG_BLUE }
         private val dotRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
         private val dotOuter = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
         private val stickFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.WHITE }
@@ -1333,7 +1532,7 @@ class MainActivity : Activity() {
             invalidate()
         }
 
-        fun clearPointer() { pointerX = -1f; pointerY = -1f; invalidate() }
+        fun clearPointer() { pointerX = -1f; pointerY = -1f; dragState = 0; dragTrail.clear(); invalidate() }
 
         private fun updateRect() {
             val aw = width.toFloat()
@@ -1358,7 +1557,10 @@ class MainActivity : Activity() {
             }
             canvas.drawRect(rect, frame)
             drawJoystick(canvas)                               // under the pointer, so the pointer is never hidden by it
+            if (b != null && pointerX >= 0f && pointerY >= 0f) drawDrag(canvas)
             if (b != null && pointerX >= 0f && pointerY >= 0f) {
+                val ringRed = if (dragState == 1) ringBlue else ringRed          // the pointer turns blue while something is being dragged
+                val dot = if (dragState == 1) blueFill else dot
                 val cx = rect.left + pointerX * rect.width()
                 val cy = rect.top + pointerY * rect.height()
                 if (compactPointer) {
@@ -1402,6 +1604,7 @@ class MainActivity : Activity() {
             if (rect.width() <= 0f || rect.height() <= 0f) return
             pointerX = ((x - rect.left) / rect.width()).coerceIn(0f, 1f)
             pointerY = ((y - rect.top) / rect.height()).coerceIn(0f, 1f)
+            recordTrail()
             invalidate()
             onPointerChanged?.invoke(pointerX, pointerY)
         }
@@ -1498,6 +1701,7 @@ class MainActivity : Activity() {
             val pixels = strength * MAX_SPEED_DP_PER_S * density * dt
             pointerX = (pointerX + dirX * pixels / rect.width()).coerceIn(0f, 1f)
             pointerY = (pointerY + dirY * pixels / rect.height()).coerceIn(0f, 1f)
+            recordTrail()
         }
 
         private fun joystickAlpha(): Float {
@@ -1548,6 +1752,12 @@ class MainActivity : Activity() {
             const val DOT_CORE_DP = 2f
             const val DOT_RING_DP = 3f
             const val DOT_OUTER_DP = 3.9f
+
+            // ---- drag and drop ----
+            val DRAG_BLUE = Color.rgb(37, 99, 235)
+            const val MIN_TRAIL_GAP = 0.006f        // recorded route points closer than this (fraction of the screen) are dropped when sending
+            const val MAX_TRAIL = 1500              // recorded while moving
+            const val MAX_SENT_POINTS = 90          // the PC accepts at most 120
         }
     }
 }
