@@ -100,6 +100,11 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     private var selFile = ""                                              // full PC path of the file tapped (for Extract)
     private var dests = listOf<Pair<String, String>>()                    // folders saved on the PC: (name, path)
     private var destPick = prefs.getString("fs_dest_pick", "") ?: ""
+    private var peekKey = ""                                             // "saved folder|zip" we last asked the PC about
+    private var peekReq = ""
+    private var peekRepos = listOf<String>()                             // git folders that this zip would update there
+    private val pushAfter = HashMap<String, String>()                    // extract request id -> suggested commit message
+    private lateinit var pushBtn: UiButton                               // "Extract & push", only when the zip lands in a git folder
     private val colScrolls = LinkedHashMap<String, ScrollView>()          // folder path -> its list, to keep scroll positions
     private val scrollMemo = HashMap<String, Int>()
     private lateinit var statusView: TextView
@@ -161,10 +166,12 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         getBtn = UiButton(activity, UiKind.OUTLINE, radiusDp = 14).apply {
             text = "⬇ Get on phone"; contentDescription = "Have the PC send this file to the phone"; setOnClickListener { askFetch(selFile) }
         }
-        extractBtn = UiButton(activity, UiKind.PRIMARY, radiusDp = 14).apply { text = "Extract"; setOnClickListener { confirmExtract() } }
+        extractBtn = UiButton(activity, UiKind.PRIMARY, radiusDp = 14).apply { text = "Extract"; setOnClickListener { confirmExtract(push = false) } }
         extractRow.addView(getBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
         extractRow.addView(extractBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(8), 0, 0, 0) })
         extractBar.addView(extractRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
+        pushBtn = UiButton(activity, UiKind.PRIMARY, radiusDp = 14).apply { text = "Extract & push"; visibility = View.GONE; setOnClickListener { confirmExtract(push = true) } }
+        extractBar.addView(pushBtn, LinearLayout.LayoutParams(match, dp(48)).apply { topMargin = dp(8) })
         transferLine = TextView(activity).apply {
             textSize = 12f; setTextColor(Ui.muted); maxLines = 2; ellipsize = TextUtils.TruncateAt.END; visibility = View.GONE
             setPadding(dp(2), dp(8), 0, 0)
@@ -242,6 +249,7 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         roots.clear(); openByRoot.clear(); rootPath = ""; openNames = mutableListOf()
         prefs.edit().remove("fs_last").remove("fs_open").remove("fs_push_stamp").remove("fs_dests").remove("fs_dests_stamp").remove("fs_dest_pick").apply()
         dests = listOf(); selFile = ""; destPick = ""
+        peekKey = ""; peekReq = ""; peekRepos = listOf(); pushAfter.clear()
         transferLine.visibility = View.GONE
         writer.execute { File(activity.filesDir, FILE).delete() }
         say("")
@@ -490,7 +498,9 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         if (dead.isEmpty()) return
         val wasExtract = dead.any { pending[it]?.op == "extract" }
         if (dead.any { pending[it]?.op == "fetch" }) showTransfer("✖ No answer from the PC - is the PC app running and online?")
-        dead.forEach { pending.remove(it) }
+        val onlyPeek = dead.all { pending[it]?.op == "peek" }      // an older PC app never answers it: stay quiet
+        dead.forEach { pending.remove(it); pushAfter.remove(it) }
+        if (onlyPeek) return
         say(if (wasExtract) "No answer about the extraction - check the PC's log (it may still be working)."
             else "No answer from the PC after ${TIMEOUT_MS / 1000} s - is the PC app running and online?")
         rebuild()
@@ -514,7 +524,12 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         } else {
             p = pending.remove(reqId) ?: return
         }
+        if (p.op == "peek") {                                       // which git folders would the selected zip update?
+            if (reqId == peekReq) { peekRepos = parseRepos(o); refreshExtractBar() }
+            return
+        }
         if (!o.optBoolean("ok", false)) {
+            pushAfter.remove(reqId)
             val why = "PC: " + o.optString("err", "request failed")
             say(why)
             if (p.op == "extract" || p.op == "dest") toast(why)
@@ -526,6 +541,8 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             val done = o.optString("text", "Extracted.")
             say(done)
             toast(done)
+            peekKey = ""; refreshExtractBar()                       // the zip may have brought a repository with it
+            pushAfter.remove(reqId)?.let { reviewAndPush(parseRepos(o), it) }
             return
         }
         if (p.op == "dest") {                                       // a saved folder was added / removed (its new list follows)
@@ -910,6 +927,8 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         extractRow.visibility = if (selFile.isEmpty()) View.GONE else View.VISIBLE
         getBtn.visibility = if (selFile.isEmpty()) View.GONE else View.VISIBLE
         extractBtn.visibility = if (isZip) View.VISIBLE else View.GONE
+        pushBtn.visibility = View.GONE
+        if (!isZip) peekKey = ""
         if (dests.isEmpty()) {
             destChip.text = "Extract folders: none yet  ▾"
             extractBtn.isEnabled = false
@@ -919,24 +938,61 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         val d = dests.firstOrNull { it.second == destPick } ?: dests[0]
         destPick = d.second
         destChip.text = "Into: " + destName(d) + "  ▾"
+        if (!isZip) return
+        val key = d.second + "|" + selFile
+        if (key != peekKey) askPeek(d.second, selFile)
+        else if (peekRepos.isNotEmpty()) pushBtn.visibility = View.VISIBLE
     }
 
-    private fun confirmExtract() {
+    /** Sends: zippeek:<request id>|<saved folder>|<zip file>   Nothing is written; the PC answers with the git folders. */
+    private fun askPeek(dest: String, zip: String) {
+        if (host.roomId().isEmpty()) return
+        val req = UUID.randomUUID().toString().replace("-", "").take(10)
+        peekKey = "$dest|$zip"; peekReq = req; peekRepos = listOf()
+        pending[req] = Pending(req, "peek", rootPath, emptyList(), SystemClock.elapsedRealtime())
+        host.sendCommand("zippeek:$req|$dest|$zip", "check zip for git folders") { err ->
+            if (err != null && pending.remove(req) != null) peekKey = ""
+        }
+        ensurePolling()
+    }
+
+    private fun parseRepos(o: JSONObject): List<String> {
+        val a = o.optJSONArray("repos") ?: return listOf()
+        return (0 until a.length()).map { a.getString(it) }
+    }
+
+    /** After "Extract & push": show what changed in the updated git folder, with the commit message box. */
+    private fun reviewAndPush(repos: List<String>, commitMessage: String) {
+        when (repos.size) {
+            0 -> toast("Extracted, but no git folder was updated, so there is nothing to push.")
+            1 -> git.open(repos[0], commitMessage)
+            else -> AlertDialog.Builder(activity)
+                .setTitle("Which git folder to push?")
+                .setItems(repos.toTypedArray()) { _, i -> git.open(repos[i], commitMessage) }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+    }
+
+    private fun confirmExtract(push: Boolean) {
         val d = dests.firstOrNull { it.second == destPick } ?: dests.firstOrNull() ?: return
         val zip = selFile
+        val name = zipName()
+        val gitNote = if (!push) "" else "\n\nGit folder${if (peekRepos.size == 1) "" else "s"}:\n${peekRepos.joinToString("\n")}\nYou will see the changes before anything is pushed."
         AlertDialog.Builder(activity)
-            .setTitle("Extract on the PC?")
-            .setMessage("${zipName()}\n\ninto\n${d.second}\n\nFiles that already exist there will be overwritten.")
-            .setPositiveButton("Extract") { _, _ -> askExtract(d.second, zip) }
+            .setTitle(if (push) "Extract & push?" else "Extract on the PC?")
+            .setMessage("$name\n\ninto\n${d.second}\n\nFiles that already exist there will be overwritten.$gitNote")
+            .setPositiveButton("Extract") { _, _ -> askExtract(d.second, zip, if (push) name.dropLast(4) else null) }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
     /** Sends: extract:<request id>|<saved folder>|<zip file>   The PC answers when it has finished unzipping. */
-    private fun askExtract(dest: String, zip: String) {
+    private fun askExtract(dest: String, zip: String, commitMessage: String?) {
         if (host.roomId().isEmpty()) { toast("Pair with the PC first."); return }
         val req = UUID.randomUUID().toString().replace("-", "").take(10)
         val cmd = "extract:$req|$dest|$zip"
+        if (commitMessage != null) pushAfter[req] = commitMessage
         pending[req] = Pending(req, "extract", rootPath, emptyList(), SystemClock.elapsedRealtime())
         say("Asking the PC to extract… it answers when it is finished.")
         host.sendCommand(cmd, "extract " + zip.substringAfterLast('\\').substringAfterLast('/')) { err ->

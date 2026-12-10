@@ -1139,8 +1139,8 @@ def act_git(arg):
     path = os.path.abspath(path)
     if not os.path.isdir(path):
         return fail("folder not found: " + path)
-    if not FsState.allows(path):
-        return fail("that folder is outside the folders shared from the PC (" + FsState.shared_text() + ")")
+    if not FsState.allows(path) and not any(_fs_inside(path, d) for d in ExtractState.dirs):
+        return fail("that folder is outside the folders shared from the PC (" + FsState.shared_text() + ") and the saved extract folders")
     try:
         if op == "status":
             st = gitops.status(path)
@@ -1159,9 +1159,51 @@ def act_git(arg):
 #  - files that already exist ARE overwritten (this is how a folder gets updated); each file is written to a temporary
 #    ".part" file first and then swapped in, so a failure never leaves a half-written file behind
 #  - entries that would land outside the target folder are ignored
+#  - the ".git" folder of a repository that is already there is never overwritten
+#  - zippeek:<request id>|<saved folder>|<zip file>      which git folders would this zip update? (nothing is written)
 #  - extract:<request id>|<saved folder>|<zip file>      (request id "local" = the PC's own button, no answer sent to the phone)
 # ======================================================================================
 EXTRACT_USAGE = "usage: extract:<request id>|<saved folder>|<zip file>"
+
+
+def _zip_target(info, dest):
+    """Where one zip entry lands, or None when it would be outside dest (e.g. "../../x" or a drive letter)."""
+    name = info.filename.replace("\\", "/").lstrip("/")
+    target = os.path.abspath(os.path.join(dest, name))
+    return target if name and _fs_inside(target, dest) else None
+
+
+def _in_existing_git(target, dest):
+    """True when target is inside the ".git" of a repository that is already on disk."""
+    parts = os.path.relpath(target, dest).split(os.sep)
+    return any(p.lower() == ".git" and os.path.exists(os.path.join(dest, *parts[:i], ".git")) for i, p in enumerate(parts))
+
+
+def _zip_repos(infos, dest):
+    """The git folders that extracting these entries into dest would change. The paths inside the zip decide, so a repository
+    below dest (dest\\remote for a zip holding remote\\...) is found without being a saved folder itself."""
+    above, d = False, os.path.dirname(dest)
+    while d != os.path.dirname(d) and not above:
+        above, d = os.path.exists(os.path.join(d, ".git")), os.path.dirname(d)
+    found, seen = set(), {}
+    for info in infos:
+        target = _zip_target(info, dest)
+        if info.is_dir() or not target or ".git" in os.path.relpath(target, dest).lower().split(os.sep):
+            continue
+        folder = os.path.dirname(target)
+        if folder not in seen:
+            d, repo = folder, None
+            while _fs_inside(d, dest):
+                if os.path.exists(os.path.join(d, ".git")):
+                    repo = d                                           # the nearest one: a nested repository wins
+                    break
+                if os.path.dirname(d) == d:
+                    break
+                d = os.path.dirname(d)
+            seen[folder] = repo or (dest if above else None)           # dest inside a repository: only dest is committed
+        if seen[folder]:
+            found.add(seen[folder])
+    return sorted(found, key=str.lower)
 
 
 def _extract_zip(zpath, dest):
@@ -1176,11 +1218,14 @@ def _extract_zip(zpath, dest):
                 return False, f"not enough free disk space (the zip needs {fmt_size(total)})"
             done = replaced = failed = unsafe = 0
             first_error = ""
-            for info in infos:
+            targets = [(i, _zip_target(i, dest)) for i in infos]
+            kept = {t for _, t in targets if t and _in_existing_git(t, dest)}   # worked out before anything is written
+            for info, target in targets:
                 name = info.filename.replace("\\", "/").lstrip("/")
-                target = os.path.abspath(os.path.join(dest, name))
-                if not name or not _fs_inside(target, dest):
+                if not target:
                     unsafe += 1                                    # e.g. "../../x" or a drive letter: never written
+                    continue
+                if target in kept:
                     continue
                 if info.is_dir():
                     os.makedirs(target, exist_ok=True)
@@ -1210,6 +1255,7 @@ def _extract_zip(zpath, dest):
     except RuntimeError as e:
         return False, "password-protected zips are not supported" if "password" in str(e).lower() else f"zip error: {e}"
     note = (f", {replaced} of them replaced an existing file" if replaced else "") + (f", {unsafe} unsafe path(s) ignored" if unsafe else "")
+    note += ", the zip's .git was ignored (the repository keeps its own)" if kept else ""
     if failed:
         return False, f"Extracted {done} file(s) into {dest}{note}, but {failed} could not be written (first problem: {first_error})"
     return True, f"Extracted {done} file(s) ({fmt_size(total)}) into {dest}{note}"
@@ -1224,6 +1270,40 @@ def act_extract(arg):
 
     def fail(msg):
         return Result(False, "Extract failed: " + msg, fs=None if quiet else (req, _fs_reply(req, ok=False, op="extract", err=msg)))
+
+    err, dest, zpath = _extract_check(dest, zpath)
+    if err:
+        return fail(err)
+    if ExtractState.busy:
+        return fail("another extraction is still running")
+    ExtractState.busy = True
+
+    def work():
+        repos = []
+        try:
+            if GitState.enabled:
+                import zipfile
+                try:
+                    with zipfile.ZipFile(zpath) as zf:
+                        repos = _zip_repos(zf.infolist(), dest)
+                except (OSError, zipfile.BadZipFile):
+                    pass                                           # _extract_zip reports what is wrong with it
+            ok, text = _extract_zip(zpath, dest)
+        except Exception as e:
+            ok, text = False, f"error: {e}"
+        ExtractState.busy = False
+        cb = ExtractState.on_done
+        if cb:
+            cb(None if quiet else req, ok, text, repos if ok else [])
+
+    threading.Thread(target=work, daemon=True).start()
+    return Result(True, f"Extracting {os.path.basename(zpath)} into {dest} (running in the background)...")
+
+
+def _extract_check(dest, zpath):
+    """(error or "", dest, zip path). The safety rules shared by extract and zippeek."""
+    def fail(msg):
+        return msg, dest, zpath
 
     if not ExtractState.enabled and not CallState.from_pc:
         return fail("extracting from the phone is switched off on the PC (see the settings)")
@@ -1240,22 +1320,29 @@ def act_extract(arg):
     dest = os.path.abspath(dest)
     if not os.path.isdir(dest):
         return fail("the saved folder no longer exists: " + dest)
-    if ExtractState.busy:
-        return fail("another extraction is still running")
-    ExtractState.busy = True
+    return "", dest, zpath
 
-    def work():
-        try:
-            ok, text = _extract_zip(zpath, dest)
-        except Exception as e:
-            ok, text = False, f"error: {e}"
-        ExtractState.busy = False
-        cb = ExtractState.on_done
-        if cb:
-            cb(None if quiet else req, ok, text)
 
-    threading.Thread(target=work, daemon=True).start()
-    return Result(True, f"Extracting {os.path.basename(zpath)} into {dest} (running in the background)...")
+def act_zippeek(arg):
+    parts = [p.strip() for p in (arg or "").split("|", 2)]
+    if len(parts) != 3 or not parts[0].isalnum() or len(parts[0]) > 32:
+        return Result(False, "usage: zippeek:<request id>|<saved folder>|<zip file>")
+    req, dest, zpath = parts
+
+    def fail(msg):
+        return Result(False, "Zip check failed: " + msg, fs=(req, _fs_reply(req, ok=False, op="zippeek", err=msg)))
+
+    err, dest, zpath = _extract_check(dest, zpath)
+    if err:
+        return fail(err)
+    import zipfile
+    try:
+        with zipfile.ZipFile(zpath) as zf:
+            repos = _zip_repos(zf.infolist(), dest) if GitState.enabled else []
+    except (OSError, zipfile.BadZipFile):
+        return fail("this is not a readable zip file")
+    return Result(True, f"{os.path.basename(zpath)} into {dest}: updates {len(repos)} git folder(s)",
+                  fs=(req, _fs_reply(req, ok=True, op="zippeek", repos=repos)))
 
 
 # ======================================================================================
@@ -2006,8 +2093,8 @@ ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mous
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
            "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
            "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
-           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git}
-EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git")       # argument kept EXACTLY as sent (text, paths, a name)
+           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git, "zippeek": act_zippeek}
+EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "zippeek")       # argument kept EXACTLY as sent (text, paths, a name)
 
 
 def parse_command(text):
@@ -3585,10 +3672,10 @@ class App(tk.Tk):
             return
         self.run_action(f"extract:local|{ExtractState.dirs[pick[0]]}|{zpath}", "PC")
 
-    def extract_finished(self, req, ok, text):
+    def extract_finished(self, req, ok, text, repos=()):
         """Called from the extraction thread when a zip is done: tell the phone (if it asked), then log it."""
         if req and self.pairing_string():
-            body = _fs_reply(req, ok=True, op="extract", text=text) if ok else _fs_reply(req, ok=False, op="extract", err=text)
+            body = _fs_reply(req, ok=True, op="extract", text=text, repos=list(repos)) if ok else _fs_reply(req, ok=False, op="extract", err=text)
             try:
                 rpc(self.cfg["url"], self.cfg["key"], "put_fs", {"p_room": self.cfg["room"], "p_req": req, "p_body": body}, timeout=30)
             except Exception as e:

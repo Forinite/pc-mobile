@@ -178,7 +178,14 @@ Only `.zip` files are supported (password-protected zips are refused). Files are
 - Needs Git installed on the PC and the repository logged in once (push from VS Code or a terminal one time so Windows saves the login). Prompts are switched off, so a missing login produces a clear message instead of hanging.
 - Safety: only folders inside the folders shared on the Files tab; only that folder's files are staged (`git add -A -- .`); never force-pushes, never pulls or rewrites history; secrets-looking files (`.env`, keys, `id_rsa`…) are flagged in red before you commit. A rejected push (the remote has newer commits) is explained; resolve it on the PC. On/off switch: PC Settings → "Git commit and push".
 - Commands: `git:status:<id>:<folder>` and `git:run:<id>:<push|commit|pushonly>:<folder>|<message>`. Answers come back through the same channel as folder browsing (needs `supabase/upgrade_fs.sql`, already part of `setup.sql`).
-- Tests: `tests/test_git.py` runs against real repositories with a local "remote".
+
+**Extract & push (git folders).** A git folder is any folder with a `.git` in it. Select a zip and a saved folder on the phone's Files tab: if the zip's files would land in a git folder, an **Extract & push** button appears under **Extract**.
+- The paths inside the zip decide. A zip holding `remote\...`, extracted into the saved folder `mobile-projects`, updates `mobile-projects\remote`; `remote` does not need to be saved itself. An extra wrapper folder (`remote-v0.17\remote\...`) does not match, because that is not where the files would land.
+- After extracting, the same git review as above opens (changed files, secrets warning, commit message prefilled with the zip name). Nothing is pushed until you tap **Commit & push**.
+- Everything changed in that folder is committed, including earlier uncommitted edits, and files missing from the zip are not deleted.
+- An existing repository's `.git` is never overwritten by one inside the zip.
+- Git is allowed inside the shared folders and the saved extract folders. Command: `zippeek:<id>|<saved folder>|<zip file>`.
+- Tests: `python tests/test_zipgit.py`.
 
 ## v0.16: fresh start (new identity), Quick bar, lid closed
 **New identity, no leftovers.** This version is a different app as far as Windows and Android are concerned, so it can sit next to the old one and they never mix:
