@@ -31,6 +31,11 @@ import struct
 import quick
 import quickbar
 import gitops
+import rcclassic
+import rcclient
+import rchost
+import rcproto
+import rcview
 from array import array
 from dataclasses import dataclass
 from operator import itemgetter
@@ -47,13 +52,13 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.17"
+APP_VERSION = "0.18"
 # ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
 PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = ("drag and drop, git commit and push, quick bar (links, folders, terminals), keep running with the lid closed, screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
+FEATURES = ("control another PC from this PC (full-screen remote window), lock this PC now with a timer, drag and drop, git commit and push, quick bar (links, folders, terminals), keep running with the lid closed, screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
             "select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders "
             "(folders can be added from the phone), files sent to the phone, idle overlay wallpaper, keep-awake, local input lock, "
             "remote cursor, start with Windows, QR pairing with accounts, online/charging indicators, zip upload from phone, display info")
@@ -1139,8 +1144,8 @@ def act_git(arg):
     path = os.path.abspath(path)
     if not os.path.isdir(path):
         return fail("folder not found: " + path)
-    if not FsState.allows(path) and not any(_fs_inside(path, d) for d in ExtractState.dirs):
-        return fail("that folder is outside the folders shared from the PC (" + FsState.shared_text() + ") and the saved extract folders")
+    if not FsState.allows(path):
+        return fail("that folder is outside the folders shared from the PC (" + FsState.shared_text() + ")")
     try:
         if op == "status":
             st = gitops.status(path)
@@ -1159,51 +1164,9 @@ def act_git(arg):
 #  - files that already exist ARE overwritten (this is how a folder gets updated); each file is written to a temporary
 #    ".part" file first and then swapped in, so a failure never leaves a half-written file behind
 #  - entries that would land outside the target folder are ignored
-#  - the ".git" folder of a repository that is already there is never overwritten
-#  - zippeek:<request id>|<saved folder>|<zip file>      which git folders would this zip update? (nothing is written)
 #  - extract:<request id>|<saved folder>|<zip file>      (request id "local" = the PC's own button, no answer sent to the phone)
 # ======================================================================================
 EXTRACT_USAGE = "usage: extract:<request id>|<saved folder>|<zip file>"
-
-
-def _zip_target(info, dest):
-    """Where one zip entry lands, or None when it would be outside dest (e.g. "../../x" or a drive letter)."""
-    name = info.filename.replace("\\", "/").lstrip("/")
-    target = os.path.abspath(os.path.join(dest, name))
-    return target if name and _fs_inside(target, dest) else None
-
-
-def _in_existing_git(target, dest):
-    """True when target is inside the ".git" of a repository that is already on disk."""
-    parts = os.path.relpath(target, dest).split(os.sep)
-    return any(p.lower() == ".git" and os.path.exists(os.path.join(dest, *parts[:i], ".git")) for i, p in enumerate(parts))
-
-
-def _zip_repos(infos, dest):
-    """The git folders that extracting these entries into dest would change. The paths inside the zip decide, so a repository
-    below dest (dest\\remote for a zip holding remote\\...) is found without being a saved folder itself."""
-    above, d = False, os.path.dirname(dest)
-    while d != os.path.dirname(d) and not above:
-        above, d = os.path.exists(os.path.join(d, ".git")), os.path.dirname(d)
-    found, seen = set(), {}
-    for info in infos:
-        target = _zip_target(info, dest)
-        if info.is_dir() or not target or ".git" in os.path.relpath(target, dest).lower().split(os.sep):
-            continue
-        folder = os.path.dirname(target)
-        if folder not in seen:
-            d, repo = folder, None
-            while _fs_inside(d, dest):
-                if os.path.exists(os.path.join(d, ".git")):
-                    repo = d                                           # the nearest one: a nested repository wins
-                    break
-                if os.path.dirname(d) == d:
-                    break
-                d = os.path.dirname(d)
-            seen[folder] = repo or (dest if above else None)           # dest inside a repository: only dest is committed
-        if seen[folder]:
-            found.add(seen[folder])
-    return sorted(found, key=str.lower)
 
 
 def _extract_zip(zpath, dest):
@@ -1218,14 +1181,11 @@ def _extract_zip(zpath, dest):
                 return False, f"not enough free disk space (the zip needs {fmt_size(total)})"
             done = replaced = failed = unsafe = 0
             first_error = ""
-            targets = [(i, _zip_target(i, dest)) for i in infos]
-            kept = {t for _, t in targets if t and _in_existing_git(t, dest)}   # worked out before anything is written
-            for info, target in targets:
+            for info in infos:
                 name = info.filename.replace("\\", "/").lstrip("/")
-                if not target:
+                target = os.path.abspath(os.path.join(dest, name))
+                if not name or not _fs_inside(target, dest):
                     unsafe += 1                                    # e.g. "../../x" or a drive letter: never written
-                    continue
-                if target in kept:
                     continue
                 if info.is_dir():
                     os.makedirs(target, exist_ok=True)
@@ -1255,7 +1215,6 @@ def _extract_zip(zpath, dest):
     except RuntimeError as e:
         return False, "password-protected zips are not supported" if "password" in str(e).lower() else f"zip error: {e}"
     note = (f", {replaced} of them replaced an existing file" if replaced else "") + (f", {unsafe} unsafe path(s) ignored" if unsafe else "")
-    note += ", the zip's .git was ignored (the repository keeps its own)" if kept else ""
     if failed:
         return False, f"Extracted {done} file(s) into {dest}{note}, but {failed} could not be written (first problem: {first_error})"
     return True, f"Extracted {done} file(s) ({fmt_size(total)}) into {dest}{note}"
@@ -1270,40 +1229,6 @@ def act_extract(arg):
 
     def fail(msg):
         return Result(False, "Extract failed: " + msg, fs=None if quiet else (req, _fs_reply(req, ok=False, op="extract", err=msg)))
-
-    err, dest, zpath = _extract_check(dest, zpath)
-    if err:
-        return fail(err)
-    if ExtractState.busy:
-        return fail("another extraction is still running")
-    ExtractState.busy = True
-
-    def work():
-        repos = []
-        try:
-            if GitState.enabled:
-                import zipfile
-                try:
-                    with zipfile.ZipFile(zpath) as zf:
-                        repos = _zip_repos(zf.infolist(), dest)
-                except (OSError, zipfile.BadZipFile):
-                    pass                                           # _extract_zip reports what is wrong with it
-            ok, text = _extract_zip(zpath, dest)
-        except Exception as e:
-            ok, text = False, f"error: {e}"
-        ExtractState.busy = False
-        cb = ExtractState.on_done
-        if cb:
-            cb(None if quiet else req, ok, text, repos if ok else [])
-
-    threading.Thread(target=work, daemon=True).start()
-    return Result(True, f"Extracting {os.path.basename(zpath)} into {dest} (running in the background)...")
-
-
-def _extract_check(dest, zpath):
-    """(error or "", dest, zip path). The safety rules shared by extract and zippeek."""
-    def fail(msg):
-        return msg, dest, zpath
 
     if not ExtractState.enabled and not CallState.from_pc:
         return fail("extracting from the phone is switched off on the PC (see the settings)")
@@ -1320,29 +1245,22 @@ def _extract_check(dest, zpath):
     dest = os.path.abspath(dest)
     if not os.path.isdir(dest):
         return fail("the saved folder no longer exists: " + dest)
-    return "", dest, zpath
+    if ExtractState.busy:
+        return fail("another extraction is still running")
+    ExtractState.busy = True
 
+    def work():
+        try:
+            ok, text = _extract_zip(zpath, dest)
+        except Exception as e:
+            ok, text = False, f"error: {e}"
+        ExtractState.busy = False
+        cb = ExtractState.on_done
+        if cb:
+            cb(None if quiet else req, ok, text)
 
-def act_zippeek(arg):
-    parts = [p.strip() for p in (arg or "").split("|", 2)]
-    if len(parts) != 3 or not parts[0].isalnum() or len(parts[0]) > 32:
-        return Result(False, "usage: zippeek:<request id>|<saved folder>|<zip file>")
-    req, dest, zpath = parts
-
-    def fail(msg):
-        return Result(False, "Zip check failed: " + msg, fs=(req, _fs_reply(req, ok=False, op="zippeek", err=msg)))
-
-    err, dest, zpath = _extract_check(dest, zpath)
-    if err:
-        return fail(err)
-    import zipfile
-    try:
-        with zipfile.ZipFile(zpath) as zf:
-            repos = _zip_repos(zf.infolist(), dest) if GitState.enabled else []
-    except (OSError, zipfile.BadZipFile):
-        return fail("this is not a readable zip file")
-    return Result(True, f"{os.path.basename(zpath)} into {dest}: updates {len(repos)} git folder(s)",
-                  fs=(req, _fs_reply(req, ok=True, op="zippeek", repos=repos)))
+    threading.Thread(target=work, daemon=True).start()
+    return Result(True, f"Extracting {os.path.basename(zpath)} into {dest} (running in the background)...")
 
 
 # ======================================================================================
@@ -1797,8 +1715,9 @@ def act_dest(arg):
 #  - Pressing a blocked key shows a small banner saying the PC is being controlled remotely and which key was pressed.
 #   lock:on (arm and lock now)  lock:off (disarm and unlock)  lock:idle:<seconds> (unlock after that long without a phone command)
 # ======================================================================================
-LOCK_USAGE = "usage: lock:on, lock:off or lock:idle:<10-3600 seconds>"
-LOCK_IDLE_MIN, LOCK_IDLE_MAX, LOCK_IDLE_DEFAULT = 10, 3600, 120
+LOCK_USAGE = "usage: lock:on, lock:off, lock:idle:<10-14400 seconds>, lock:hold[:<1-240 minutes>] or lock:free"
+LOCK_IDLE_MIN, LOCK_IDLE_MAX, LOCK_IDLE_DEFAULT = 10, 14400, 120
+LOCK_HOLD_MAX_MIN = 240          # "lock now" can be set up to 4 hours ahead
 UNLOCK_DEFAULT = "ctrl+alt+shift+u"
 CONTROL_COMMANDS = {"mouse", "drag", "click", "select", "copy", "paste", "enter", "keys"}      # "the phone is operating this PC"
 _NORM_VK = {0xA0: 0x10, 0xA1: 0x10, 0xA2: 0x11, 0xA3: 0x11, 0xA4: 0x12, 0xA5: 0x12, 0x5C: 0x5B}
@@ -1997,7 +1916,39 @@ def act_lock(arg):
     if arg.startswith("idle:") and arg[5:].isdigit() and LOCK_IDLE_MIN <= int(arg[5:]) <= LOCK_IDLE_MAX:
         ControlState.post("lock", arg)
         return Result(True, f"The lock now ends {int(arg[5:])} s after the last phone command")
+    if arg == "hold" or (arg.startswith("hold:") and arg[5:].isdigit() and 1 <= int(arg[5:]) <= LOCK_HOLD_MAX_MIN):
+        ControlState.post("lock", arg)
+        return Result(True, "Local keyboard and mouse: LOCKED now" + (f" for {int(arg[5:])} min" if ":" in arg else " until unlocked"))
+    if arg == "free":
+        ControlState.post("lock", "free")
+        return Result(True, "Local keyboard and mouse: unlocked (the 'lock now' hold is released)")
     return Result(False, LOCK_USAGE)
+
+
+class WinInject:
+    """Input for the PC-to-PC remote: positions are fractions (0..1) of the whole desktop, keys are Windows virtual-key codes.
+    Everything is injected, so the input lock (which only blocks real keys and buttons) lets it through."""
+    BUTTONS = {"l": (0x0002, 0x0004), "r": (0x0008, 0x0010), "m": (0x0020, 0x0040)}
+
+    def move(self, fx, fy):
+        with _real_pixels():
+            gm = _user32.GetSystemMetrics
+            vx, vy, w, h = gm(76), gm(77), gm(78), gm(79)
+            _user32.SetCursorPos(vx + min(w - 1, int(fx * w)), vy + min(h - 1, int(fy * h)))
+
+    def button(self, b, down):
+        d, u = self.BUTTONS[b]
+        _user32.mouse_event(d if down else u, 0, 0, 0, 0)
+
+    def wheel(self, dx, dy):
+        if dy:
+            _user32.mouse_event(0x0800, 0, 0, dy & 0xFFFFFFFF, 0)          # MOUSEEVENTF_WHEEL
+        if dx:
+            _user32.mouse_event(0x1000, 0, 0, dx & 0xFFFFFFFF, 0)          # MOUSEEVENTF_HWHEEL
+
+    def key(self, vk, scan, extended, down):
+        sc = scan or (_user32.MapVirtualKeyW(vk, 0) & 0xFF)
+        _user32.keybd_event(vk, sc, (0x1 if extended else 0) | (0 if down else 0x2), 0)
 
 
 # ======================================================================================
@@ -2093,8 +2044,8 @@ ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mous
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
            "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
            "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
-           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git, "zippeek": act_zippeek}
-EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "zippeek")       # argument kept EXACTLY as sent (text, paths, a name)
+           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git}
+EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git")       # argument kept EXACTLY as sent (text, paths, a name)
 
 
 def parse_command(text):
@@ -2478,6 +2429,9 @@ class App(tk.Tk):
             InputLock.unlock = parse_unlock(UNLOCK_DEFAULT)
         InputLock.on_event = lambda kind, data: self.events.put(("lock", None, (kind, data)))
         self.last_control, self.last_control_label = 0.0, ""       # last phone command that operated the PC (mouse, keys...)
+        self.manual_until = None                                   # "lock now": None = off, inf = until unlocked, else the time it ends
+        self.rc_host = self.rc_window = self.rc_client = self.rc_client_now = self.rc_target_now = None
+        self.rc_engage_req = False
         self.cursor_on = bool(self.cfg.get("cursor_on", True))
         self.cursor_hide_pointer = bool(self.cfg.get("cursor_hide", True))
         self.remote_name = clean_name(self.cfg.get("remote_name", ""))
@@ -2546,6 +2500,7 @@ class App(tk.Tk):
         self.pages = {}
         self.build_control_page()
         self.build_remote_page()
+        self.build_rc_page()
         self.build_files_tab()
         self.build_zips_tab()
         self.build_quick_page()
@@ -2591,6 +2546,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         atexit.register(SystemCursor.restore)
         self.after(300, self.create_overlays)
+        self.after(900, self.rc_start)
         self.after(700, self.quick_start)
         self.after(500, self.cursor_tick)
         if "--minimized" in sys.argv:
@@ -2706,9 +2662,23 @@ class App(tk.Tk):
         p = self.new_page("remote", "Remote")
 
         # Local lock
-        c = self.card("Lock this PC while the phone is in control", p)
+        c = self.card("Lock this PC's keyboard and mouse", p)
+        self.manual_var = tk.BooleanVar(value=False)
+        self.option_row(c, self.manual_var, self.on_manual_toggle, "Lock this PC now (whether or not anyone is controlling it)",
+                        "Nothing typed or clicked here works until the time below is up, you switch this off, or you press your unlock keys. "
+                        "Anything sent by a phone or by another PC still works.")
+        rm = ttk.Frame(c, style="Card.TFrame")
+        rm.pack(fill="x", pady=(0, 10))
+        ttk.Label(rm, text="Release after", style="Card.TLabel").pack(side="left")
+        self.manual_min_var = tk.StringVar(value=str(self.cfg.get("manual_min", 60)))
+        mspin = ttk.Spinbox(rm, from_=0, to=LOCK_HOLD_MAX_MIN, increment=15, width=5, textvariable=self.manual_min_var, command=self.on_manual_min_change)
+        mspin.pack(side="left", padx=6)
+        mspin.bind("<Return>", self.on_manual_min_change)
+        mspin.bind("<FocusOut>", self.on_manual_min_change)
+        ttk.Label(rm, text=f"minutes (0 = until unlocked; up to {LOCK_HOLD_MAX_MIN // 60} hours)", style="Card.TLabel").pack(side="left")
+        ttk.Separator(c).pack(fill="x", pady=(0, 10))
         self.lock_var = tk.BooleanVar(value=InputLock.armed)
-        self.option_row(c, self.lock_var, self.on_lock_toggle, "Lock this PC's keyboard and mouse while the phone is controlling it",
+        self.option_row(c, self.lock_var, self.on_lock_toggle, "Also lock automatically while the phone or another PC is controlling this one",
                         "Only the phone's commands work meanwhile, so nobody can use the PC. Ctrl+Alt+Del always works, and so do your unlock keys below.")
         r = ttk.Frame(c, style="Card.TFrame")
         r.pack(fill="x", pady=(0, 6))
@@ -2719,7 +2689,7 @@ class App(tk.Tk):
         lspin.pack(side="left", padx=6)
         lspin.bind("<Return>", self.on_lock_idle_change)
         lspin.bind("<FocusOut>", self.on_lock_idle_change)
-        ttk.Label(r, text="seconds without phone commands", style="Card.TLabel").pack(side="left")
+        ttk.Label(r, text="seconds without remote commands (up to 14400 = 4 hours)", style="Card.TLabel").pack(side="left")
         r2 = ttk.Frame(c, style="Card.TFrame")
         r2.pack(fill="x", pady=(0, 4))
         ttk.Label(r2, text="Unlock on this PC with", style="Card.TLabel").pack(side="left", padx=(0, 6))
@@ -3672,10 +3642,10 @@ class App(tk.Tk):
             return
         self.run_action(f"extract:local|{ExtractState.dirs[pick[0]]}|{zpath}", "PC")
 
-    def extract_finished(self, req, ok, text, repos=()):
+    def extract_finished(self, req, ok, text):
         """Called from the extraction thread when a zip is done: tell the phone (if it asked), then log it."""
         if req and self.pairing_string():
-            body = _fs_reply(req, ok=True, op="extract", text=text, repos=list(repos)) if ok else _fs_reply(req, ok=False, op="extract", err=text)
+            body = _fs_reply(req, ok=True, op="extract", text=text) if ok else _fs_reply(req, ok=False, op="extract", err=text)
             try:
                 rpc(self.cfg["url"], self.cfg["key"], "put_fs", {"p_room": self.cfg["room"], "p_req": req, "p_body": body}, timeout=30)
             except Exception as e:
@@ -3961,11 +3931,15 @@ class App(tk.Tk):
             now = time.time()
             if self.stream_thread is not None and self.stream_thread.is_alive():
                 self.last_remote = now                       # nobody wants to watch the wallpaper live: keep it away while streaming
-            if InputLock.engaged and now - self.last_control > InputLock.idle_s:
-                InputLock.release()                          # the phone has gone quiet: give the PC back
+            self.lock_step(now)
+            if self.rc_host is not None:
+                self.rc_host.watchdog()
+                if self.rc_host.session and self.rc_host.streaming.is_set():
+                    self.last_remote = now                   # somebody is watching this screen live
             if int(now * 4) % 4 == 0:
                 self.update_live_label()
                 self.update_lock_label()
+                self.update_rc_label()
             if self.pair_unlocked and not self.pair_token and now - self.pair_unlocked_at > PAIR_UNLOCK_S:
                 self.pair_lock()                             # the Pairing tab locks itself when it has not been used for a while
             self.overlay_step()
@@ -4070,6 +4044,10 @@ class App(tk.Tk):
                 self.set_lock_armed(False, note=False)
             elif val.startswith("idle:"):
                 self.set_lock_idle(int(val[5:]))
+            elif val == "hold" or val.startswith("hold:"):
+                self.set_manual_lock(int(val[5:]) if ":" in val else 0)
+            elif val == "free":
+                self.clear_manual_lock()
         elif name == "cursor":
             self.cursor_on = val == "on"
             self.cursor_var.set(self.cursor_on)
@@ -4079,6 +4057,342 @@ class App(tk.Tk):
             self.cfg["remote_name"] = val
             save_cfg(self.cfg)
             self.hb_force = True
+
+    # ---- v0.18: "lock this PC now" (works with nobody controlling it, ends by itself after a chosen time) ----
+    def manual_left(self):
+        """Seconds left of the 'lock now' hold; -1 = until unlocked; 0 = not holding."""
+        m = self.manual_until
+        if m is None:
+            return 0
+        return -1 if m == float("inf") else max(1, int(m - time.time()))
+
+    def set_manual_lock(self, minutes):
+        if not IS_WIN:
+            self.log("The input lock is only supported on Windows\n", "err")
+            self.manual_var.set(False)
+            return
+        minutes = max(0, min(LOCK_HOLD_MAX_MIN, int(minutes)))
+        self.manual_until = time.time() + minutes * 60 if minutes else float("inf")
+        self.manual_var.set(True)
+        InputLock.engage()
+        self.log(f"[{datetime.now():%H:%M:%S}] \U0001F512 Lock now: {'until you unlock it' if not minutes else 'for ' + rcproto.human_duration(minutes * 60)}"
+                 " (unlock here with your unlock keys)\n", "warn")
+        self.update_lock_label()
+        self.hb_force = True
+
+    def clear_manual_lock(self, why="unlocked"):
+        if self.manual_until is None:
+            return
+        self.manual_until = None
+        self.manual_var.set(False)
+        if not (InputLock.armed and time.time() - self.last_control < InputLock.idle_s):
+            InputLock.release()
+        self.log(f"[{datetime.now():%H:%M:%S}] \U0001F513 Lock now ended ({why})\n", "dim")
+        self.update_lock_label()
+        self.hb_force = True
+
+    def on_manual_toggle(self):
+        if self.manual_var.get():
+            self.set_manual_lock(self.manual_minutes())
+        else:
+            self.clear_manual_lock("switched off here")
+
+    def manual_minutes(self):
+        try:
+            n = int(float(self.manual_min_var.get()))
+        except ValueError:
+            n = int(self.cfg.get("manual_min", 60))
+        n = max(0, min(LOCK_HOLD_MAX_MIN, n))
+        self.manual_min_var.set(str(n))
+        if self.cfg.get("manual_min") != n:
+            self.cfg["manual_min"] = n
+            save_cfg(self.cfg)
+        return n
+
+    def on_manual_min_change(self, _e=None):
+        n = self.manual_minutes()
+        if self.manual_until is not None and self.manual_var.get():
+            self.set_manual_lock(n)                             # changing the time while locked restarts the countdown
+
+    def lock_step(self, now):
+        """Every 250 ms: engage / release the input lock the way the settings ask."""
+        if self.rc_engage_req:
+            self.rc_engage_req = False
+            if InputLock.armed and not InputLock.engaged:
+                InputLock.engage()
+        if self.manual_until is not None:
+            if now >= self.manual_until:
+                self.clear_manual_lock("time is up")
+            elif not InputLock.engaged:
+                InputLock.engage()
+            return
+        if InputLock.engaged and now - self.last_control > InputLock.idle_s:
+            InputLock.release()                                  # nobody has been in control for a while: give the PC back
+
+    # ---- v0.18: another PC controls this one (the host side) ----
+    def rc_target(self):
+        c = self.cfg
+        return (c["url"], c["key"], c["room"]) if c.get("url") and c.get("key") and c.get("room") else None
+
+    def rc_start(self):
+        self.rc_host = rchost.RemoteHost(
+            self.rc_target, lambda: bool(self.cfg.get("allow_rc", True)) and IS_WIN, capture_frame, WinInject(), self.rc_run_command,
+            lambda kind, data: self.rc_host_event(kind, data), lambda: self.remote_name or os.environ.get("COMPUTERNAME", "") or "PC")
+        self.rc_host.apply()
+        self.update_rc_label()
+
+    def rc_run_command(self, text):
+        cmd = parse_command(text)
+        if cmd is None:
+            return False, "not a command"
+        with self.action_lock:
+            res = execute(text)
+        return (res.ok, res.text) if res else (False, "no answer")
+
+    def rc_host_event(self, kind, data):
+        """Called from the network threads."""
+        if kind == "input":
+            self.last_control, self.last_control_label = time.time(), "another PC"
+            if InputLock.armed and not InputLock.engaged:
+                self.rc_engage_req = True
+            return
+        self.events.put(("rc", None, (kind, data)))
+
+    def on_rc_event(self, kind, data):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        if kind == "joined":
+            self.log(f"[{stamp}] \U0001F5A5 {data['name']} is now controlling this PC\n", "warn")
+            self.show_banner(f"\U0001F5A5 {data['name']} is controlling this PC", "warn", 6000)
+            self.hb_force = True
+        elif kind == "left":
+            self.log(f"[{stamp}] \U0001F5A5 {data['name'] or 'The other PC'} stopped controlling this PC ({data.get('why', '')})\n", "dim")
+            self.hb_force = True
+        elif kind == "error":
+            self.log(f"[{stamp}] Remote control problem: {data}\n", "err")
+        elif kind == "state":
+            self.rc_state = data
+        elif kind == "added":
+            self.rc_added(*data)
+        self.update_rc_label()
+
+    def update_rc_label(self):
+        if not hasattr(self, "rc_host_lbl"):
+            return
+        h = self.rc_host
+        if not self.cfg.get("allow_rc", True):
+            text, col = "Off - no other PC can control this one", PAL["muted"]
+        elif not IS_WIN:
+            text, col = "Only works on Windows", PAL["muted"]
+        elif h is not None and h.session:
+            text, col = f"\u25CF {h.controller} is controlling this PC", PAL["warn"]
+        elif h is not None and h.channel is not None and h.channel.state == "joined":
+            text, col = "\u25CF Ready - waiting for another PC", PAL["ok"]
+        elif h is not None and h.channel is not None:
+            text, col = "\u25CF Connecting to the live channel...", PAL["muted"]
+        else:
+            text, col = "Not paired yet (see the Pairing tab)", PAL["muted"]
+        self.rc_host_lbl.config(text=text, foreground=col)
+
+    def on_rc_allow(self):
+        self.cfg["allow_rc"] = bool(self.rc_allow_var.get())
+        save_cfg(self.cfg)
+        if self.rc_host is not None:
+            self.rc_host.apply()
+            if not self.cfg["allow_rc"]:
+                self.rc_host.end_session("switched off")
+        self.update_rc_label()
+
+    # ---- v0.18: this PC controls another PC (the controller side) ----
+    def build_rc_page(self):
+        p = self.new_page("rc", "Control a PC")
+        c = self.card("Let another PC control this one", p)
+        self.rc_allow_var = tk.BooleanVar(value=bool(self.cfg.get("allow_rc", True)))
+        self.option_row(c, self.rc_allow_var, self.on_rc_allow, "Allow the LIVE connection from another PC",
+                        "Only a PC that was paired with this one (Pairing tab) can connect. Switch it off to refuse live connections. The classic connection (the same one the phone uses, every ~2 s) works whenever the live view / mouse / keys are allowed above and is not affected. Needs Windows.")
+        self.rc_host_lbl = ttk.Label(c, text="", style="Ind.TLabel")
+        self.rc_host_lbl.configure(background=PAL["card"])
+        self.rc_host_lbl.pack(anchor="w")
+
+        a = self.card("Add a PC to control", p)
+        self.note(a, "On the other PC: Pairing tab \u2192 create a pairing code, copy the long text, and paste it here. It works once and for a few minutes.", pad=(0, 6))
+        r = ttk.Frame(a, style="Card.TFrame")
+        r.pack(fill="x", pady=(0, 4))
+        self.rc_paste_var = tk.StringVar()
+        e = ttk.Entry(r, textvariable=self.rc_paste_var)
+        e.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        e.bind("<Return>", lambda _e: self.rc_add())
+        ttk.Button(r, text="Paste", command=lambda: self.rc_paste_var.set(self.clipboard_get() if self._clip_ok() else "")).pack(side="left", padx=(0, 6))
+        ttk.Button(r, text="Add this PC", style="Accent.TButton", command=self.rc_add).pack(side="left")
+        self.rc_add_lbl = ttk.Label(a, text="", style="CardMuted.TLabel")
+        self.rc_add_lbl.pack(anchor="w")
+
+        t = self.card("Your PCs", p)
+        self.rc_list = tk.Listbox(t, height=5, activestyle="none", exportselection=False, font=(UI_FONT, 11))
+        self.rc_list.pack(fill="x", pady=(0, 6))
+        self.rc_list.bind("<Double-Button-1>", lambda _e: self.rc_connect())
+        b = ttk.Frame(t, style="Card.TFrame")
+        b.pack(fill="x", pady=(0, 8))
+        ttk.Button(b, text="Connect", style="Accent.TButton", command=self.rc_connect).pack(side="left", padx=(0, 6))
+        ttk.Button(b, text="Rename", command=self.rc_rename).pack(side="left", padx=(0, 6))
+        ttk.Button(b, text="Forget", command=self.rc_forget).pack(side="left")
+        q = ttk.Frame(t, style="Card.TFrame")
+        q.pack(fill="x", pady=(0, 4))
+        ttk.Label(q, text="Picture quality", style="Card.TLabel").pack(side="left")
+        self.rc_preset_var = tk.StringVar(value=self.cfg.get("rc_preset", rcproto.DEFAULT_PRESET))
+        ttk.Combobox(q, textvariable=self.rc_preset_var, values=list(rcproto.PRESETS), width=10, state="readonly").pack(side="left", padx=6)
+        self.rc_capture_var = tk.BooleanVar(value=bool(self.cfg.get("rc_capture", True)))
+        self.option_row(t, self.rc_capture_var, lambda: None, "Send my keyboard to the other PC (Windows keys, Alt+Tab... included)",
+                        "While the remote window is in front, nothing you type works on this PC. Inside the window: Ctrl+Alt+Shift+R switches it on or off. "
+                        "Ctrl+Alt+Del cannot be sent (Windows never allows it): use the window menu's Ctrl+Shift+Esc instead.")
+        self.rc_mode_var = tk.StringVar(value=self.cfg.get("rc_mode", "live") if self.cfg.get("rc_mode") in ("live", "classic") else "live")
+        mr = ttk.Frame(t, style="Card.TFrame")
+        mr.pack(fill="x", pady=(0, 2))
+        ttk.Label(mr, text="Connection", style="Card.TLabel").pack(side="left", padx=(0, 8))
+        ttk.Radiobutton(mr, text="Live (fast, real time)", value="live", variable=self.rc_mode_var, style="Card.TRadiobutton").pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(mr, text="Classic (every ~2 s, like the phone)", value="classic", variable=self.rc_mode_var, style="Card.TRadiobutton").pack(side="left")
+        self.note(t, "Switch any time - also from the menu icon while connected. Classic needs no live channel: commands go through the database and are picked up about every "
+                     "2 seconds, the picture is the live view. A click arrives late, dragging is done as one move, and each key press is sent as a shortcut.", pad=(2, 6))
+        self.rc_status_lbl = ttk.Label(t, text="", style="CardMuted.TLabel")
+        self.rc_status_lbl.pack(anchor="w")
+        self.note(t, "The picture and your input travel through your Supabase project's live channel (not end to end encrypted). Free plan: about 40 hours of "
+                     "use a month. The menu icon (\u2630) in the remote window holds the lock, quality, key combinations and Disconnect.", pad=(6, 0))
+        self.rc_refresh_list()
+
+    def _clip_ok(self):
+        try:
+            self.clipboard_get()
+            return True
+        except tk.TclError:
+            return False
+
+    def rc_targets(self):
+        return [t for t in self.cfg.get("rc_targets", []) if isinstance(t, dict) and t.get("room") and t.get("url") and t.get("key")]
+
+    def rc_refresh_list(self):
+        self.rc_list.delete(0, "end")
+        for t in self.rc_targets():
+            self.rc_list.insert("end", "  " + str(t.get("name") or "PC"))
+
+    def rc_selected(self):
+        sel = self.rc_list.curselection()
+        ts = self.rc_targets()
+        return ts[sel[0]] if sel and sel[0] < len(ts) else None
+
+    def rc_add(self):
+        d = parse_pair_payload(self.rc_paste_var.get())
+        if d is None:
+            self.rc_add_lbl.config(text="That is not a pairing text - copy the whole long text from the other PC's Pairing tab.", foreground=PAL["err"])
+            return
+        self.rc_add_lbl.config(text="Adding...", foreground=PAL["muted"])
+        me = "PC " + (self.remote_name or os.environ.get("COMPUTERNAME", "") or "controller")
+
+        def job():
+            try:
+                rows = rpc(d["u"], d["k"], "redeem_pair_offer", {"p_token": d["t"], "p_phone": me[:60]}, timeout=20)
+                if not rows:
+                    self.events.put(("rc", None, ("added", (None, "That code was already used or has expired - make a new one."))))
+                else:
+                    self.events.put(("rc", None, ("added", ({"name": rows[0].get("pair_label") or d.get("n") or "PC", "url": d["u"], "key": d["k"],
+                                                              "room": rows[0]["pair_room"]}, ""))))
+            except Exception as e:
+                self.events.put(("rc", None, ("added", (None, f"Could not reach the other PC's server: {e}"))))
+        threading.Thread(target=job, daemon=True).start()
+
+    def rc_added(self, target, err):
+        if target is None:
+            self.rc_add_lbl.config(text=err, foreground=PAL["err"])
+            return
+        if target["room"] == self.cfg.get("room"):
+            self.rc_add_lbl.config(text="That is this PC's own code.", foreground=PAL["err"])
+            return
+        ts = [t for t in self.rc_targets() if t["room"] != target["room"]] + [target]
+        self.cfg["rc_targets"] = ts
+        save_cfg(self.cfg)
+        self.rc_paste_var.set("")
+        self.rc_add_lbl.config(text=f"Added {target['name']}.", foreground=PAL["ok"])
+        self.rc_refresh_list()
+
+    def rc_rename(self):
+        t = self.rc_selected()
+        if not t:
+            return
+        from tkinter import simpledialog
+        name = simpledialog.askstring("Rename", "Name for this PC:", initialvalue=t.get("name", ""), parent=self)
+        if name and name.strip():
+            t["name"] = name.strip()[:40]
+            save_cfg(self.cfg)
+            self.rc_refresh_list()
+
+    def rc_forget(self):
+        t = self.rc_selected()
+        if t and messagebox.askyesno("Forget this PC", f"Remove {t.get('name')} from this list?\n(You can add it again with a new pairing text.)", parent=self):
+            self.cfg["rc_targets"] = [x for x in self.rc_targets() if x["room"] != t["room"]]
+            save_cfg(self.cfg)
+            self.rc_refresh_list()
+
+    def rc_make_client(self, t, mode, preset, holder):
+        name = self.remote_name or os.environ.get("COMPUTERNAME", "") or "PC"
+        frame = lambda jpg, info: holder["w"].show_frame(jpg, info)
+        event = lambda k, d: holder["w"].on_event(k, d)
+        if mode == "classic":
+            names = {}
+            for n, v in _VK.items():
+                names.setdefault(v, n)
+            c = rcclassic.RcClassic((t["url"], t["key"], t["room"]), name, frame, event, rpc, names)
+            c.preset = preset
+        else:
+            c = rcclient.RcClient((t["url"], t["key"], t["room"]), name, frame, event)
+        c.settings = rcproto.PRESETS[preset]
+        self.rc_client_now = c
+        return c
+
+    def rc_switch(self, mode):
+        """From the remote window's menu: carry on with the other connection type. Returns the new client."""
+        old, win = self.rc_client_now, self.rc_window
+        if win is None or old is None or old.mode == mode:
+            return None
+        holder = {"w": win}
+        new = self.rc_make_client(self.rc_target_now, mode, win.settings.get("preset", rcproto.DEFAULT_PRESET), holder)
+        self.rc_client = new
+        new.connect()
+        threading.Thread(target=old.close, daemon=True).start()
+        return new
+
+    def rc_connect(self):
+        t = self.rc_selected()
+        if not t:
+            self.rc_status_lbl.config(text="Select a PC first.", foreground=PAL["err"])
+            return
+        if self.rc_window is not None:
+            self.rc_status_lbl.config(text="Already connected - disconnect first.", foreground=PAL["err"])
+            return
+        if rcview.Image is None:
+            self.rc_status_lbl.config(text="Pillow is missing (pip install pillow). The packaged app includes it.", foreground=PAL["err"])
+            return
+        preset = self.rc_preset_var.get() if self.rc_preset_var.get() in rcproto.PRESETS else rcproto.DEFAULT_PRESET
+        settings = {"preset": preset, "capture": bool(self.rc_capture_var.get())}
+        self.cfg["rc_preset"], self.cfg["rc_capture"] = preset, settings["capture"]
+        save_cfg(self.cfg)
+        mode = self.rc_mode_var.get() if self.rc_mode_var.get() in ("live", "classic") else "live"
+        settings["mode"] = mode
+        self.cfg["rc_mode"] = mode
+        holder = {}
+        self.rc_target_now = t
+        client = self.rc_make_client(t, mode, preset, holder)
+
+        def closed():
+            self.rc_window = self.rc_client = None
+            self.cfg["rc_preset"], self.cfg["rc_capture"], self.cfg["rc_mode"] = settings["preset"], settings["capture"], settings["mode"]
+            self.rc_mode_var.set(settings["mode"])
+            save_cfg(self.cfg)
+            self.rc_status_lbl.config(text="Disconnected.", foreground=PAL["muted"])
+            threading.Thread(target=self.rc_client_now.close, daemon=True).start()
+        win = rcview.RemoteWindow(self, client, t.get("name") or "PC", settings, closed, self.rc_switch)
+        holder["w"] = win
+        self.rc_window, self.rc_client = win, client
+        self.rc_client_now = client
+        client.connect()
+        self.rc_status_lbl.config(text=f"Connected window open: {t.get('name')}", foreground=PAL["ok"])
 
     # ---- v0.14: what the phone is doing right now (drives the input lock and the remote cursor) ----
     def remote_control_activity(self, text):
@@ -4112,7 +4426,8 @@ class App(tk.Tk):
         save_cfg(self.cfg)
         self.lock_var.set(InputLock.armed)
         if not InputLock.armed:
-            InputLock.release()
+            if self.manual_until is None:
+                InputLock.release()
         elif time.time() - self.last_control < InputLock.idle_s and self.last_control:
             InputLock.engage()                                  # the phone is in control right now: lock straight away
         if note:
@@ -4159,7 +4474,11 @@ class App(tk.Tk):
         self.log(f"[{datetime.now():%H:%M:%S}] Unlock keys changed\n", "dim")
 
     def update_lock_label(self):
-        if InputLock.engaged:
+        left = self.manual_left()
+        if self.manual_until is not None and InputLock.engaged:
+            more = "until you unlock it" if left < 0 else f"{rcproto.human_duration(left)} left"
+            self.lock_state_lbl.config(text=f"\U0001F512 LOCKED now ({more})", foreground=PAL["err"])
+        elif InputLock.engaged:
             self.lock_state_lbl.config(text="\U0001F512 LOCKED now", foreground=PAL["err"])
         elif InputLock.armed:
             self.lock_state_lbl.config(text="Armed", foreground=PAL["warn"])
@@ -4176,13 +4495,15 @@ class App(tk.Tk):
             self.lock_unlocked_by_keys = False
         elif kind == "unlocked":
             self.lock_unlocked_by_keys = True
+            self.manual_until = None
             self.set_lock_armed(False, note=False)
             self.log(f"[{stamp}] \U0001F513 Unlocked with the unlock keys on this PC - the lock is now switched OFF (tick it again to re-arm)\n", "ok")
             self.show_lock_banner("\U0001F513  Unlocked - this PC is yours again", ok=True)
         elif kind == "blocked":
-            self.show_lock_banner(f"\U0001F512  This PC is being controlled from a phone - its keyboard and mouse are locked.   You pressed: {data}")
+            self.show_lock_banner(f"\U0001F512  This PC is locked (controlled remotely, or locked by its owner) - its keyboard and mouse do nothing.   You pressed: {data}")
         elif kind == "error":
             self.log(f"[{stamp}] ✖ Input lock could not start: {data}\n", "err")
+            self.manual_until = None
             self.set_lock_armed(False, note=False)
         self.update_lock_label()
         self.hb_force = True
@@ -4507,6 +4828,13 @@ class App(tk.Tk):
             self._lid_set(False)                          # put the normal lid action back (it is applied again at the next start)
         InputLock.release()
         SystemCursor.restore()
+        if self.rc_window is not None:
+            try:
+                self.rc_window.disconnect()
+            except Exception:
+                pass
+        if self.rc_host is not None:
+            self.rc_host.stop()
         if self.stream_stop_evt is not None:
             self.stream_stop_evt.set()
         try:
@@ -4523,6 +4851,7 @@ class App(tk.Tk):
                 "ov": self.overlay_on, "ovs": self.overlay_delay, "ovv": self.overlay_win is not None,
                 "aw": self.awake_on, "awd": self.awake_screen, "lid": self.lid_keep, "qb": self.quick_bar.visible, "qo": self.quick_open_req,
                 "lk": InputLock.armed, "lke": InputLock.engaged, "lki": InputLock.idle_s,
+                "lkm": self.manual_until is not None, "lkr": self.manual_left(), "rc": bool(self.rc_host and self.rc_host.session),
                 "st": self.stream_thread is not None and self.stream_thread.is_alive(), "stp": self.stream_preset,
                 "cu": self.cursor_on, "nm": self.remote_name}
 
@@ -5062,6 +5391,9 @@ class App(tk.Tk):
                     continue
                 if kind == "stream":
                     self.on_stream_event(*data)
+                    continue
+                if kind == "rc":
+                    self.on_rc_event(*data)
                     continue
                 if kind == "pair":
                     self.on_pair_event(room, data)

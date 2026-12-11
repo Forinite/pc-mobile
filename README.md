@@ -168,6 +168,24 @@ Only `.zip` files are supported (password-protected zips are refused). Files are
 
 **Protocol (for reference):** the PC button sends the tree under the fixed request id `push` (`put_fs`); the phone checks `fetch_fs('push')` while the Files tab is open and ignores one it already has (by its `stamp`). Phone refreshes use `fs:tree|list:<id>:<levels>:<hidden>:<folder>` as an ordinary message, answered under that id. Only the newest 20 answers per pairing are kept on the server.
 
+## v0.18: control one PC from another PC
+
+**Set up (once per PC pair).** On the PC you want to control (the *host*): Pairing tab -> create a pairing code and copy the long text. On the PC you sit at (the *controller*): new tab **Control a PC** -> paste the text -> **Add this PC**. Then select it and press **Connect**.
+Both PCs need this version, and the same Supabase project as before (nothing new to run in Supabase). The host has a tick box *Allow another PC to see and control this PC* (on by default; it only answers PCs paired with it).
+
+**The remote window.** The other PC's whole screen (task bar included) fills yours. The only thing drawn on top is a small round menu icon: drag it anywhere, click it for the menu.
+- *Send my keyboard to the other PC*: while on, nothing you type does anything on this PC; every key, Win key and Alt+Tab included, goes to the other one. **Ctrl+Alt+Shift+R** switches it on/off from the keyboard.
+- *Lock the other PC's own keyboard and mouse* for 15 min ... 4 hours or until you unlock it (your own input keeps working).
+- *Send a key combination the keyboard cannot* (Ctrl+Shift+Esc, Win+L...), *Picture quality* (smooth / balanced / sharp), *Full screen*, *Disconnect*.
+- Ctrl+Alt+Del can never be sent (Windows does not allow any program to do that).
+- On-screen move/click/drag buttons are not shown (the other PC has real ones). They come with the second delivery, switched off by default and hidden behind the same icon.
+
+**Two ways to connect - switch whenever you like.** *Live* (default) is real time through Supabase Realtime. *Classic* is the original principle, the same one the phone uses: commands go through the database and the other PC picks them up about every 2 seconds, and the picture is its live view. Choose it in the Control a PC tab, or switch while connected from the menu icon (*Connection type*). In Classic a click arrives after up to ~2 s, a drag is sent as one move, the wheel becomes arrow-key presses and typed keys are sent in short batches as shortcuts. The phone keeps using Classic. The tick box on the controlled PC switches off the *live* connection only; Classic needs nothing extra.
+
+**Lock this PC (Remote tab).** *Lock this PC now* locks the keyboard and mouse straight away, whether or not anything is controlling it, for 0-240 minutes (0 = until you unlock). The old *Give the PC back after ... seconds* now goes up to 14400 s (4 hours). Your secret unlock keys always end any lock, and the phone's Tools tab can set the same longer limit. Phones and other PCs keep working while the lock is on.
+
+**Limits to know.** The picture and input travel through your Supabase project's *Realtime* channel: not end-to-end encrypted, about 100 messages a second and ~250 KB per message at most, and the free plan's 2 million messages a month is roughly 40 hours of use. Needs **Pillow** on the controller (included when you build with build_exe.bat; **add `pillow` to your GitHub workflow's pip install line** too). Not yet in this version: file / zip / clipboard panels, drag and drop and the Quick bar inside the remote window (delivery 2).
+
 ## v0.17: drag and drop, git from the phone
 **Drag and drop** (portrait and landscape). Put the pointer where the thing is, then tap **Drag** (landscape: the ✥ icon): a blue dot stays there and the pointer turns blue. Move the pointer to where it should go (finger or joystick: the chip under the screenshot switches between them, in landscape too via press-and-hold) and tap **Drop**. The pointer turns normal again and the path is drawn in blue, but **nothing is sent yet**: you can still shift the drop spot by moving the pointer, then tap **Send drag**. **Cancel** (or Press-and-hold → *Cancel the drag*) stops at any point.
 - Path: *straight line* (default) or *follows my pointer* (the route you moved the pointer along is replayed). Change it with the chip under the screenshot or by pressing and holding the Drag button; it is remembered.
@@ -178,14 +196,7 @@ Only `.zip` files are supported (password-protected zips are refused). Files are
 - Needs Git installed on the PC and the repository logged in once (push from VS Code or a terminal one time so Windows saves the login). Prompts are switched off, so a missing login produces a clear message instead of hanging.
 - Safety: only folders inside the folders shared on the Files tab; only that folder's files are staged (`git add -A -- .`); never force-pushes, never pulls or rewrites history; secrets-looking files (`.env`, keys, `id_rsa`…) are flagged in red before you commit. A rejected push (the remote has newer commits) is explained; resolve it on the PC. On/off switch: PC Settings → "Git commit and push".
 - Commands: `git:status:<id>:<folder>` and `git:run:<id>:<push|commit|pushonly>:<folder>|<message>`. Answers come back through the same channel as folder browsing (needs `supabase/upgrade_fs.sql`, already part of `setup.sql`).
-
-**Extract & push (git folders).** A git folder is any folder with a `.git` in it. Select a zip and a saved folder on the phone's Files tab: if the zip's files would land in a git folder, an **Extract & push** button appears under **Extract**.
-- The paths inside the zip decide. A zip holding `remote\...`, extracted into the saved folder `mobile-projects`, updates `mobile-projects\remote`; `remote` does not need to be saved itself. An extra wrapper folder (`remote-v0.17\remote\...`) does not match, because that is not where the files would land.
-- After extracting, the same git review as above opens (changed files, secrets warning, commit message prefilled with the zip name). Nothing is pushed until you tap **Commit & push**.
-- Everything changed in that folder is committed, including earlier uncommitted edits, and files missing from the zip are not deleted.
-- An existing repository's `.git` is never overwritten by one inside the zip.
-- Git is allowed inside the shared folders and the saved extract folders. Command: `zippeek:<id>|<saved folder>|<zip file>`.
-- Tests: `python tests/test_zipgit.py`.
+- Tests: `tests/test_git.py` runs against real repositories with a local "remote".
 
 ## v0.16: fresh start (new identity), Quick bar, lid closed
 **New identity, no leftovers.** This version is a different app as far as Windows and Android are concerned, so it can sit next to the old one and they never mix:

@@ -309,7 +309,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         idleRow.addView(label("Unlock after", 14f))
         lockIdleInput = EditText(activity).apply {
             inputType = InputType.TYPE_CLASS_NUMBER; setText("120"); gravity = Gravity.CENTER; maxLines = 1
-            filters = arrayOf<InputFilter>(InputFilter.LengthFilter(4))
+            filters = arrayOf<InputFilter>(InputFilter.LengthFilter(5))
         }
         Ui.styleField(lockIdleInput); lockIdleInput.minHeight = dp(40)
         idleRow.addView(lockIdleInput, LinearLayout.LayoutParams(dp(76), wrap).apply { setMargins(dp(8), 0, dp(8), 0) })
@@ -420,7 +420,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
 
     private fun setLockIdle() {
         val n = lockIdleInput.text.toString().trim().toIntOrNull()
-        if (n == null || n < 10 || n > 3600) { toast("Enter a time between 10 and 3600 seconds."); return }
+        if (n == null || n < 10 || n > 14400) { toast("Enter a time between 10 and 14400 seconds (4 hours)."); return }
         (activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(lockIdleInput.windowToken, 0)
         lockIdleInput.clearFocus()
         send("lock:idle:$n", "input lock ends after $n s")

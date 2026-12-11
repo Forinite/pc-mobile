@@ -25,7 +25,7 @@ class GitUi(private val activity: Activity, private val host: FilesHost) {
     private val ui = Handler(Looper.getMainLooper())
     private fun dp(v: Int) = Ui.dp(activity, v)
 
-    fun open(folder: String, commitMessage: String = "Update from phone") {
+    fun open(folder: String) {
         if (host.roomId().isEmpty()) { toast("Pair with the PC first."); return }
         val req = newReq()
         val wait = progress("Git: ${folder.trimEnd('\\', '/').substringAfterLast('\\').substringAfterLast('/')}", "Asking the PC what changed…")
@@ -35,13 +35,13 @@ class GitUi(private val activity: Activity, private val host: FilesHost) {
                 wait.dismiss()
                 if (body == null) { message("Git", problem ?: "No answer."); return@await }
                 if (!body.optBoolean("ok")) { message("Git", body.optString("err", "The PC could not do that.")); return@await }
-                showStatus(folder, body, commitMessage)
+                showStatus(folder, body)
             }
         }
     }
 
     // ---------------------------------------------------------------- step 1: what changed + the message box
-    private fun showStatus(folder: String, st: JSONObject, suggested: String) {
+    private fun showStatus(folder: String, st: JSONObject) {
         val total = st.optInt("total")
         val ahead = st.optInt("ahead")
         val behind = st.optInt("behind")
@@ -69,7 +69,7 @@ class GitUi(private val activity: Activity, private val host: FilesHost) {
         if (ahead > 0) line("$ahead commit${if (ahead == 1) "" else "s"} not pushed yet.", size = 13f)
         if (behind > 0) line("The remote has $behind newer commit${if (behind == 1) "" else "s"}: the push may be rejected until you pull on the PC.", Color.rgb(200, 90, 0))
         val msg = EditText(activity).apply {
-            hint = "Commit message"; setText(suggested); setSingleLine(); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            hint = "Commit message"; setText("Update from phone"); setSingleLine(); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             visibility = if (total > 0) View.VISIBLE else View.GONE
         }
         Ui.styleField(msg)
