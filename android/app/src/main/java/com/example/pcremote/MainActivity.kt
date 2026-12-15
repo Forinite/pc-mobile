@@ -603,7 +603,7 @@ class MainActivity : Activity() {
             override fun isPaired(): Boolean = room.isNotEmpty()
             override fun pairedLabel(): String = if (room.isEmpty()) "" else "your PC (…${room.takeLast(4)})"
             override fun liveEnabled(): Boolean = liveWanted
-            override fun setLiveEnabled(on: Boolean) { setLiveWanted(on) }
+            override fun setLiveEnabled(on: Boolean) { applyLiveWanted(on) }
             override fun connDetail(): String = connDetailText()
             override fun livePreset(): String = this@MainActivity.livePreset
             override fun setLivePreset(p: String) { changePreset(p) }
@@ -789,7 +789,7 @@ class MainActivity : Activity() {
 
     // ---------------- Live connection ----------------
 
-    private fun setLiveWanted(on: Boolean) {
+    private fun applyLiveWanted(on: Boolean) {
         liveWanted = on
         if (on) startLink() else { stopLink(); if (liveMode && linkFrames) { linkFrames = false; startClassicLive() } }
         refreshConnPill()
