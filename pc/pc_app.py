@@ -4142,12 +4142,13 @@ class App(tk.Tk):
         self.update_rc_label()
 
     def rc_run_command(self, text):
+        """A command that came over the live channel (from the phone or another PC): the same road as a message from the phone
+        (input lock, overlay, screenshots and folder answers all work the same), without waiting for the 2 s poll."""
         cmd = parse_command(text)
         if cmd is None:
             return False, "not a command"
-        with self.action_lock:
-            res = execute(text)
-        return (res.ok, res.text) if res else (False, "no answer")
+        self.events.put(("rc", None, ("cmd", text)))          # run on the window thread, like a polled message
+        return True, "accepted"
 
     def rc_host_event(self, kind, data):
         """Called from the network threads."""
@@ -4173,6 +4174,8 @@ class App(tk.Tk):
             self.rc_state = data
         elif kind == "added":
             self.rc_added(*data)
+        elif kind == "cmd":
+            self.run_action(data, "phone")
         self.update_rc_label()
 
     def update_rc_label(self):

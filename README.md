@@ -305,3 +305,16 @@ The PC app watches its clipboard and uploads every new text copy (Ctrl+C anywher
 2. The PC window must say **Connected**, and **Share copied text with phone** must be ticked.
 3. Press **Send clipboard now** on the PC (third toolbar row). The log then says either "Copied text sent to phone" or the exact reason it was not sent.
 4. Every reason for not sending is now written to the PC log (clipboard holds only an image, text marked private by a password manager, too long, clipboard locked by another program, ...). A locked clipboard is retried for about 3 seconds instead of the copy being dropped.
+
+
+## v0.19 - phone redesign (design v2) and Live on the phone
+
+**New look.** The whole phone app was redone: a screen-first Remote tab (the PC picture fills the page, with Shot/Live, status, camera and landscape buttons floating on it; below it Move / Click / Drag / Keyboard, a swipeable row of quick actions, and a one-line clipboard strip). Landscape is full-bleed with a slim floating rail (the "..." button opens more, the arrow folds it away). Files is one full-width list with a breadcrumb bar instead of three squeezed columns. Tools has grouped cards, sliding switches, folded explanations and new **Lock the PC now** buttons (15 min, 1 h, 2 h, 4 h, until I unlock, plus Unlock now). Icons are drawn in code, menus are bottom sheets, messages are a bottom bar, and everything has short animations and an optional tick of haptic feedback.
+
+**Settings** (gear, top right): theme Auto / Light / Dark / Black (pure black for OLED), six accent colours, touch feedback, Live or Classic, Live picture quality, pairing and forgetting the PC, the activity log, version.
+
+**Live on the phone.** Settings -> Connection: *Live (fast)* keeps one open Supabase Realtime connection while the app is on screen: commands reach the PC at once and the Live view is a stream instead of 6 database requests a second. *Classic* is the old 2-second way and is always the fallback (older PC app, PC offline, connection lost). The pill in the top bar shows which one is active and the round-trip time. The connection is closed when the app goes to the background. Free-plan Realtime allowance is about 2 million messages a month.
+
+**PC app.** Commands from the live connection now take the same road as polled ones (input lock, overlay, replies).
+
+**Pillow.** `build_exe.bat` already installs it. If you build with GitHub Actions, add `pillow` to the pip install line of your workflow, for example `pip install pyinstaller pillow`.

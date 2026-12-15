@@ -1,0 +1,220 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- GENERATED: one activity theme and one dialog theme for every theme x accent the Settings screen offers. Ui.themeName() picks one. -->
+<resources>
+    <style name="AppTheme_light_blue" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF3F4F8</item>
+        <item name="android:statusBarColor">#FFF3F4F8</item>
+        <item name="android:navigationBarColor">#FFF3F4F8</item>
+        <item name="android:colorAccent">#FF2563EB</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_light_blue</item>
+    </style>
+    <style name="AppDialog_light_blue" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_light</item>
+        <item name="android:colorAccent">#FF2563EB</item>
+    </style>
+    <style name="AppTheme_light_violet" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF3F4F8</item>
+        <item name="android:statusBarColor">#FFF3F4F8</item>
+        <item name="android:navigationBarColor">#FFF3F4F8</item>
+        <item name="android:colorAccent">#FF7C3AED</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_light_violet</item>
+    </style>
+    <style name="AppDialog_light_violet" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_light</item>
+        <item name="android:colorAccent">#FF7C3AED</item>
+    </style>
+    <style name="AppTheme_light_teal" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF3F4F8</item>
+        <item name="android:statusBarColor">#FFF3F4F8</item>
+        <item name="android:navigationBarColor">#FFF3F4F8</item>
+        <item name="android:colorAccent">#FF0D9488</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_light_teal</item>
+    </style>
+    <style name="AppDialog_light_teal" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_light</item>
+        <item name="android:colorAccent">#FF0D9488</item>
+    </style>
+    <style name="AppTheme_light_green" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF3F4F8</item>
+        <item name="android:statusBarColor">#FFF3F4F8</item>
+        <item name="android:navigationBarColor">#FFF3F4F8</item>
+        <item name="android:colorAccent">#FF16A34A</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_light_green</item>
+    </style>
+    <style name="AppDialog_light_green" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_light</item>
+        <item name="android:colorAccent">#FF16A34A</item>
+    </style>
+    <style name="AppTheme_light_orange" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF3F4F8</item>
+        <item name="android:statusBarColor">#FFF3F4F8</item>
+        <item name="android:navigationBarColor">#FFF3F4F8</item>
+        <item name="android:colorAccent">#FFEA580C</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_light_orange</item>
+    </style>
+    <style name="AppDialog_light_orange" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_light</item>
+        <item name="android:colorAccent">#FFEA580C</item>
+    </style>
+    <style name="AppTheme_light_rose" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF3F4F8</item>
+        <item name="android:statusBarColor">#FFF3F4F8</item>
+        <item name="android:navigationBarColor">#FFF3F4F8</item>
+        <item name="android:colorAccent">#FFE11D48</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_light_rose</item>
+    </style>
+    <style name="AppDialog_light_rose" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_light</item>
+        <item name="android:colorAccent">#FFE11D48</item>
+    </style>
+    <style name="AppTheme_dark_blue" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF0B0E14</item>
+        <item name="android:statusBarColor">#FF0B0E14</item>
+        <item name="android:navigationBarColor">#FF0B0E14</item>
+        <item name="android:colorAccent">#FF5B9BFF</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_dark_blue</item>
+    </style>
+    <style name="AppDialog_dark_blue" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_dark</item>
+        <item name="android:colorAccent">#FF5B9BFF</item>
+    </style>
+    <style name="AppTheme_dark_violet" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF0B0E14</item>
+        <item name="android:statusBarColor">#FF0B0E14</item>
+        <item name="android:navigationBarColor">#FF0B0E14</item>
+        <item name="android:colorAccent">#FFB197FC</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_dark_violet</item>
+    </style>
+    <style name="AppDialog_dark_violet" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_dark</item>
+        <item name="android:colorAccent">#FFB197FC</item>
+    </style>
+    <style name="AppTheme_dark_teal" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF0B0E14</item>
+        <item name="android:statusBarColor">#FF0B0E14</item>
+        <item name="android:navigationBarColor">#FF0B0E14</item>
+        <item name="android:colorAccent">#FF3DDBC8</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_dark_teal</item>
+    </style>
+    <style name="AppDialog_dark_teal" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_dark</item>
+        <item name="android:colorAccent">#FF3DDBC8</item>
+    </style>
+    <style name="AppTheme_dark_green" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF0B0E14</item>
+        <item name="android:statusBarColor">#FF0B0E14</item>
+        <item name="android:navigationBarColor">#FF0B0E14</item>
+        <item name="android:colorAccent">#FF5BE08A</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_dark_green</item>
+    </style>
+    <style name="AppDialog_dark_green" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_dark</item>
+        <item name="android:colorAccent">#FF5BE08A</item>
+    </style>
+    <style name="AppTheme_dark_orange" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF0B0E14</item>
+        <item name="android:statusBarColor">#FF0B0E14</item>
+        <item name="android:navigationBarColor">#FF0B0E14</item>
+        <item name="android:colorAccent">#FFFF9A5C</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_dark_orange</item>
+    </style>
+    <style name="AppDialog_dark_orange" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_dark</item>
+        <item name="android:colorAccent">#FFFF9A5C</item>
+    </style>
+    <style name="AppTheme_dark_rose" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF0B0E14</item>
+        <item name="android:statusBarColor">#FF0B0E14</item>
+        <item name="android:navigationBarColor">#FF0B0E14</item>
+        <item name="android:colorAccent">#FFFF7A93</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_dark_rose</item>
+    </style>
+    <style name="AppDialog_dark_rose" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_dark</item>
+        <item name="android:colorAccent">#FFFF7A93</item>
+    </style>
+    <style name="AppTheme_black_blue" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF000000</item>
+        <item name="android:statusBarColor">#FF000000</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+        <item name="android:colorAccent">#FF5B9BFF</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_black_blue</item>
+    </style>
+    <style name="AppDialog_black_blue" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_black</item>
+        <item name="android:colorAccent">#FF5B9BFF</item>
+    </style>
+    <style name="AppTheme_black_violet" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF000000</item>
+        <item name="android:statusBarColor">#FF000000</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+        <item name="android:colorAccent">#FFB197FC</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_black_violet</item>
+    </style>
+    <style name="AppDialog_black_violet" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_black</item>
+        <item name="android:colorAccent">#FFB197FC</item>
+    </style>
+    <style name="AppTheme_black_teal" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF000000</item>
+        <item name="android:statusBarColor">#FF000000</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+        <item name="android:colorAccent">#FF3DDBC8</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_black_teal</item>
+    </style>
+    <style name="AppDialog_black_teal" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_black</item>
+        <item name="android:colorAccent">#FF3DDBC8</item>
+    </style>
+    <style name="AppTheme_black_green" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF000000</item>
+        <item name="android:statusBarColor">#FF000000</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+        <item name="android:colorAccent">#FF5BE08A</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_black_green</item>
+    </style>
+    <style name="AppDialog_black_green" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_black</item>
+        <item name="android:colorAccent">#FF5BE08A</item>
+    </style>
+    <style name="AppTheme_black_orange" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF000000</item>
+        <item name="android:statusBarColor">#FF000000</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+        <item name="android:colorAccent">#FFFF9A5C</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_black_orange</item>
+    </style>
+    <style name="AppDialog_black_orange" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_black</item>
+        <item name="android:colorAccent">#FFFF9A5C</item>
+    </style>
+    <style name="AppTheme_black_rose" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF000000</item>
+        <item name="android:statusBarColor">#FF000000</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+        <item name="android:colorAccent">#FFFF7A93</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog_black_rose</item>
+    </style>
+    <style name="AppDialog_black_rose" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg_black</item>
+        <item name="android:colorAccent">#FFFF7A93</item>
+    </style>
+</resources>

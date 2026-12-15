@@ -12,7 +12,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: python pc/stamp_build.py
-      - run: pip install pyinstaller
+      - run: pip install pyinstaller pillow
       - run: pyinstaller --onefile --windowed --name PCRemote2 --icon pc/icon.ico pc/pc_app.py
       - uses: actions/upload-artifact@v4
         with:
