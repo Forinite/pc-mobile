@@ -41,6 +41,9 @@ import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
+/** One project update on the PC (a zip being extracted into a project, then committed and pushed). */
+data class AuJob(val id: Int, val zip: String, val project: String, val needMsg: Boolean, val state: String, val status: String)
+
 /** What the PC last reported about itself (it reports every 5 seconds). */
 data class PcStatus(
     val known: Boolean,              // the PC has reported at least once
@@ -62,6 +65,8 @@ data class PcStatus(
     val cursorOn: Boolean = true,    // remote cursor with a name tag
     val name: String = "",
     val quickBar: Boolean = false,   // the Quick bar is showing on the PC
+    val auProjects: List<Pair<String, Boolean>> = emptyList(),   // registered projects and whether each updates automatically
+    val auJobs: List<AuJob> = emptyList(),                        // project updates that are not finished
 ) {
     companion object {
         val UNKNOWN = PcStatus(false, false, null, null, false, null, false, 15, false, false, false)
@@ -166,6 +171,9 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
     private lateinit var overlaySwitch: Switch
     private lateinit var delayInput: EditText
     private lateinit var awakeSwitch: Switch
+    private lateinit var puHost: LinearLayout
+    private var puSig = "\u0000"
+    private val puTyped = HashMap<Int, String>()      // what was typed for each waiting update, kept while the list redraws
     private lateinit var connSwitch: Switch
     private lateinit var connLine: TextView
     private lateinit var lidSwitch: Switch
@@ -380,28 +388,14 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         }
         aw.addView(lidSwitch)
 
-        // ---- project updates: answer the PC's "commit message?" question from the phone ----
+        // ---- project updates: projects, where each new zip goes, and the commit message - all from here ----
         val pu = section("Project updates",
-            "When the PC extracts a new zip into a project (Projects tab on the PC) it needs a commit message before it pushes. If you are not at the PC, type it here: it answers the oldest update that is waiting. Leave it empty and tap \"Use the default\" to let the PC write one.")
-        val msgInput = EditText(activity).apply {
-            hint = "Commit message"; maxLines = 3
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-        }
-        Ui.styleField(msgInput); msgInput.minHeight = dp(44)
-        pu.addView(msgInput, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(6) })
-        val puRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        puRow.addView(UiButton(activity, UiKind.PRIMARY, radiusDp = 14).apply {
-            text = "Send message"
-            setOnClickListener {
-                val m = msgInput.text.toString().trim()
-                if (m.isEmpty()) toast("Type a commit message first.")
-                else { send("autoupdate:msg:$m", "commit message: $m"); msgInput.setText("") }
-            }
-        }, LinearLayout.LayoutParams(0, dp(46), 1f))
-        puRow.addView(UiButton(activity, UiKind.OUTLINE, radiusDp = 14).apply {
-            text = "Use the default"; setOnClickListener { send("autoupdate:skip", "use the default commit message") }
-        }, LinearLayout.LayoutParams(0, dp(46), 1f).apply { leftMargin = dp(8) })
-        pu.addView(puRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+            "Projects are set up on the PC (Projects tab) or added here from a shared folder. An Automatic project is updated from any new zip whose first folder has its name: the PC extracts it, asks for a commit message and pushes. While an update waits you can choose its project and type the message here instead of at the PC.")
+        puHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        pu.addView(puHost, LinearLayout.LayoutParams(match, wrap))
+        pu.addView(UiButton(activity, UiKind.OUTLINE, radiusDp = 14).apply { text = "Add a project from a shared folder…"; setOnClickListener { addProjectDialog() } },
+            LinearLayout.LayoutParams(match, dp(44)).apply { topMargin = dp(10) })
+        renderProjects(PcStatus.UNKNOWN)
 
         // ---- quick bar ----
         val qb = section("Quick bar",
@@ -497,6 +491,8 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             lockArmed = o.optBoolean("lk"), lockEngaged = o.optBoolean("lke"), lockIdle = o.optInt("lki", 120),
             streaming = o.optBoolean("st"), cursorOn = o.optBoolean("cu", true), name = o.optString("nm", ""),
             quickBar = o.optBoolean("qb"),
+            auProjects = o.optJSONArray("aup")?.let { a -> (0 until a.length()).mapNotNull { i -> a.optJSONArray(i)?.let { r -> Pair(r.optString(0), r.optInt(1) == 1) } } } ?: emptyList(),
+            auJobs = o.optJSONArray("auj")?.let { a -> (0 until a.length()).mapNotNull { i -> a.optJSONArray(i)?.let { r -> AuJob(r.optInt(0), r.optString(1), r.optString(2), r.optInt(3) == 1, r.optString(4), r.optString(5)) } } } ?: emptyList(),
         )
     }
 
@@ -516,8 +512,87 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         }
     }
 
+    private fun addProjectDialog() {
+        val box = EditText(activity).apply { hint = "Full folder path on the PC, e.g. C:\\Users\\me\\projects\\my-app"; inputType = android.text.InputType.TYPE_CLASS_TEXT }
+        Ui.styleField(box)
+        AlertDialog.Builder(activity).setTitle("Add a project").setMessage("The folder must be a git repository inside a folder shared from the PC.")
+            .setView(box).setPositiveButton("Add") { _, _ ->
+                val p = box.text.toString().trim()
+                if (p.isNotEmpty()) send("autoupdate:add:$p", "add project $p")
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    /** Redraw the projects and the waiting updates (only when something changed, so typing is not interrupted). */
+    private fun renderProjects(s: PcStatus) {
+        val sig = s.auProjects.joinToString("|") { "${it.first}:${it.second}" } + "#" + s.auJobs.joinToString("|") { "${it.id}:${it.project}:${it.needMsg}:${it.state}:${it.status}" }
+        if (sig == puSig) return
+        puSig = sig
+        puHost.removeAllViews()
+        val match = LinearLayout.LayoutParams.MATCH_PARENT
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        if (s.auProjects.isEmpty()) puHost.addView(label(if (s.known) "No projects yet." else "Waiting for the PC to report.", 13f, Ui.muted))
+        for ((name, auto) in s.auProjects) {
+            val sw = switchRow("$name  -  automatic")
+            updating = true; sw.isChecked = auto; updating = false
+            sw.setOnCheckedChangeListener { _, on -> if (!updating) send("autoupdate:auto:$name:${if (on) "on" else "off"}", "$name automatic ${if (on) "on" else "off"}") }
+            puHost.addView(sw)
+        }
+        for (j in s.auJobs) {
+            val card = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = Ui.shape(Ui.chip, Ui.dpf(activity, 14))
+            }
+            card.addView(label(j.zip, 14f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
+            card.addView(label(j.status, 12f, Ui.muted))
+            val choose = UiButton(activity, UiKind.TONAL, compact = true, radiusDp = 12).apply {
+                text = if (j.project.isEmpty()) "Choose the project…" else "Project: ${j.project}  ▾"
+                setOnClickListener {
+                    val names = s.auProjects.map { it.first }
+                    if (names.isEmpty()) toast("No projects yet.")
+                    else AlertDialog.Builder(activity).setTitle("Update which project?").setItems(names.toTypedArray()) { _, k ->
+                        send("autoupdate:target:${j.id}:${names[k]}", "${j.zip} -> ${names[k]}")
+                    }.show()
+                }
+            }
+            card.addView(choose, LinearLayout.LayoutParams(wrap, dp(40)).apply { topMargin = dp(8) })
+            val askMsg = j.needMsg || j.state == "unmatched" || j.project.isEmpty()
+            val input = EditText(activity).apply {
+                hint = "Commit message"; maxLines = 3
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                setText(puTyped[j.id] ?: "")
+                addTextChangedListener(object : android.text.TextWatcher {
+                    override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                    override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                    override fun afterTextChanged(e: android.text.Editable?) { puTyped[j.id] = e.toString() }
+                })
+            }
+            Ui.styleField(input); input.minHeight = dp(44)
+            if (askMsg) card.addView(input, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+            val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            if (askMsg) {
+                row.addView(UiButton(activity, UiKind.PRIMARY, compact = true, radiusDp = 12).apply {
+                    text = "Send message"
+                    setOnClickListener {
+                        val m = input.text.toString().trim()
+                        if (m.isEmpty()) toast("Type a commit message first.")
+                        else { send("autoupdate:jmsg:${j.id}:$m", "commit message: $m"); puTyped.remove(j.id) }
+                    }
+                }, LinearLayout.LayoutParams(0, dp(40), 1f))
+                row.addView(UiButton(activity, UiKind.OUTLINE, compact = true, radiusDp = 12).apply {
+                    text = "Default"; setOnClickListener { send("autoupdate:jskip:${j.id}", "default commit message") }
+                }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { leftMargin = dp(8) })
+            }
+            row.addView(UiButton(activity, UiKind.TEXT, compact = true, radiusDp = 12).apply {
+                text = "Cancel"; setOnClickListener { send("autoupdate:cancel:${j.id}", "cancel update ${j.zip}") }
+            }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { leftMargin = dp(8) })
+            card.addView(row, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+            puHost.addView(card, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
+        }
+    }
+
     private fun applyStatus(s: PcStatus) {
         status = s
+        renderProjects(s)
         chips.update(s)
         host.onStatus(s)
         offlineNote.visibility = if (s.online) View.GONE else View.VISIBLE

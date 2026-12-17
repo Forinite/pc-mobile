@@ -323,3 +323,7 @@ Where zips come from: (a) any zip that **appears in the watched folder** (defaul
 Not at the PC? **Tools -> Project updates** on the phone sends the message (`autoupdate:msg:<text>` answers the oldest waiting update, `autoupdate:skip` uses "Update <project> from <zip>"). The PC settings row *If I do not type a commit message within N seconds* chooses between waiting (0, default) and using the default message.
 
 Limits: files that were deleted in the new zip are not deleted from the folder (only added/overwritten); if the folder already had uncommitted changes they are included in the commit (the result line says so).
+
+### Project updates from the phone
+
+Tools -> **Project updates** (needs the v0.19 PC app): lists the PC's projects with an *automatic* switch each, every unfinished update (zip name, what it is doing), a **project chooser** per update (also for a phone-downloaded zip that matched nothing: it waits there until you pick a project), the **commit message** box with *Send message* / *Default* / *Cancel*, and **Add a project from a shared folder** (must be a git repository inside the folders shared from the PC). Underneath these are simple text commands answered by the PC: `autoupdate:status`, `msg:<text>` / `skip` (oldest waiting), `jmsg:<id>:<text>`, `jskip:<id>`, `cancel:<id>`, `target:<id>:<project>`, `auto:<project>:<on|off>`, `add:<folder>`.

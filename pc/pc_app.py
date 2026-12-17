@@ -2042,18 +2042,26 @@ def act_name(arg):
 
 class AutoState:
     mgr = None              # the autoupdate.Updater, set by the app
+    changed = staticmethod(lambda: None)    # the app saves the project list and redraws it
 
 
 def act_autoupdate(arg):
-    """autoupdate:status  /  autoupdate:msg:<commit message>  /  autoupdate:skip
-    msg answers the OLDEST update that is waiting for its commit message (so it can be typed from the phone); skip uses the default message."""
+    """autoupdate:status | msg:<text> (oldest waiting) | skip | jmsg:<id>:<text> | jskip:<id> | cancel:<id>
+       target:<id>:<project> | auto:<project>:<on|off> | add:<folder>
+    Everything the phone can do with the project updates; the PC does the work."""
     mgr = AutoState.mgr
     if mgr is None:
         return Result(False, "automatic project updates are not ready yet")
     op, _, rest = (arg or "").partition(":")
     op = op.strip().lower()
+    usage = "usage: autoupdate:status, msg:<text>, skip, jmsg:<id>:<text>, jskip:<id>, cancel:<id>, target:<id>:<project>, auto:<project>:<on|off>, add:<folder>"
+
+    def job_id(text):
+        text = text.strip().lstrip("#")
+        return int(text) if text.isdigit() else None
+
     if op == "status":
-        live = [mgr.jobs[i] for i in mgr.order if mgr.jobs[i].state in ("new", "running", "need_message")]
+        live = mgr.active()
         if not live:
             return Result(True, "No project update is running")
         return Result(True, "; ".join(f"#{j.id} {j.zipname}: {j.status}" + (" (needs a commit message)" if j.project is not None and j.message is None else "") for j in live[:6]))
@@ -2065,7 +2073,55 @@ def act_autoupdate(arg):
     if op == "skip":
         job = mgr.answer_oldest("")
         return Result(True, f"Using the default commit message for {job.zipname}") if job else Result(False, "no update is waiting for a commit message")
-    return Result(False, "usage: autoupdate:status, autoupdate:msg:<commit message> or autoupdate:skip")
+    if op == "jmsg":
+        sid, _, text = rest.partition(":")
+        jid = job_id(sid)
+        if jid is None or not text.strip() or not mgr.set_message(jid, text):
+            return Result(False, "that update is not waiting for a message")
+        return Result(True, f"Commit message set: {mgr.jobs[jid].message}")
+    if op == "jskip":
+        jid = job_id(rest)
+        return Result(True, "Using the default commit message") if jid is not None and mgr.set_message(jid, "") else Result(False, "no such update")
+    if op == "cancel":
+        jid = job_id(rest)
+        if jid is None or jid not in mgr.jobs:
+            return Result(False, "no such update")
+        mgr.cancel(jid, "cancelled from the phone")
+        return Result(True, "Update cancelled")
+    if op == "target":
+        sid, _, name = rest.partition(":")
+        jid = job_id(sid)
+        if jid is None:
+            return Result(False, usage)
+        ok, text = mgr.retarget(jid, name)
+        return Result(ok, ("Target set: " if ok else "Could not set the target: ") + text)
+    if op == "auto":
+        name, _, state = rest.rpartition(":")
+        if state.strip().lower() not in ("on", "off"):
+            return Result(False, usage)
+        p = mgr.find_project(name)
+        if p is None:
+            return Result(False, "no project called " + name.strip())
+        p["auto"] = state.strip().lower() == "on"
+        AutoState.changed()
+        return Result(True, f"{p['name']}: automatic update is {'ON' if p['auto'] else 'off'}")
+    if op == "add":
+        path = rest.strip()
+        if len(path) == 2 and path[1] == ":":
+            path += "\\"
+        if not os.path.isabs(path) or not os.path.isdir(path):
+            return Result(False, "use the full path of an existing folder")
+        path = os.path.abspath(path)
+        if not FsState.allows(path):
+            return Result(False, "that folder is outside the folders shared from the PC (" + FsState.shared_text() + ")")
+        if not os.path.isdir(os.path.join(path, ".git")):
+            return Result(False, "that folder is not a git repository (no .git folder)")
+        if any(os.path.normcase(q["folder"]) == os.path.normcase(os.path.normpath(path)) for q in mgr.get_projects()):
+            return Result(False, "that folder is already a project")
+        mgr.get_projects().append(autoupdate.new_project(path))
+        AutoState.changed()
+        return Result(True, f"Project '{os.path.basename(path)}' added (automatic is off - turn it on to use it)")
+    return Result(False, usage)
 
 
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
@@ -2440,6 +2496,7 @@ class App(tk.Tk):
         self.au = autoupdate.Updater(lambda: self.au_projects, lambda kind, snap: self.events.put(("autoupd", None, (kind, snap))),
                                      wait_s=lambda: int(self.cfg.get("au_wait", 0) or 0))
         AutoState.mgr = self.au
+        AutoState.changed = self._au_changed
         self.au_dialogs = {}
         self.au_watcher = None
         self.zip_busy, self.zip_err_shown, self.tick_n = False, False, 0
@@ -4893,7 +4950,9 @@ class App(tk.Tk):
                 "lk": InputLock.armed, "lke": InputLock.engaged, "lki": InputLock.idle_s,
                 "lkm": self.manual_until is not None, "lkr": self.manual_left(), "rc": bool(self.rc_host and self.rc_host.session),
                 "st": self.stream_thread is not None and self.stream_thread.is_alive(), "stp": self.stream_preset,
-                "cu": self.cursor_on, "nm": self.remote_name}
+                "cu": self.cursor_on, "nm": self.remote_name,
+                "aup": [[p["name"], 1 if p.get("auto") else 0] for p in self.au_projects[:12]],
+                "auj": [[j.id, j.zipname[:40], j.pname if j.project else "", 1 if (j.project is not None and j.message is None) else 0, j.state, j.status[:60]] for j in self.au.active()[:6]]}
 
     def heartbeat(self):
         self.hb_next = time.time() + HEARTBEAT_S
@@ -5007,6 +5066,12 @@ class App(tk.Tk):
             self.au_jobs.column(col, width=width, minwidth=50, stretch=stretch, anchor="w")
         self.au_jobs.pack(fill="both", expand=True)
         self.au_render()
+
+    def _au_changed(self):
+        """Called from a worker thread: the project list changed."""
+        self.cfg["au_projects"] = self.au_projects
+        save_cfg(self.cfg)
+        self.events.put(("autoupd", None, ("projects", {})))
 
     def au_save(self):
         self.cfg["au_projects"] = self.au_projects
@@ -5126,8 +5191,12 @@ class App(tk.Tk):
             self.au.arrived(path, manual=True)
 
     def au_event(self, kind, snap):
+        self.hb_force = True                               # the phone sees the change within a moment
+        if kind == "projects":
+            self.au_render()
+            return
         iid = str(snap["id"])
-        if kind in ("job", "ask", "done"):
+        if kind in ("job", "ask", "done") and snap["state"] != "cancelled" or kind == "done":
             vals = (snap["zip"], snap["project"], snap["status"])
             if self.au_jobs.exists(iid):
                 self.au_jobs.item(iid, values=vals)
@@ -5409,7 +5478,7 @@ class App(tk.Tk):
                 raise RuntimeError("this is not a valid zip file")
             os.replace(tmp, final)
             tmp = None
-            self.au.arrived(final, au_job)               # looks inside, and (for an automatic project) extracts, commits and pushes
+            self.au.arrived(final, au_job, ask_target=True)               # looks inside, and (for an automatic project) extracts, commits and pushes
             sent = self._zip_status(url, key, room, zid, "downloaded", final)
             self.events.put(("zip_done", room, (zid, True, f"Downloaded {name} ({fmt_size(written)}) to {final}"
                                                 + ("" if sent else " (could not tell the phone - no connection)"), f"Downloaded {name}")))

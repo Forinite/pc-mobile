@@ -118,4 +118,26 @@ w.step(); ok(not any(g[0] == "arr" for g in got), "existing zips are baseline")
 shutil.copy(z2, os.path.join(wd, "new.zip"))
 w.step(); ok(not any(g[0] == "arr" for g in got), "first look at a new file: not yet (could still be downloading)")
 w.step(); ok(any(g == ("arr", os.path.join(wd, "new.zip")) for g in got), "second look, same size: handed over")
+
+# phone-downloaded zip that matches nothing -> stays as "unmatched", a target can be chosen, then it runs
+proj["auto"] = True
+zodd = mkzip("whatever.zip", "weird-folder", {"README.md": "from odd zip"})
+fin = []
+u4 = au.Updater(lambda: projects, lambda k, snap: fin.append(snap) if k == "done" else None)
+jid = u4.arrived(zodd, ask_target=True)
+t0 = time.time()
+while u4.jobs[jid].state != "unmatched" and time.time() - t0 < 10: time.sleep(0.05)
+ok(u4.jobs[jid].state == "unmatched" and jid in [j.id for j in u4.active()], "unmatched job is kept for choosing")
+ok(not u4.retarget(jid, "nope")[0], "unknown project refused")
+ok(u4.retarget(jid, "PC-Remote-MVP")[0], "target chosen (case-insensitive)")
+ok(u4.answer_oldest("Forced target").id == jid, "message for it")
+t0 = time.time()
+while not fin and time.time() - t0 < 20: time.sleep(0.05)
+ok(fin and fin[0]["state"] == "done", "forced job done: " + (fin[0]["result"] if fin else "?"))
+ok(open(os.path.join(work, "README.md")).read() == "from odd zip", "extracted from the odd first folder")
+ok(not u4.retarget(jid, "pc-remote-mvp")[0], "finished job cannot be retargeted")
+# early guess then retarget before the zip arrives
+u5 = au.Updater(lambda: projects, lambda k, snap: None)
+j5 = u5.expect("pc-remote-mvp-v9.zip")
+ok(u5.retarget(j5, "other")[0] and u5.jobs[j5].project["name"] == "other", "retarget an early job")
 print("autoupdate OK")

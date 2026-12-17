@@ -178,6 +178,10 @@ class Job:
         self.message = None
         self.msg_event = threading.Event()
         self.prompted = False
+        self.forced = False                   # the target was chosen by hand: no content check
+        self.started = False                  # extraction has begun: the target can no longer change
+        self.info = None
+        self.ask_target = False
         self.result = ""
         self.created = time.time()
 
@@ -188,7 +192,7 @@ class Job:
     def snapshot(self):
         return {"id": self.id, "zip": self.zipname, "project": self.pname if self.project else "", "status": self.status, "state": self.state,
                 "message": self.message, "need_message": self.project is not None and self.message is None and self.state in ("new", "running", "need_message"),
-                "result": self.result}
+                "result": self.result, "unmatched": self.state == "unmatched"}
 
 
 class Updater:
@@ -233,6 +237,10 @@ class Updater:
         return [self.jobs[i] for i in self.order if self.jobs[i].project is not None and self.jobs[i].message is None
                 and self.jobs[i].state in ("new", "running", "need_message")]
 
+    def active(self):
+        """Updates that are not finished (including the ones waiting for a project to be chosen)."""
+        return [self.jobs[i] for i in self.order if self.jobs[i].state in ("new", "running", "need_message", "unmatched")]
+
     def mark_handled(self, path):
         try:
             self.handled[os.path.normcase(os.path.abspath(path))] = os.path.getmtime(path)
@@ -248,7 +256,7 @@ class Updater:
     # ---- the commit message ----
     def set_message(self, jid, text):
         job = self.jobs.get(jid)
-        if job is None:
+        if job is None or job.state in ("done", "failed", "cancelled"):
             return False
         msg = gitops.clean_message(text) if (text or "").strip() else ""
         job.message = msg or self.default_message(job)
@@ -288,7 +296,7 @@ class Updater:
         self._ask(job)
         return job.id
 
-    def arrived(self, path, jid=None, manual=False):
+    def arrived(self, path, jid=None, manual=False, ask_target=False):
         """A zip file is now complete on disk. Returns the job id (or None when it is not for any project / is not automatic)."""
         self.mark_handled(path)
         name = os.path.basename(path)
@@ -296,6 +304,7 @@ class Updater:
         if job is None:
             job = self._new(name, None, path)
         job.path, job.zipname = path, name
+        job.ask_target = ask_target or manual
         self._intake.put((job, manual))
         return job.id
 
@@ -312,20 +321,29 @@ class Updater:
     def _prepare(self, job, manual):
         projects = self.get_projects()
         p, info, note = match(projects, job.path)
-        if p is None or (not p.get("auto") and not manual):
-            if p is None and not manual:
-                pass
-            if job.project is not None or manual:
-                self.cancel(job.id, "not used: " + (note or f"'{p['name']}' is not set to update automatically"))
+        job.info = info
+        if job.forced and job.project is not None:
+            p, note = job.project, ""                           # chosen by hand: the zip only needs a single first folder
+            if not info or not info["root"]:
+                return self._fail(job, "the zip has no single first folder to extract from")
+        elif p is None or (not p.get("auto") and not manual):
+            if job.project is not None or job.ask_target:
+                # an automatic project was expected / the zip came from the phone: keep the job so a target can be chosen
+                job.project = None if p is None else job.project
+                job.state = "unmatched"
+                job.result = ""
+                self._set(job, "no automatic project matches (" + (note or "not automatic") + ") - choose a project", "unmatched")
             else:
                 job.state = "cancelled"                         # an unrelated zip: stay quiet
                 self.jobs.pop(job.id, None)
                 if job.id in self.order:
                     self.order.remove(job.id)
             return
-        if job.project is not None and job.project is not p and job.project["name"] != p["name"]:
-            job.message = job.message                           # the early guess was wrong: keep a typed message, new target
         job.project = p
+        self._enqueue(job)
+
+    def _enqueue(self, job):
+        p = job.project
         job.state = "running"
         self._set(job, f"matched {p['name']}")
         self._ask(job)
@@ -333,7 +351,32 @@ class Updater:
         if q is None:
             q = self._queues[p["name"]] = queue.Queue()
             threading.Thread(target=self._worker, args=(q,), daemon=True).start()
-        q.put((job, info))
+        q.put((job, job.info))
+
+    def find_project(self, name):
+        n = (name or "").strip().lower()
+        for p in self.get_projects():
+            if p["name"].lower() == n:
+                return p
+        return None
+
+    def retarget(self, jid, pname):
+        """Choose (or change) the project a waiting update goes to. Works until its extraction has started."""
+        job = self.jobs.get(jid)
+        p = self.find_project(pname)
+        if job is None:
+            return False, "no such update"
+        if p is None:
+            return False, "no project called " + pname
+        if job.started or job.state in ("done", "failed", "cancelled"):
+            return False, "that update has already started"
+        job.project, job.forced = p, True
+        if job.state == "unmatched":
+            self._enqueue(job)
+        else:
+            self._set(job, f"target: {p['name']}")
+            self._ask(job)
+        return True, f"{job.zipname} -> {p['name']}"
 
     def _worker(self, q):
         while True:
@@ -348,6 +391,7 @@ class Updater:
     def _run(self, job, info):
         if job.state == "cancelled":
             return
+        job.started = True
         p = job.project
         folder = p["folder"]
         if not os.path.isdir(folder):
