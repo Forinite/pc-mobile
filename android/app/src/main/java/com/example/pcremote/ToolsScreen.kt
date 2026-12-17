@@ -27,6 +27,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
@@ -61,8 +62,6 @@ data class PcStatus(
     val cursorOn: Boolean = true,    // remote cursor with a name tag
     val name: String = "",
     val quickBar: Boolean = false,   // the Quick bar is showing on the PC
-    val lockManual: Boolean = false, // "Lock now" is holding the PC
-    val lockLeft: Int = 0,           // seconds left of "Lock now" (-1 = until unlocked)
 ) {
     companion object {
         val UNKNOWN = PcStatus(false, false, null, null, false, null, false, 15, false, false, false)
@@ -83,8 +82,10 @@ interface ToolsHost {
     fun setQuickShown(on: Boolean)
     /** Called (UI thread) whenever a new status arrived, so other screens can show the small indicators too. */
     fun onStatus(status: PcStatus)
-    /** Show a short message (bottom bar of the app). */
-    fun say(msg: String)
+    /** Live (fast open connection) or Classic (the 2-second database way). */
+    fun connLive(): Boolean
+    fun setConnLive(on: Boolean)
+    fun connInfo(): String
 }
 
 /** Two small indicators: is the PC online, is it charging. */
@@ -162,18 +163,19 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
 
     private lateinit var stateLine: TextView
     private lateinit var offlineNote: TextView
-    private lateinit var overlaySwitch: SwitchRow
+    private lateinit var overlaySwitch: Switch
     private lateinit var delayInput: EditText
-    private lateinit var awakeSwitch: SwitchRow
-    private lateinit var lidSwitch: SwitchRow
-    private lateinit var quickPcSwitch: SwitchRow
-    private lateinit var quickPhoneSwitch: SwitchRow
-    private lateinit var screenSwitch: SwitchRow
-    private lateinit var lockSwitch: SwitchRow
+    private lateinit var awakeSwitch: Switch
+    private lateinit var connSwitch: Switch
+    private lateinit var connLine: TextView
+    private lateinit var lidSwitch: Switch
+    private lateinit var quickPcSwitch: Switch
+    private lateinit var quickPhoneSwitch: Switch
+    private lateinit var screenSwitch: Switch
+    private lateinit var lockSwitch: Switch
     private lateinit var lockIdleInput: EditText
     private lateinit var lockLine: TextView
-    private val lockChips = ArrayList<UiButton>()
-    private lateinit var cursorSwitch: SwitchRow
+    private lateinit var cursorSwitch: Switch
     private lateinit var nameInput: EditText
     private lateinit var progressText: TextView
     private lateinit var progressBar: ProgressBar
@@ -201,7 +203,14 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
 
     fun onResume() { resumed = true; ui.removeCallbacks(tick); ui.post(tick) }
     fun onPause() { resumed = false; ui.removeCallbacks(tick) }
-    fun onShown(visible: Boolean) { visibleNow = visible; if (visible) refreshNow() }
+    fun onShown(visible: Boolean) { visibleNow = visible; if (visible) { refreshNow(); refreshConn() } }
+
+    /** Update the Connection card (Live or Classic, and how it is going). */
+    fun refreshConn() {
+        if (!::connLine.isInitialized) return
+        connLine.text = host.connInfo()
+        if (connSwitch.isChecked != host.connLive()) { updating = true; connSwitch.isChecked = host.connLive(); updating = false }
+    }
 
     /** Paired with a different PC: forget everything about the old one. */
     fun onRoomChanged() {
@@ -216,22 +225,39 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
     // ---------------- layout ----------------
 
     private fun dp(v: Int) = (v * activity.resources.displayMetrics.density).toInt()
-    private fun toast(msg: String) = host.say(msg)
+    private fun toast(msg: String) = Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
 
     private fun label(t: String, size: Float = 14f, color: Int = Ui.text) = TextView(activity).apply { text = t; textSize = size; setTextColor(color) }
 
-    /** A heading, then one rounded card; the long explanation is folded away behind "What is this?". */
+    /** A bold heading with a muted hint, then a rounded card; the rows added to the card are separated by hairlines. */
     private fun section(title: String, hint: String): LinearLayout {
         val match = LinearLayout.LayoutParams.MATCH_PARENT
         val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
-        content.addView(sectionTitle(activity, title), LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(22); leftMargin = dp(4) })
-        val card = Ui.card(activity, 20, 16)
-        card.addView(FoldNote(activity, hint, "What is this?"))
+        val head = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), 0, dp(4), 0) }
+        head.addView(label(title, 15f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+        head.addView(label(hint, 12f, Ui.muted).apply { setPadding(0, dp(2), 0, 0) })
+        content.addView(head, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(18) })
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.shape(Ui.surface, Ui.dpf(activity, 18), Ui.line, dp(1))
+            setPadding(dp(16), dp(4), dp(16), dp(12))
+            showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+            dividerDrawable = GradientDrawable().apply { setColor(Ui.line); setSize(0, dp(1)) }
+        }
         content.addView(card, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
         return card
     }
 
-    private fun switchRow(text: String): SwitchRow = SwitchRow(activity, text)
+    private fun switchRow(text: String): Switch = Switch(activity).apply {
+        this.text = text
+        textSize = 14f
+        setTextColor(Ui.text)
+        setPadding(0, dp(12), 0, dp(12))
+        val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+        val off = if (Ui.dark) 0xFF3A4350.toInt() else 0xFFCBD5E1.toInt()
+        thumbTintList = ColorStateList(states, intArrayOf(Color.WHITE, Color.WHITE))
+        trackTintList = ColorStateList(states, intArrayOf(Ui.primary, off))
+    }
 
     private fun build() {
         val match = LinearLayout.LayoutParams.MATCH_PARENT
@@ -249,6 +275,16 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             setPadding(0, dp(4), 0, 0); visibility = View.GONE
         }
         content.addView(offlineNote, LinearLayout.LayoutParams(match, wrap))
+
+        // ---- connection ----
+        val cn = section("Connection",
+            "Live keeps one open connection to the PC while this app is on screen: buttons act at once and the Live view is a real stream. Classic is the original way: commands wait in the database and the PC picks them up about every 2 seconds. If Live is not available (older PC app, PC offline) the app quietly uses Classic. Switch whenever you like.")
+        connSwitch = switchRow("Fast Live connection")
+        connSwitch.isChecked = host.connLive()
+        connSwitch.setOnCheckedChangeListener { _, on -> if (!updating) host.setConnLive(on) }
+        cn.addView(connSwitch)
+        connLine = label(host.connInfo(), 12f, Ui.muted).apply { setPadding(0, dp(4), 0, 0) }
+        cn.addView(connLine)
 
         // ---- idle overlay ----
         val ov = section("Idle overlay",
@@ -292,19 +328,6 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             if (!updating) send(if (on) "lock:on" else "lock:off", "input lock " + if (on) "on" else "off")
         }
         rc.addView(lockSwitch)
-        rc.addView(divider(activity), LinearLayout.LayoutParams(match, 1).apply { topMargin = dp(6); bottomMargin = dp(10) })
-        rc.addView(label("Lock the PC now", 14f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        rc.addView(label("Locks its keyboard and mouse right away, for as long as you pick - even while you are not sending anything.", 12f, Ui.muted).apply { setPadding(0, dp(2), 0, dp(8)) })
-        val holdRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        for ((t, cmd) in listOf("15 min" to "lock:hold:15", "1 h" to "lock:hold:60", "2 h" to "lock:hold:120", "4 h" to "lock:hold:240", "Until I unlock" to "lock:hold")) {
-            val b = UiButton(activity, UiKind.CHIP, compact = true, radiusDp = 18).apply { text = t; setOnClickListener { send(cmd, "lock now: $t") } }
-            lockChips.add(b)
-            holdRow.addView(b, LinearLayout.LayoutParams(wrap, dp(36)).apply { rightMargin = dp(8) })
-        }
-        rc.addView(chipScroller(activity, holdRow))
-        rc.addView(UiButton(activity, UiKind.TONAL, radiusDp = 14).apply { text = "Unlock the PC now"; setOnClickListener { send("lock:free", "unlock the PC") } },
-            LinearLayout.LayoutParams(match, dp(46)).apply { topMargin = dp(10) })
-        rc.addView(divider(activity), LinearLayout.LayoutParams(match, 1).apply { topMargin = dp(12); bottomMargin = dp(8) })
         val idleRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         idleRow.addView(label("Unlock after", 14f))
         lockIdleInput = EditText(activity).apply {
@@ -356,6 +379,29 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             if (!updating) send(if (on) "lid:on" else "lid:off", "lid closed: " + if (on) "keep running" else "sleep as normal")
         }
         aw.addView(lidSwitch)
+
+        // ---- project updates: answer the PC's "commit message?" question from the phone ----
+        val pu = section("Project updates",
+            "When the PC extracts a new zip into a project (Projects tab on the PC) it needs a commit message before it pushes. If you are not at the PC, type it here: it answers the oldest update that is waiting. Leave it empty and tap \"Use the default\" to let the PC write one.")
+        val msgInput = EditText(activity).apply {
+            hint = "Commit message"; maxLines = 3
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        Ui.styleField(msgInput); msgInput.minHeight = dp(44)
+        pu.addView(msgInput, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(6) })
+        val puRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        puRow.addView(UiButton(activity, UiKind.PRIMARY, radiusDp = 14).apply {
+            text = "Send message"
+            setOnClickListener {
+                val m = msgInput.text.toString().trim()
+                if (m.isEmpty()) toast("Type a commit message first.")
+                else { send("autoupdate:msg:$m", "commit message: $m"); msgInput.setText("") }
+            }
+        }, LinearLayout.LayoutParams(0, dp(46), 1f))
+        puRow.addView(UiButton(activity, UiKind.OUTLINE, radiusDp = 14).apply {
+            text = "Use the default"; setOnClickListener { send("autoupdate:skip", "use the default commit message") }
+        }, LinearLayout.LayoutParams(0, dp(46), 1f).apply { leftMargin = dp(8) })
+        pu.addView(puRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
 
         // ---- quick bar ----
         val qb = section("Quick bar",
@@ -450,7 +496,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             awakeOn = o.optBoolean("aw"), awakeScreen = o.optBoolean("awd"), lidKeep = o.optBoolean("lid"),
             lockArmed = o.optBoolean("lk"), lockEngaged = o.optBoolean("lke"), lockIdle = o.optInt("lki", 120),
             streaming = o.optBoolean("st"), cursorOn = o.optBoolean("cu", true), name = o.optString("nm", ""),
-            quickBar = o.optBoolean("qb"), lockManual = o.optBoolean("lkm"), lockLeft = o.optInt("lkr", 0),
+            quickBar = o.optBoolean("qb"),
         )
     }
 
@@ -470,8 +516,6 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         }
     }
 
-    private fun fmtLeft(sec: Int): String = if (sec >= 3600) "${sec / 3600} h ${(sec % 3600) / 60} min" else if (sec >= 60) "${(sec + 59) / 60} min" else "$sec s"
-
     private fun applyStatus(s: PcStatus) {
         status = s
         chips.update(s)
@@ -483,8 +527,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
         }
         lockLine.text = when {
             !s.known -> ""
-            s.lockManual -> "Locked by \"Lock now\"" + (if (s.lockLeft < 0) " until you unlock it." else " for another " + fmtLeft(s.lockLeft) + ".")
-            s.lockEngaged -> "Locked right now: the PC's own keyboard and mouse do nothing."
+            s.lockEngaged -> "🔒 Locked right now: the PC's own keyboard and mouse do nothing."
             s.lockArmed -> "Armed: it locks with your next command (mouse, click, keys, paste…)."
             else -> "Off: the PC can be used normally while you control it."
         }

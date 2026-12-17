@@ -306,15 +306,20 @@ The PC app watches its clipboard and uploads every new text copy (Ctrl+C anywher
 3. Press **Send clipboard now** on the PC (third toolbar row). The log then says either "Copied text sent to phone" or the exact reason it was not sent.
 4. Every reason for not sending is now written to the PC log (clipboard holds only an image, text marked private by a password manager, too long, clipboard locked by another program, ...). A locked clipboard is retried for about 3 seconds instead of the copy being dropped.
 
+## v0.19 - Live on the phone (old look kept)
 
-## v0.19 - phone redesign (design v2) and Live on the phone
+Tools -> **Connection**: the *Fast Live connection* switch. On: while the app is on screen it keeps one open Supabase Realtime connection to the PC, so buttons act at once and the Live view is a real stream (a small lightning mark shows next to LIVE). Off, or whenever the PC does not answer: Classic, the 2-second database way, exactly as before. The phone closes the connection when you leave the app. Needs the v0.19 PC app (commands from the live connection take the same road as polled ones). Free-plan Realtime allowance is about 2 million messages a month.
 
-**New look.** The whole phone app was redone: a screen-first Remote tab (the PC picture fills the page, with Shot/Live, status, camera and landscape buttons floating on it; below it Move / Click / Drag / Keyboard, a swipeable row of quick actions, and a one-line clipboard strip). Landscape is full-bleed with a slim floating rail (the "..." button opens more, the arrow folds it away). Files is one full-width list with a breadcrumb bar instead of three squeezed columns. Tools has grouped cards, sliding switches, folded explanations and new **Lock the PC now** buttons (15 min, 1 h, 2 h, 4 h, until I unlock, plus Unlock now). Icons are drawn in code, menus are bottom sheets, messages are a bottom bar, and everything has short animations and an optional tick of haptic feedback.
+## v0.19 - update a project from a zip (PC "Projects" tab)
 
-**Settings** (gear, top right): theme Auto / Light / Dark / Black (pure black for OLED), six accent colours, touch feedback, Live or Classic, Live picture quality, pairing and forgetting the PC, the activity log, version.
+Register a project folder (a git repository) on the PC: **Projects -> Add project**. A project remembers the name of the **first folder inside its zips** (e.g. `pc-remote-mvp`) and a few **marker files** (so a different project with the same folder name is not mixed up). Switch it to **Automatic** and then, whenever a new zip whose first folder matches shows up:
 
-**Live on the phone.** Settings -> Connection: *Live (fast)* keeps one open Supabase Realtime connection while the app is on screen: commands reach the PC at once and the Live view is a stream instead of 6 database requests a second. *Classic* is the old 2-second way and is always the fallback (older PC app, PC offline, connection lost). The pill in the top bar shows which one is active and the round-trip time. The connection is closed when the app goes to the background. Free-plan Realtime allowance is about 2 million messages a month.
+1. the PC extracts it straight into the project folder (the first folder's name is dropped, `.git` is never touched, files are swapped in safely);
+2. it asks for a **commit message** in a small window (it does not block anything; several can be open at once);
+3. it commits and pushes (never forced, never pulled; the usual login on the PC is used).
 
-**PC app.** Commands from the live connection now take the same road as polled ones (input lock, overlay, replies).
+Where zips come from: (a) any zip that **appears in the watched folder** (default: your Downloads folder; what is already there when the app starts is ignored); (b) a zip **the phone asks the PC to download**: the file *name* is recognised before the download finishes, so the message is asked at once and you can type it while it downloads; (c) **Use a zip now...** for one-off use (works even if the project is not Automatic). Several zips at once are handled in the order they arrived, one project at a time, each with its own message. A zip that does not match any Automatic project is ignored without a word. If the zip is identical to what is already there, nothing is committed.
 
-**Pillow.** `build_exe.bat` already installs it. If you build with GitHub Actions, add `pillow` to the pip install line of your workflow, for example `pip install pyinstaller pillow`.
+Not at the PC? **Tools -> Project updates** on the phone sends the message (`autoupdate:msg:<text>` answers the oldest waiting update, `autoupdate:skip` uses "Update <project> from <zip>"). The PC settings row *If I do not type a commit message within N seconds* chooses between waiting (0, default) and using the default message.
+
+Limits: files that were deleted in the new zip are not deleted from the folder (only added/overwritten); if the folder already had uncommitted changes they are included in the commit (the result line says so).

@@ -30,6 +30,7 @@ import zlib
 import struct
 import quick
 import quickbar
+import autoupdate
 import gitops
 import rcclassic
 import rcclient
@@ -52,13 +53,13 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.18"
+APP_VERSION = "0.19"
 # ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
 PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = ("control another PC from this PC (full-screen remote window), lock this PC now with a timer, drag and drop, git commit and push, quick bar (links, folders, terminals), keep running with the lid closed, screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
+FEATURES = ("update a project from a new zip (matching folder, extract, commit message, push), control another PC from this PC (full-screen remote window), lock this PC now with a timer, drag and drop, git commit and push, quick bar (links, folders, terminals), keep running with the lid closed, screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
             "select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders "
             "(folders can be added from the phone), files sent to the phone, idle overlay wallpaper, keep-awake, local input lock, "
             "remote cursor, start with Windows, QR pairing with accounts, online/charging indicators, zip upload from phone, display info")
@@ -2039,13 +2040,41 @@ def act_name(arg):
     return Result(True, f"The remote cursor now shows the name \"{name}\"" if name else "The remote cursor shows no name")
 
 
+class AutoState:
+    mgr = None              # the autoupdate.Updater, set by the app
+
+
+def act_autoupdate(arg):
+    """autoupdate:status  /  autoupdate:msg:<commit message>  /  autoupdate:skip
+    msg answers the OLDEST update that is waiting for its commit message (so it can be typed from the phone); skip uses the default message."""
+    mgr = AutoState.mgr
+    if mgr is None:
+        return Result(False, "automatic project updates are not ready yet")
+    op, _, rest = (arg or "").partition(":")
+    op = op.strip().lower()
+    if op == "status":
+        live = [mgr.jobs[i] for i in mgr.order if mgr.jobs[i].state in ("new", "running", "need_message")]
+        if not live:
+            return Result(True, "No project update is running")
+        return Result(True, "; ".join(f"#{j.id} {j.zipname}: {j.status}" + (" (needs a commit message)" if j.project is not None and j.message is None else "") for j in live[:6]))
+    if op == "msg":
+        if not rest.strip():
+            return Result(False, "type the commit message after autoupdate:msg:")
+        job = mgr.answer_oldest(rest)
+        return Result(True, f"Commit message set for {job.zipname}: {job.message}") if job else Result(False, "no update is waiting for a commit message")
+    if op == "skip":
+        job = mgr.answer_oldest("")
+        return Result(True, f"Using the default commit message for {job.zipname}") if job else Result(False, "no update is waiting for a commit message")
+    return Result(False, "usage: autoupdate:status, autoupdate:msg:<commit message> or autoupdate:skip")
+
+
 # name -> handler. Adding a feature = add one function above and one line here; the phone and the GUI both get it.
 ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mouse, "click": act_click, "display": act_display,
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
            "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
            "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
-           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git}
-EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git")       # argument kept EXACTLY as sent (text, paths, a name)
+           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate}
+EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate")       # argument kept EXACTLY as sent (text, paths, a name)
 
 
 def parse_command(text):
@@ -2407,6 +2436,12 @@ class App(tk.Tk):
         self.zip_dir = str(self.cfg.get("zip_dir") or os.path.join(os.path.expanduser("~"), "Downloads", "PC Remote uploads"))
         self.zip_rows, self.zip_seen, self.zip_progress, self.zip_active = [], None, {}, set()
         self.zip_q = queue.Queue()
+        self.au_projects = [dict(p) for p in (self.cfg.get("au_projects") or []) if isinstance(p, dict) and p.get("folder")]
+        self.au = autoupdate.Updater(lambda: self.au_projects, lambda kind, snap: self.events.put(("autoupd", None, (kind, snap))),
+                                     wait_s=lambda: int(self.cfg.get("au_wait", 0) or 0))
+        AutoState.mgr = self.au
+        self.au_dialogs = {}
+        self.au_watcher = None
         self.zip_busy, self.zip_err_shown, self.tick_n = False, False, 0
         # v0.14: files to the phone, live view, local input lock, remote cursor, start with Windows
         SystemCursor.restore_after_crash()                          # the pointer was left hidden by a crash: put it back first
@@ -2503,6 +2538,7 @@ class App(tk.Tk):
         self.build_rc_page()
         self.build_files_tab()
         self.build_zips_tab()
+        self.build_projects_tab()
         self.build_quick_page()
         self.build_pairing_page()
         self.build_settings_page()
@@ -2546,6 +2582,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         atexit.register(SystemCursor.restore)
         self.after(300, self.create_overlays)
+        self.after(1500, self.au_watch_start)
         self.after(900, self.rc_start)
         self.after(700, self.quick_start)
         self.after(500, self.cursor_tick)
@@ -4921,6 +4958,232 @@ class App(tk.Tk):
         self.banner_job = None
         self.banner.pack_forget()
 
+    # ---- Projects tab: update a project from a new zip, commit and push ----
+    def build_projects_tab(self):
+        tab = ttk.Frame(self.notebook, style="Card.TFrame")
+        self.pages["projects"] = tab
+        self.notebook.add(tab, text="  Projects  ")
+        self.autowrap(ttk.Label(tab, style="CardMuted.TLabel", justify="left", text=(
+            "Register a project folder (a git repository). When a new zip appears whose FIRST FOLDER has the project's name "
+            "(e.g. pc-remote-mvp/...), and the project is set to Automatic, the app extracts it into the project folder, asks for a "
+            "commit message and pushes. A zip the phone asks this PC to download is recognised by its file name straight away, so the "
+            "message is asked while it is still downloading. Nothing is ever force-pushed, and projects that are not Automatic are never touched."))
+            ).pack(fill="x", padx=12, pady=(10, 4))
+        bar = ttk.Frame(tab, style="Card.TFrame")
+        bar.pack(fill="x", padx=10, pady=(4, 4))
+        ttk.Button(bar, text="Add project...", style="Accent.TButton", command=self.au_add).pack(side="left")
+        ttk.Button(bar, text="Edit...", command=self.au_edit).pack(side="left", padx=6)
+        ttk.Button(bar, text="Automatic on/off", command=self.au_toggle).pack(side="left")
+        ttk.Button(bar, text="Remove", command=self.au_remove).pack(side="left", padx=6)
+        ttk.Button(bar, text="Use a zip now...", command=self.au_manual).pack(side="left")
+        box = ttk.Frame(tab, style="Card.TFrame")
+        box.pack(fill="x", padx=10, pady=(0, 4))
+        self.au_tree = ttk.Treeview(box, columns=("name", "folder", "root", "auto"), show="headings", selectmode="browse", height=5)
+        for col, title, width, stretch in (("name", "Project", 140, False), ("folder", "Folder on this PC", 320, True), ("root", "First folder in the zip", 150, False), ("auto", "Automatic", 80, False)):
+            self.au_tree.heading(col, text=title, anchor="w")
+            self.au_tree.column(col, width=width, minwidth=50, stretch=stretch, anchor="w")
+        self.au_tree.pack(fill="x")
+        wrow = ttk.Frame(tab, style="Card.TFrame")
+        wrow.pack(fill="x", padx=10, pady=(4, 2))
+        self.au_watch_var = tk.BooleanVar(value=bool(self.cfg.get("au_watch_on", True)))
+        ttk.Checkbutton(wrow, text="Watch for new zip files in:", variable=self.au_watch_var, command=self.au_watch_toggle).pack(side="left")
+        self.au_watch_label = ttk.Label(wrow, text="", style="CardMuted.TLabel")
+        self.au_watch_label.pack(side="left", padx=6)
+        ttk.Button(wrow, text="Change...", command=self.au_watch_change).pack(side="left")
+        wrow2 = ttk.Frame(tab, style="Card.TFrame")
+        wrow2.pack(fill="x", padx=10, pady=(0, 4))
+        ttk.Label(wrow2, text="If I do not type a commit message within (seconds, 0 = keep waiting):", style="CardMuted.TLabel").pack(side="left")
+        self.au_wait_var = tk.StringVar(value=str(int(self.cfg.get("au_wait", 0) or 0)))
+        ent = ttk.Entry(wrow2, width=6, textvariable=self.au_wait_var)
+        ent.pack(side="left", padx=6)
+        ent.bind("<FocusOut>", lambda e: self.au_wait_save())
+        ent.bind("<Return>", lambda e: self.au_wait_save())
+        ttk.Label(tab, text="Updates", style="CardMuted.TLabel").pack(anchor="w", padx=12, pady=(8, 2))
+        jbox = ttk.Frame(tab, style="Card.TFrame")
+        jbox.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.au_jobs = ttk.Treeview(jbox, columns=("zip", "project", "status"), show="headings", selectmode="browse")
+        for col, title, width, stretch in (("zip", "Zip file", 230, False), ("project", "Project", 120, False), ("status", "What is happening", 360, True)):
+            self.au_jobs.heading(col, text=title, anchor="w")
+            self.au_jobs.column(col, width=width, minwidth=50, stretch=stretch, anchor="w")
+        self.au_jobs.pack(fill="both", expand=True)
+        self.au_render()
+
+    def au_save(self):
+        self.cfg["au_projects"] = self.au_projects
+        save_cfg(self.cfg)
+        self.au_render()
+
+    def au_render(self):
+        self.au_tree.delete(*self.au_tree.get_children())
+        for i, p in enumerate(self.au_projects):
+            self.au_tree.insert("", "end", iid=str(i), values=(p["name"], p["folder"], p.get("root", ""), "ON" if p.get("auto") else "off"))
+        self.au_watch_label.config(text="; ".join(self.au_watch_dirs()) or "(none)")
+
+    def au_selected(self):
+        sel = self.au_tree.selection()
+        return int(sel[0]) if sel else None
+
+    def au_watch_dirs(self):
+        d = self.cfg.get("au_watch")
+        return [x for x in (d if isinstance(d, list) and d else [os.path.join(os.path.expanduser("~"), "Downloads")]) if x]
+
+    def au_watch_start(self):
+        if self.au_watcher is None and self.cfg.get("au_watch_on", True):
+            self.au_watcher = autoupdate.Watcher(self.au_watch_dirs, self.au)
+            self.au_watcher.start()
+
+    def au_watch_toggle(self):
+        self.cfg["au_watch_on"] = bool(self.au_watch_var.get())
+        save_cfg(self.cfg)
+        if self.au_watcher is not None:
+            self.au_watcher.stop_evt.set()
+            self.au_watcher = None
+        self.au_watch_start()
+
+    def au_watch_change(self):
+        path = filedialog.askdirectory(title="Which folder should be watched for new zip files?", initialdir=self.au_watch_dirs()[0])
+        if path:
+            self.cfg["au_watch"] = [os.path.normpath(path)]
+            save_cfg(self.cfg)
+            self.au_watch_toggle()
+            self.au_render()
+
+    def au_wait_save(self):
+        try:
+            self.cfg["au_wait"] = max(0, min(86400, int(self.au_wait_var.get().strip() or 0)))
+        except ValueError:
+            pass
+        self.au_wait_var.set(str(self.cfg.get("au_wait", 0)))
+        save_cfg(self.cfg)
+
+    def au_add(self):
+        path = filedialog.askdirectory(title="Choose the project folder (the git repository)")
+        if not path:
+            return
+        p = autoupdate.new_project(path)
+        if not os.path.isdir(os.path.join(p["folder"], ".git")):
+            if not messagebox.askyesno("PC Remote", "That folder has no .git folder, so a commit and push is not possible there (it would only be extracted into).\n\nAdd it anyway?"):
+                return
+        self.au_edit_dialog(p, new=True)
+
+    def au_edit(self):
+        i = self.au_selected()
+        if i is None:
+            messagebox.showinfo("PC Remote", "Click a project in the list first.")
+            return
+        self.au_edit_dialog(self.au_projects[i], new=False)
+
+    def au_edit_dialog(self, p, new):
+        win = tk.Toplevel(self)
+        win.title("Project")
+        win.transient(self)
+        win.grab_set()
+        win.configure(bg=PAL["card"] if "card" in PAL else "#ffffff")
+        body = ttk.Frame(win, style="Card.TFrame")
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+        vars_ = {"name": tk.StringVar(value=p["name"]), "root": tk.StringVar(value=p.get("root", "")), "markers": tk.StringVar(value=", ".join(p.get("markers", []))),
+                 "auto": tk.BooleanVar(value=bool(p.get("auto"))), "push": tk.BooleanVar(value=bool(p.get("push", True)))}
+        ttk.Label(body, text=p["folder"], style="CardMuted.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        for r, (label, key) in enumerate((("Name", "name"), ("First folder inside the zip", "root"), ("Marker files (a zip must contain one of them)", "markers")), start=1):
+            ttk.Label(body, text=label, style="Card.TLabel").grid(row=r, column=0, sticky="w", pady=3)
+            ttk.Entry(body, textvariable=vars_[key], width=44).grid(row=r, column=1, sticky="we", padx=(8, 0), pady=3)
+        ttk.Checkbutton(body, text="Automatic: update this project from matching zips (asks for a commit message)", variable=vars_["auto"]).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 2))
+        ttk.Checkbutton(body, text="Push to the remote after committing (never forced)", variable=vars_["push"]).grid(row=5, column=0, columnspan=2, sticky="w")
+
+        def ok():
+            name = vars_["name"].get().strip() or p["name"]
+            root = vars_["root"].get().strip().strip("/\\") or p["name"]
+            marks = [m.strip().lower() for m in vars_["markers"].get().split(",") if m.strip()]
+            p.update(name=name, root=root, markers=marks, auto=bool(vars_["auto"].get()), push=bool(vars_["push"].get()))
+            if new:
+                self.au_projects.append(p)
+            self.au_save()
+            win.destroy()
+
+        row = ttk.Frame(body, style="Card.TFrame")
+        row.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(row, text="Save", style="Accent.TButton", command=ok).pack(side="left")
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="left", padx=6)
+
+    def au_toggle(self):
+        i = self.au_selected()
+        if i is None:
+            messagebox.showinfo("PC Remote", "Click a project in the list first.")
+            return
+        self.au_projects[i]["auto"] = not self.au_projects[i].get("auto")
+        self.au_save()
+        self.au_tree.selection_set(str(i))
+
+    def au_remove(self):
+        i = self.au_selected()
+        if i is not None and messagebox.askyesno("PC Remote", f"Remove '{self.au_projects[i]['name']}' from this list?\n(Nothing on disk is deleted.)"):
+            del self.au_projects[i]
+            self.au_save()
+
+    def au_manual(self):
+        path = filedialog.askopenfilename(title="Choose the zip file", filetypes=[("Zip files", "*.zip")])
+        if path:
+            self.au.arrived(path, manual=True)
+
+    def au_event(self, kind, snap):
+        iid = str(snap["id"])
+        if kind in ("job", "ask", "done"):
+            vals = (snap["zip"], snap["project"], snap["status"])
+            if self.au_jobs.exists(iid):
+                self.au_jobs.item(iid, values=vals)
+            else:
+                self.au_jobs.insert("", 0, iid=iid, values=vals)
+        if kind == "ask":
+            self.au_message_box(snap)
+        elif kind == "done":
+            self.au_close_box(snap["id"])
+            ok = snap["state"] == "done"
+            self.log(f"[{datetime.now():%H:%M:%S}] {chr(0x2714) if ok else chr(0x2716)} {snap['result']}\n\n", "ok" if ok else "err")
+            if snap["state"] != "cancelled":
+                self.show_banner(("\u2714 " if ok else "\u2716 ") + snap["result"][:100], "ok" if ok else "err", 15000)
+        elif kind == "job" and snap["message"] is not None:
+            self.au_close_box(snap["id"])
+
+    def au_close_box(self, jid):
+        win = self.au_dialogs.pop(jid, None)
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def au_message_box(self, snap):
+        """A small window that asks for the commit message. Not modal: the work goes on behind it, and several can be open at once."""
+        jid = snap["id"]
+        win = tk.Toplevel(self)
+        self.au_dialogs[jid] = win
+        win.title(f"Commit message - {snap['project']}")
+        win.transient(self)
+        win.attributes("-topmost", True)
+        win.after(1500, lambda: win.attributes("-topmost", False))
+        body = ttk.Frame(win, style="Card.TFrame")
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+        ttk.Label(body, text=f"{snap['zip']}  ->  {snap['project']}", style="Card.TLabel").pack(anchor="w")
+        ttk.Label(body, text="Type the commit message. The work carries on meanwhile; it pushes as soon as you have answered.\nEmpty = \"Update " + snap["project"] + " from " + snap["zip"] + "\"", style="CardMuted.TLabel", justify="left").pack(anchor="w", pady=(2, 6))
+        var = tk.StringVar()
+        ent = ttk.Entry(body, textvariable=var, width=56)
+        ent.pack(fill="x")
+        ent.focus_set()
+
+        def use():
+            self.au.set_message(jid, var.get())
+
+        def skip():
+            self.au.cancel(jid, "skipped by you")
+
+        ent.bind("<Return>", lambda e: use())
+        row = ttk.Frame(body, style="Card.TFrame")
+        row.pack(anchor="e", pady=(10, 0))
+        ttk.Button(row, text="Use this message", style="Accent.TButton", command=use).pack(side="left")
+        ttk.Button(row, text="Skip this update", command=skip).pack(side="left", padx=6)
+        win.protocol("WM_DELETE_WINDOW", lambda: None if jid in self.au.jobs and self.au.jobs[jid].message is None else self.au_close_box(jid))
+        self.show_banner(f"\u270E Commit message needed for {snap['project']}", "warn", 12000)
+
     # ---- Zips tab: files uploaded from the phone ----
     def build_zips_tab(self):
         tab = ttk.Frame(self.notebook, style="Card.TFrame")
@@ -5123,6 +5386,7 @@ class App(tk.Tk):
         import zipfile
         zid, name, total, want_size, want_sha = r["id"], r["name"], int(r.get("chunks") or 0), int(r.get("size") or 0), r.get("sha256") or ""
         tmp = None
+        au_job = self.au.expect(name)                    # sounds like an automatic project? then the commit message is asked for right now
         try:
             os.makedirs(self.zip_dir, exist_ok=True)
             final = unique_path(self.zip_dir, safe_zip_name(name))
@@ -5145,6 +5409,7 @@ class App(tk.Tk):
                 raise RuntimeError("this is not a valid zip file")
             os.replace(tmp, final)
             tmp = None
+            self.au.arrived(final, au_job)               # looks inside, and (for an automatic project) extracts, commits and pushes
             sent = self._zip_status(url, key, room, zid, "downloaded", final)
             self.events.put(("zip_done", room, (zid, True, f"Downloaded {name} ({fmt_size(written)}) to {final}"
                                                 + ("" if sent else " (could not tell the phone - no connection)"), f"Downloaded {name}")))
@@ -5154,6 +5419,8 @@ class App(tk.Tk):
                     os.remove(tmp)
                 except OSError:
                     pass
+            if au_job:
+                self.au.cancel(au_job, "the download failed")
             self._zip_status(url, key, room, zid, "failed", str(e)[:200])
             self.events.put(("zip_done", room, (zid, False, f"Download of {name} failed: {e}", f"Download failed: {name}")))
 
@@ -5397,6 +5664,9 @@ class App(tk.Tk):
                     continue
                 if kind == "rc":
                     self.on_rc_event(*data)
+                    continue
+                if kind == "autoupd":
+                    self.au_event(*data)
                     continue
                 if kind == "pair":
                     self.on_pair_event(room, data)
