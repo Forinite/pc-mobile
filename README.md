@@ -54,6 +54,31 @@ For Ollama: install Ollama, run `ollama pull gemma4:e4b`, then pick *Ollama (thi
 
 **What this does not protect against:** the AI can click. If it is allowed to click and the model is fooled or wrong, a click on the wrong button is a click on the wrong button. Watch the first runs, keep the default mode, and do not leave passwords or private pages open while it works. "Never ask" mode removes the safety net.
 
+## v0.22 additions (PC Remote 2 v0.20 / PC Pilot 1.2)
+
+**Quick bar from commands** (also usable by the AI, saved or not). Send any of these as a message from the phone, or let the AI use them:
+
+| Command | What it does |
+|---|---|
+| `quick:list` | every saved shortcut: `id \| name \| kind \| target` |
+| `quick:open:url:github.com/x` / `quick:open:folder:C:\\Work` / `quick:open:terminal:C:\\Work` | open it right now, **without saving it** (a bare address works too: `quick:open:example.org`) |
+| `quick:save` | keep the last thing you opened on the bar (or `quick:save:<kind>:<target>[\|name]` to save something directly; `quick:add:...` does the same) |
+| `quick:run:<id or name>` | open a saved shortcut (a name or part of a name is enough, if it is unambiguous) |
+| `quick:remove:<id or name>`, `quick:rename:<id or name>\|<new name>` | tidy the list (an empty new name goes back to the automatic name) |
+
+Safety: only http/https links; folders must be full local paths that exist (relative paths and network paths like `\\\\server\\share` are refused, because Windows would send the PC's sign-in hash to that server). For the AI, list is free, opening a link or folder or saving/renaming needs no approval in the normal mode, and opening a terminal, running a saved shortcut by name or removing needs your OK.
+
+**Switch the phone's permissions from commands:** `switch:list`, `switch:<name>:on|off|toggle|status` with the names `files`, `git`, `extract`, `zips`, `fetch`, `remote` (live connection from another PC), `ai` (Pilot). They flip the same tick boxes as under Settings and save. "Run commands" can only be changed at the PC (switching it off from the phone would lock the phone out). For the AI: status is free, switching **off** needs no approval, switching **on** always asks (outside free mode).
+
+**Several AI keys (Pilot):** AI tab > Gemini API keys. Add as many as you like (with a name), see which one is in use, and:
+- the current key stays in use until it is in trouble; then the next usable key takes over by itself, even in the middle of a request;
+- per-minute limit: that key rests for the time Google asks for; daily limit: it rests until the quota resets (08:00 UTC); a refused key (invalid, revoked) is marked *invalid* and skipped;
+- before a limit: a key that already made N requests in the last minute (default 8, change it under the list) is passed over if another key has room;
+- buttons: Use now, On/off, Remove, Up/Down (order), Reset limits. "Test connection" checks every key and says how many work.
+Keys live in `%APPDATA%\PCPilot\ai_keys.json` on this PC only (the old single-key file is taken over automatically and removed). A key in the environment variable `GEMINI_API_KEY` is listed too. From the phone: `aikey:status|next|use:<name>|on:<name>|off:<name>|reset` (never shows a key; keys can only be added on the PC). The AI cannot use `aikey`. **Keys from the same Google project share one quota**, so create each key in a different project (AI Studio > Get API key > create in a new project) or switching will not help.
+
+**Phone Files screen:** every folder column has two new buttons next to refresh: a folder icon (open that folder in Explorer on the PC) and `>_` (open a terminal in it). Long-press a folder: the same two options are at the top of the menu.
+
 ## PC Pilot: the scope (aiming tool) and the floating AI icon
 
 **The scope** is a transparent, click-through layer over the whole screen with one red point that shows its own coordinates (screen percents, the same as `mouse:`), plus an optional grid with cell ids. It is built into the app, so moving it is instant and free (no real mouse movement, no screenshot); the AI walks it onto a target, checks, then clicks. It is an ordinary command (`scope:...`), so the phone can use it too.

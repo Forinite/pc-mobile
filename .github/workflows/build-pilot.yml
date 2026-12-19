@@ -15,6 +15,8 @@ jobs:
           python-version: "3.12"
       - run: python tests/test_ai.py
       - run: python tests/test_scope.py
+      - run: python tests/test_aikeys.py
+      - run: python tests/test_cmds.py
 
   pc-exe:
     runs-on: windows-latest

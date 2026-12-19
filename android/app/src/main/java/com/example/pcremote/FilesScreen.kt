@@ -334,24 +334,36 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
     /** Press and hold a folder: copy its path / a cd command, run the cd on the PC, or save it as an extract folder. */
     private val git by lazy { GitUi(activity, host) }
 
+    /** Sends: quick:open:folder:<path> (Explorer) or quick:open:terminal:<path> (a terminal in that folder). The PC opens it on its own screen. */
+    private fun openOnPc(path: String, kind: String) {
+        if (path.isEmpty()) return
+        if (host.roomId().isEmpty()) { toast("Pair with the PC first."); return }
+        val what = if (kind == "folder") "Explorer" else "a terminal"
+        host.sendCommand("quick:open:$kind:$path", (if (kind == "folder") "Open in Explorer: " else "Terminal in: ") + path) { err ->
+            toast(if (err == null) "Asked the PC to open $what for ${displayName(path)}" else "Not sent: $err")
+        }
+    }
+
     private fun folderMenu(path: String) {
         val cmdCd = "cd /d \"$path\""
         val psCd = "cd \"$path\""
-        val items = arrayOf("Copy path", "Copy  $cmdCd   (Command Prompt)", "Copy  $psCd   (PowerShell)",
+        val items = arrayOf("Open in Explorer on the PC", "Open a terminal here on the PC", "Copy path", "Copy  $cmdCd   (Command Prompt)", "Copy  $psCd   (PowerShell)",
             "Run the cd on the PC now (pastes it + Enter into the focused window)", "Add as a saved extract folder",
             "Add to the Quick bar", "Git: add, commit & push…")
         AlertDialog.Builder(activity).setTitle(path).setItems(items) { _, which ->
             when (which) {
-                0 -> copyText(path, "the path")
-                1 -> copyText(cmdCd, "the cd command")
-                2 -> copyText(psCd, "the cd command")
-                3 -> host.sendCommand("paste:$cmdCd", "paste: $cmdCd") { err ->
+                0 -> openOnPc(path, "folder")
+                1 -> openOnPc(path, "terminal")
+                2 -> copyText(path, "the path")
+                3 -> copyText(cmdCd, "the cd command")
+                4 -> copyText(psCd, "the cd command")
+                5 -> host.sendCommand("paste:$cmdCd", "paste: $cmdCd") { err ->
                     if (err != null) toast("Not sent: $err")
                     else host.sendCommand("enter", "Enter") { e2 -> toast(if (e2 == null) "cd sent to the PC (click into its Command Prompt first)" else "Not sent: $e2") }
                 }
-                4 -> askDest("add", path)
-                5 -> host.addQuickFolder(path)
-                6 -> git.open(path)
+                6 -> askDest("add", path)
+                7 -> host.addQuickFolder(path)
+                8 -> git.open(path)
             }
         }.setNegativeButton("Cancel", null).show()
     }
@@ -747,6 +759,16 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
             setPadding(dp(6), 0, dp(2), 0)
             setOnLongClickListener { folderMenu(path); true }        // copy path / cd for the folder of this column
         }, LinearLayout.LayoutParams(0, wrap, 1f))
+        head.addView(TextView(activity).apply {
+            text = "📂"; textSize = 15f; gravity = Gravity.CENTER
+            contentDescription = "Open $label in Explorer on the PC"
+            setOnClickListener { openOnPc(path, "folder") }
+        }, LinearLayout.LayoutParams(dp(30), dp(30)))
+        head.addView(TextView(activity).apply {
+            text = ">_"; textSize = 13f; gravity = Gravity.CENTER; setTextColor(Ui.primary); setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            contentDescription = "Open a terminal in $label on the PC"
+            setOnClickListener { openOnPc(path, "terminal") }
+        }, LinearLayout.LayoutParams(dp(30), dp(30)))
         head.addView(TextView(activity).apply {
             text = "↻"; textSize = 18f; gravity = Gravity.CENTER; setTextColor(Ui.primary)
             contentDescription = "Refresh: ask the PC for the folders and files in $label"

@@ -1435,31 +1435,162 @@ def act_lid(arg):
     return Result(False, LID_USAGE)
 
 
+class SwitchState:
+    cfg = None                   # the App's settings dict (set at start), for the switches that live only there
+
+
+# The on/off switches of the phone's permissions (the tick boxes under Settings > "What the phone may do", Control a PC, AI).
+# name -> (what it is, function that says whether it is ON now)
+SWITCHES = {
+    "files":   ("Browse the shared folders", lambda: FsState.enabled),
+    "git":     ("Git commit and push", lambda: GitState.enabled),
+    "extract": ("Extract zip files", lambda: ExtractState.enabled),
+    "zips":    ("Download zip files uploaded from the phone", lambda: ZipState.enabled),
+    "fetch":   ("Send files to the phone when it asks", lambda: FetchState.enabled),
+    "remote":  ("Live connection from another PC", lambda: bool((SwitchState.cfg or {}).get("allow_rc", True))),
+    "ai":      ("Phone may talk to the AI", lambda: AiState.enabled),
+}
+SWITCH_USAGE = "usage: switch:list | switch:<name>:on|off|toggle|status   names: " + ", ".join(SWITCHES) + "  (aliases: folders=files, zip=zips, live=remote)"
+SWITCH_ALIASES = {"folders": "files", "fs": "files", "zip": "zips", "live": "remote", "rc": "remote", "extraction": "extract"}
+
+
+def act_switch(arg):
+    """switch:<name>:on|off|toggle|status  and  switch:list - the permission switches, from a command. The tick box is changed by the window thread."""
+    parts = (arg or "").strip().lower().split(":")
+    if parts == [""] or parts[0] in ("list", "status", "all"):
+        return Result(True, "\n".join(f"{n}: {'ON' if g() else 'OFF'} - {label}" for n, (label, g) in SWITCHES.items() if n != "ai" or AiState.ctl is not None))
+    name = SWITCH_ALIASES.get(parts[0], parts[0])
+    if name == "run":
+        return Result(False, "the 'Run commands' switch can only be changed at the PC (switching it off from the phone would lock the phone out)")
+    if name not in SWITCHES or (name == "ai" and AiState.ctl is None):
+        return Result(False, SWITCH_USAGE)
+    label, getter = SWITCHES[name]
+    op = parts[1] if len(parts) > 1 and parts[1] else "status"
+    now = bool(getter())
+    if op == "status":
+        return Result(True, f"{label}: {'ON' if now else 'OFF'}")
+    if op not in ("on", "off", "toggle"):
+        return Result(False, SWITCH_USAGE)
+    want = (not now) if op == "toggle" else op == "on"
+    if want == now:
+        return Result(True, f"{label}: already {'ON' if now else 'OFF'}")
+    ControlState.post("switch", f"{name}:{'on' if want else 'off'}")
+    return Result(True, f"{label}: {'ON' if want else 'OFF'}")
+
+
 class QuickState:
-    store = None                 # the App sets this; the phone's quick:run:<id> looks shortcuts up here
+    store = None                 # the App sets this; quick:... looks shortcuts up and changes them here
+    changed = None               # the App sets this: redraws the bar and the Quick bar tab (they belong to the window thread)
+    last_opened = None           # (kind, target) of the last thing quick:open opened that is not saved, for quick:save
 
 
-QUICK_USAGE = "usage: quick:run:<id> (open a Quick bar shortcut on this PC)"
+QUICK_USAGE = ("usage: quick:list | quick:run:<id or name> | quick:open:<url|folder|terminal>:<address or folder> (opens it without saving) | "
+               "quick:add:<url|folder|terminal>:<address or folder>[|name] (alias: save) | quick:save (saves what quick:open opened last) | "
+               "quick:remove:<id or name> | quick:rename:<id or name>|<new name> (empty name = automatic name)")
+
+
+def _quick_split(rest):
+    """'folder:C:\\x|My name' -> ('folder', 'C:\\x', 'My name'); the first word may also be left out for a web address."""
+    kind_s, _, tail = rest.partition(":")
+    kind = quick.kind_word(kind_s)
+    if kind is None:
+        tail = rest                                      # no kind word: a web address typed on its own
+        kind = "url" if quick.normalize_url(rest.partition("|")[0]) else None
+    target, _, name = tail.partition("|")
+    return kind, target.strip(), name.strip()
+
+
+def _quick_checked(kind, target):
+    """The (kind, target) after the checks every command goes through, or an error text."""
+    if kind == "url":
+        url = quick.normalize_url(target)
+        return (url, None) if url else (None, "that is not a valid web address (only http and https links are opened)")
+    if kind in ("folder", "terminal"):
+        why = quick.folder_problem(target, allow_empty=(kind == "terminal"))
+        return (target, None) if not why else (None, why)
+    return None, QUICK_USAGE
 
 
 def act_quick(arg):
-    """quick:run:<id> - open one saved shortcut (link, folder or terminal) on this PC."""
-    verb, _, rest = (arg or "").partition(":")
-    item_id = rest.strip()
+    """quick:... - everything the Quick bar can do, as commands (see QUICK_USAGE). The first word picks what; the rest keeps its case."""
     store = QuickState.store
-    if verb.strip() != "run" or not item_id or store is None:
-        return Result(False, QUICK_USAGE)
-    item = quick.find_item(store.items, item_id)
-    if item is None:
-        store.refresh_now()                                  # added a moment ago on the phone: fetch the list and look again
-        item = quick.find_item(store.items, item_id)
-    if item is None:
-        return Result(False, "That Quick bar shortcut no longer exists")
-    try:
-        ok, text = quick.open_item(item)
-    except OSError as e:
-        return Result(False, f"Could not open it: {e}")
-    return Result(ok, text)
+    arg = (arg or "")
+    verb, _, rest = arg.partition(":")
+    verb, rest = verb.strip().lower(), rest.strip()
+    if store is None:
+        return Result(False, "the Quick bar is not available")
+
+    def changed():
+        if QuickState.changed:
+            QuickState.changed()
+
+    if verb == "list":
+        return Result(True, quick.describe(store.items))
+    names_a_target = verb == "open" and bool(quick.kind_word(rest.partition(":")[0]) or quick.normalize_url(rest.partition("|")[0]))
+    if verb == "run" or (verb == "open" and not names_a_target):          # open:<name> works like run:<name>
+        item, why = quick.resolve(store.items, rest)
+        if item is None and rest:
+            store.refresh_now()                          # added a moment ago on the phone: fetch the list and look again
+            item, why = quick.resolve(store.items, rest)
+        if item is None:
+            return Result(False, why or "That Quick bar shortcut no longer exists")
+        try:
+            ok, text = quick.open_item(item)
+        except OSError as e:
+            return Result(False, f"Could not open it: {e}")
+        return Result(ok, text)
+    if verb == "open":
+        kind, target, _n = _quick_split(rest)
+        if kind is None:
+            return Result(False, QUICK_USAGE)
+        target, why = _quick_checked(kind, target)
+        if why:
+            return Result(False, why)
+        try:
+            ok, text = quick.open_item({"kind": kind, "target": target})
+        except OSError as e:
+            return Result(False, f"Could not open it: {e}")
+        if ok:
+            QuickState.last_opened = (kind, target)
+            saved = quick.same_target(store.items, kind, target)
+            text += " (it is saved on the bar)" if saved else " (not saved: quick:save keeps it on the bar)"
+        return Result(ok, text)
+    if verb in ("add", "save"):
+        if verb == "save" and not rest:
+            if not QuickState.last_opened:
+                return Result(False, "nothing to save: open something with quick:open first, or use quick:save:<kind>:<target>")
+            kind, target, name = QuickState.last_opened[0], QuickState.last_opened[1], ""
+        else:
+            kind, target, name = _quick_split(rest)
+            if kind is None:
+                return Result(False, QUICK_USAGE)
+        target, why = _quick_checked(kind, target)
+        if why:
+            return Result(False, why)
+        old = quick.same_target(store.items, kind, target)
+        if old:
+            return Result(True, f"already on the Quick bar (id {old['id']})")
+        it = store.add(kind, target, name)
+        if it is None:
+            return Result(False, "could not add it")
+        changed()
+        return Result(True, f"Added to the Quick bar: id {it['id']} ({kind}: {target})")
+    if verb in ("remove", "delete"):
+        item, why = quick.resolve(store.items, rest)
+        if item is None:
+            return Result(False, why)
+        store.remove(item["id"])
+        changed()
+        return Result(True, f"Removed from the Quick bar: {item['target'] or item['kind']} (id {item['id']})")
+    if verb == "rename":
+        ref, _, new = rest.partition("|")
+        item, why = quick.resolve(store.items, ref)
+        if item is None:
+            return Result(False, why)
+        store.rename(item["id"], new.strip())
+        changed()
+        return Result(True, f"Renamed (id {item['id']})" if new.strip() else f"Name reset to the automatic one (id {item['id']})")
+    return Result(False, QUICK_USAGE)
 
 
 def act_quickbar(arg):
@@ -2121,7 +2252,28 @@ def act_scope(arg):
 
 class AiState:
     ctl = None              # the ai.Controller, set by the app
+    pool = None             # the ai.KeyPool (the API keys), set by the app
     enabled = True          # PC setting: may the phone talk to the AI
+
+
+def act_aikey(arg):
+    """aikey:status | next | use:<name> | on:<name> | off:<name> | reset - which API key the AI uses. Never shows or accepts a key itself."""
+    pool = AiState.pool
+    if pool is None:
+        return Result(False, "The AI assistant is only in PC Pilot (the AI edition)")
+    if not AiState.enabled and not CallState.from_pc:
+        return Result(False, "The AI is switched off for the phone (PC: AI tab)")
+    verb, _, rest = (arg or "").strip().partition(":")
+    verb, rest = verb.strip().lower(), rest.strip()
+    if verb in ("", "status", "list"):
+        return Result(True, pool.summary())
+    if verb == "next":
+        return Result(*pool.next())
+    if verb == "reset":
+        return Result(*pool.reset())
+    if verb in ("use", "on", "off") and rest:
+        return Result(*(pool.use(rest) if verb == "use" else pool.set_on(rest, verb == "on")))
+    return Result(False, "usage: aikey:status, aikey:next, aikey:use:<name>, aikey:on:<name>, aikey:off:<name> or aikey:reset (keys are added on the PC only)")
 
 
 AI_USAGE = "usage: ai:ask:<what the AI should do>, ai:ok, ai:no, ai:stop, ai:new or ai:status"
@@ -2238,8 +2390,8 @@ ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mous
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
            "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
            "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
-           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate, "ai": act_ai, "scope": act_scope}
-EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate", "ai")       # argument kept EXACTLY as sent (text, paths, a name)
+           "quick": act_quick, "quickbar": act_quickbar, "switch": act_switch, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate, "ai": act_ai, "aikey": act_aikey, "scope": act_scope}
+EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate", "ai", "quick")  # (aikey is lower-cased like any other command)       # argument kept EXACTLY as sent (text, paths, a name)
 
 
 def parse_command(text):
@@ -2586,6 +2738,8 @@ class App(tk.Tk):
         self.quick_open_req = 0                 # bumped when this PC wants the phone's Quick bar opened too (reported as "qo")
         self.quick_store = quickbar.QuickStore(self.quick_server, rpc, self.cfg, save_cfg, lambda: None)
         QuickState.store = self.quick_store
+        SwitchState.cfg = self.cfg
+        QuickState.changed = lambda: self.events.put(("quick", None, None))
         self.quick_bar = quickbar.QuickBar(self, self.quick_store, UI_FONT)
         self.quick_on = bool(self.cfg.get("qbar_on", True))
         self.overlay_win = self.overlay_canvas = self.overlay_img = self.ov_clock_item = self.ov_date_item = None
@@ -2614,7 +2768,11 @@ class App(tk.Tk):
         self.ai_png = None                                          # the newest screenshot the AI took (shown on the phone's chat)
         self.ai_pub_ev = threading.Event()
         self.ai_sent = (None, 0)                                    # what the phone already has: (chat version, screenshot number)
-        self.ai_ctl = ai.Controller(self.ai_cfg, self.ai_key, self.ai_run_cmd, context=self.ai_context, on_shot=self._ai_on_shot)
+        self.key_pool = ai.KeyPool(os.path.join(CFG_DIR, "ai_keys.json"), legacy_path=self.AI_KEY_FILE, env_key=os.environ.get("GEMINI_API_KEY", ""),
+                                   rpm=int(self.cfg.get("ai_rpm", 8) or 0))
+        if ED["ai"]:
+            AiState.pool = self.key_pool
+        self.ai_ctl = ai.Controller(self.ai_cfg, self.ai_key, self.ai_run_cmd, context=self.ai_context, on_shot=self._ai_on_shot, pool=self.key_pool)
         self.ai_ctl.tr.notify = self.ai_pub_ev.set
         if ED["ai"]:
             AiState.ctl = self.ai_ctl
@@ -4248,6 +4406,24 @@ class App(tk.Tk):
                 self.set_awake(screen=(val == "screen:on"))
         elif name == "lid":
             self.set_lid(val == "on")
+        elif name == "switch":
+            key, _, st = val.partition(":")
+            on = st == "on"
+            if key == "remote":
+                self.rc_allow_var.set(on)
+                self.on_rc_allow()
+            elif key == "ai" and ED["ai"]:
+                self.ai_phone_var.set(on)
+                self.cfg["ai_phone"] = on
+                AiState.enabled = on
+                self.save_cfg_now()
+            else:
+                var, fn = {"files": (self.fs_var, self.save_fs_setting), "git": (self.git_var, self.save_git_setting),
+                           "extract": (self.extract_var, self.save_extract_setting), "zips": (self.zip_var, self.save_zip_setting),
+                           "fetch": (self.fetch_var, self.save_fetch_setting)}.get(key, (None, None))
+                if var is not None:
+                    var.set(on)
+                    fn()
         elif name == "qbar":
             self.set_quickbar(not self.quick_bar.visible if val == "toggle" else val == "on")
         elif name == "dests":                                   # the phone added / removed a saved extract folder
@@ -5074,7 +5250,7 @@ class App(tk.Tk):
 
     # ---- status report (online / charging / settings) -> phone ----
     # ---- the AI assistant (ai.py): settings, the road a command takes, and the chat shown on the phone ----
-    AI_KEY_FILE = os.path.join(CFG_DIR, "ai_key.txt")           # the API key lives ONLY in this file on this PC; it is never sent to the phone
+    AI_KEY_FILE = os.path.join(CFG_DIR, "ai_key.txt")           # the OLD single-key file (taken over by ai_keys.json); keys live ONLY on this PC and are never sent to the phone
 
     def ai_cfg(self):
         return {"provider": self.cfg.get("ai_provider", "gemini"), "model": self.cfg.get("ai_model") or ("gemma4:e4b" if self.cfg.get("ai_provider") == "ollama" else "gemini-3.8-flash"),
@@ -5082,23 +5258,8 @@ class App(tk.Tk):
                 "ollama_url": self.cfg.get("ai_ollama_url") or "http://localhost:11434", "gemini_base": self.cfg.get("ai_base") or None}
 
     def ai_key(self):
-        k = os.environ.get("GEMINI_API_KEY", "").strip()
-        if k:
-            return k
-        try:
-            with open(self.AI_KEY_FILE, "r", encoding="utf-8") as f:
-                return f.read().strip()
-        except OSError:
-            return ""
-
-    def ai_save_key(self, key):
-        os.makedirs(CFG_DIR, exist_ok=True)
-        with open(self.AI_KEY_FILE, "w", encoding="utf-8") as f:
-            f.write(key.strip())
-        try:
-            os.chmod(self.AI_KEY_FILE, 0o600)
-        except OSError:
-            pass
+        """A key to talk to Google with (the pool picks the real one for each request); "" if there is none."""
+        return self.key_pool.peek_key()
 
     def ai_run_cmd(self, text):
         """Called from the AI thread: run ONE command through the normal action road (same worker, same checks) and wait for the answer."""
@@ -5266,17 +5427,45 @@ class App(tk.Tk):
         ttk.Spinbox(row, from_=1, to=40, textvariable=self.ai_steps_var, width=4).pack(side="left", padx=4)
         row2 = ttk.Frame(tab, style="Card.TFrame")
         row2.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row2, text="Gemini API key", style="CardMuted.TLabel").pack(side="left")
-        self.ai_key_var = tk.StringVar(value="")
-        self.ai_key_entry = ttk.Entry(row2, textvariable=self.ai_key_var, show="\u2022", width=34)
-        self.ai_key_entry.pack(side="left", padx=(4, 6))
-        self.ai_key_state = ttk.Label(row2, text="", style="CardMuted.TLabel")
-        self.ai_key_state.pack(side="left")
+        ttk.Label(row2, text="Gemini API keys", style="CardMuted.TLabel").pack(side="left")
+        self.ai_key_var, self.ai_key_name_var = tk.StringVar(value=""), tk.StringVar(value="")
+        self.ai_key_entry = ttk.Entry(row2, textvariable=self.ai_key_var, show="\u2022", width=30)
+        self.ai_key_entry.pack(side="left", padx=(4, 4))
+        self.ai_key_name_entry = ttk.Entry(row2, textvariable=self.ai_key_name_var, width=11)
+        self.ai_key_name_entry.pack(side="left", padx=(0, 4))
+        Tooltip(self.ai_key_name_entry, "A name for this key (optional), e.g. the Google account it belongs to")
+        self.ai_key_add_btn = ttk.Button(row2, text="Add key", width=9, command=self.ai_key_add)
+        self.ai_key_add_btn.pack(side="left")
+        self.ai_key_entry.bind("<Return>", lambda _e: self.ai_key_add())
         ttk.Button(row2, text="Test connection", width=15, command=self.ai_test).pack(side="right")
         ttk.Button(row2, text="Save settings", width=14, style="Accent.TButton", command=self.ai_save_settings).pack(side="right", padx=6)
+        kr = ttk.Frame(tab, style="Card.TFrame")
+        kr.pack(fill="x", padx=10, pady=(0, 2))
+        self.ai_key_tree = ttk.Treeview(kr, columns=("key", "state", "used"), height=2, selectmode="browse")
+        self.ai_key_tree.heading("#0", text="Key"); self.ai_key_tree.heading("key", text="Ends with"); self.ai_key_tree.heading("state", text="Now"); self.ai_key_tree.heading("used", text="Today")
+        self.ai_key_tree.column("#0", width=170, stretch=False); self.ai_key_tree.column("key", width=70, stretch=False)
+        self.ai_key_tree.column("state", width=190); self.ai_key_tree.column("used", width=60, stretch=False)
+        self.ai_key_tree.tag_configure("current", font=(UI_FONT, 9, "bold"))
+        self.ai_key_tree.tag_configure("bad", foreground=PAL["err"])
+        self.ai_key_tree.tag_configure("rest", foreground=PAL["warn"])
+        self.ai_key_tree.tag_configure("off", foreground=PAL["muted"])
+        self.ai_key_tree.pack(side="left", fill="x", expand=True)
+        kb = ttk.Frame(kr, style="Card.TFrame")
+        kb.pack(side="left", padx=(6, 0), anchor="n")
+        for i, (text, op) in enumerate((("Use now", "use"), ("On / off", "toggle"), ("Remove", "remove"), ("Up", "up"), ("Down", "down"), ("Reset limits", "reset"))):
+            ttk.Button(kb, text=text, width=11, command=lambda o=op: self.ai_key_action(o)).grid(row=i // 3, column=i % 3, padx=1, pady=1)
+        kr2 = ttk.Frame(tab, style="Card.TFrame")
+        kr2.pack(fill="x", padx=10, pady=(0, 2))
+        self.ai_rpm_var = tk.StringVar(value=str(self.key_pool.rpm))
+        ttk.Label(kr2, text="Move to the next key before one gets more than", style="CardMuted.TLabel").pack(side="left")
+        ttk.Spinbox(kr2, from_=0, to=600, textvariable=self.ai_rpm_var, width=4).pack(side="left", padx=4)
+        ttk.Label(kr2, text="requests a minute (0 = only after a limit is hit).  ", style="CardMuted.TLabel").pack(side="left")
+        self.ai_key_state = ttk.Label(kr2, text="", style="CardMuted.TLabel")
+        self.ai_key_state.pack(side="left")
+        self.after(300, self.ai_keys_refresh)
         row3 = ttk.Frame(tab, style="Card.TFrame")
         row3.pack(fill="x", padx=10, pady=2)
-        self.ai_mode_box = ttk.Combobox(row3, textvariable=self.ai_mode_var, values=[t for _, t in self.AI_MODES], state="readonly", width=52)
+        self.ai_mode_box = ttk.Combobox(row3, textvariable=self.ai_mode_var, values=[t for _, t in self.AI_MODES], state="readonly", width=40)
         self.ai_mode_box.pack(side="left")
         ttk.Checkbutton(row3, text="AI may see screenshots", variable=self.ai_vision_var, style="Card.TCheckbutton").pack(side="left", padx=10)
         ttk.Checkbutton(row3, text="Phone may talk to the AI", variable=self.ai_phone_var, style="Card.TCheckbutton").pack(side="left")
@@ -5342,14 +5531,77 @@ class App(tk.Tk):
         self.ai_float_var.set(False)
         self.float_toggle()
 
+    def ai_keys_draw(self):
+        tree = self.ai_key_tree
+        sel = tree.selection()
+        rows = self.key_pool.rows()
+        tree.delete(*tree.get_children())
+        for r in rows:
+            tags = ["current"] if r["current"] else []
+            tags.append({"invalid": "bad", "off": "off", "cooling": "rest", "daily": "rest", "busy": "rest"}.get(r["state"], ""))
+            now = {"ready": "ready", "off": "switched off", "invalid": "refused: " + r["detail"], "cooling": r["detail"], "daily": "daily limit, " + r["detail"],
+                   "busy": "resting a moment (per-minute budget)"}.get(r["state"], r["state"])
+            tree.insert("", "end", iid=r["id"], text=("\u25B6 " if r["current"] else "   ") + r["label"], values=(r["tail"], now, r["used"]), tags=tags)
+        if sel and tree.exists(sel[0]):
+            tree.selection_set(sel[0])
+        ready = sum(1 for r in rows if r["state"] in ("ready", "busy"))
+        if not self.ai_provider_var.get().startswith("Ollama"):
+            self.ai_key_state.config(text=(f"{ready} of {len(rows)} keys ready. Keys from the same Google project share one limit." if rows
+                                           else "No key yet: a free one comes from Google AI Studio."))
+
+    def ai_keys_refresh(self):
+        """Redraws the key list every 2 s while the AI tab is on screen (keys change state while the AI works)."""
+        try:
+            if self.ai_key_tree.winfo_ismapped() or not self.ai_key_tree.get_children():
+                self.ai_keys_draw()
+        except tk.TclError:
+            return
+        self.after(2000, self.ai_keys_refresh)
+
+    def ai_key_add(self):
+        ok, msg = self.key_pool.add(self.ai_key_var.get(), self.ai_key_name_var.get())
+        if ok:
+            self.ai_key_var.set("")
+            self.ai_key_name_var.set("")
+        self.show_banner(msg, "ok" if ok else "err", 5000)
+        self.ai_keys_refresh_now()
+
+    def ai_keys_refresh_now(self):
+        self.ai_keys_draw()
+
+    def ai_key_action(self, op):
+        sel = self.ai_key_tree.selection()
+        pool = self.key_pool
+        if op == "reset":
+            self.show_banner(pool.reset()[1], "ok", 3000)
+        elif not sel:
+            self.show_banner("Click a key in the list first.", "warn", 3000)
+            return
+        else:
+            kid = sel[0]
+            rows = {r["id"]: r for r in pool.rows()}
+            if op == "use":
+                ok, msg = pool.use(kid)
+            elif op == "toggle":
+                ok, msg = pool.set_on(kid, rows[kid]["state"] == "off")
+            elif op in ("up", "down"):
+                ok, msg = pool.move(kid, -1 if op == "up" else 1)
+            else:
+                if not messagebox.askyesno(APP_NAME, f"Remove the key '{rows[kid]['label']}' from this PC?"):
+                    return
+                ok, msg = pool.remove(kid)
+            self.show_banner(msg, "ok" if ok else "err", 3000)
+        self.ai_keys_refresh_now()
+
     def ai_provider_changed(self, keep_model=False):
         ollama = self.ai_provider_var.get().startswith("Ollama")
         self.ai_model_box.configure(values=self.AI_MODELS["ollama" if ollama else "gemini"])
         if not keep_model:
             self.ai_model_var.set(self.AI_MODELS["ollama" if ollama else "gemini"][0])
-        self.ai_key_entry.configure(state="disabled" if ollama else "normal")
-        have = bool(self.ai_key())
-        self.ai_key_state.config(text="" if ollama else ("a key is saved on this PC (type a new one to replace it)" if have else "no key yet: free from Google AI Studio"))
+        for w in (self.ai_key_entry, self.ai_key_name_entry, self.ai_key_add_btn):
+            w.configure(state="disabled" if ollama else "normal")
+        if ollama:
+            self.ai_key_state.config(text="Ollama needs no key.")
         self.ai_note.config(text=("Ollama must be installed and running on this PC (ollama.com) with the model downloaded: ollama pull gemma4:e4b. "
                                   "Small local models are slower and make more mistakes than Gemini." if ollama else
                                   "Get a free key at aistudio.google.com. The free tier has low request limits (a few per minute), so a long task may pause and wait."))
@@ -5366,10 +5618,13 @@ class App(tk.Tk):
             self.cfg["ai_steps"] = max(1, min(40, int(self.ai_steps_var.get())))
         except ValueError:
             self.cfg["ai_steps"] = 12
-        key = self.ai_key_var.get().strip()
-        if key and not ollama:
-            self.ai_save_key(key)
-            self.ai_key_var.set("")
+        try:
+            self.key_pool.set_rpm(int(self.ai_rpm_var.get()))
+            self.cfg["ai_rpm"] = self.key_pool.rpm
+        except ValueError:
+            pass
+        if self.ai_key_var.get().strip() and not ollama:
+            self.ai_key_add()                                            # a key typed but not added yet is added now
         self.save_cfg_now()
         self.ai_provider_changed(keep_model=True)
         self.show_banner("AI settings saved", "ok", 4000)
@@ -5377,17 +5632,34 @@ class App(tk.Tk):
     def ai_test(self):
         self.ai_save_settings()
         cfg = self.ai_cfg()
-        key = self.ai_key()
+        pool = self.key_pool
 
         def work():
             try:
-                prov = ai.make_provider(cfg, key)
-                names = prov.models()
-                want = cfg["model"]
-                found = want in names or any(n.split(":")[0] == want.split(":")[0] and ":" in want for n in names)
-                msg = (f"Connected. {len(names)} models available." if found else
-                       f"Connected, but '{want}' is not in the list. Available: " + ", ".join(n for n in names if "flash" in n or "gemma" in n or "hydrogen" in n)[:240])
-                self.after(0, lambda: self.show_banner(msg[:160], "ok" if found else "warn", 9000))
+                if cfg["provider"] == "ollama":
+                    names = ai.make_provider(cfg, "").models()
+                    msg = f"Connected. {len(names)} models available."
+                    self.after(0, lambda: self.show_banner(msg[:160], "ok", 9000))
+                    return
+                entries = pool.entries()
+                if not entries:
+                    raise ai.ProviderError("There is no Gemini API key yet. Add one (free from Google AI Studio).", fatal=True)
+                good, notes, want = 0, [], cfg["model"]
+                for k in entries:
+                    try:
+                        names = ai.make_provider(cfg, k["key"]).models()
+                        if want in names:
+                            good += 1
+                        else:
+                            notes.append(f"'{want}' is not available. Try: " + ", ".join(n for n in names if "flash" in n or "gemma" in n)[:120])
+                    except ai.ProviderError as e:
+                        if e.kind == "badkey":
+                            pool.report_bad(k["id"], str(e))
+                        elif e.kind == "limit":
+                            pool.report_limit(k["id"], e.retry_after, e.daily)
+                        notes.append(f"{k['label']}: {str(e)[:70]}")
+                msg = f"{good} of {len(entries)} keys work." + ("  " + "  |  ".join(dict.fromkeys(notes)) if notes else "")
+                self.after(0, lambda: self.show_banner(msg[:200], "ok" if good == len(entries) else ("warn" if good else "err"), 10000))
             except ai.ProviderError as e:
                 self.after(0, lambda: self.show_banner(str(e)[:160], "err", 9000))
         threading.Thread(target=work, daemon=True).start()

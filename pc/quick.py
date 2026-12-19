@@ -189,6 +189,64 @@ def find_item(items, item_id):
     return next((i for i in items if i.get("id") == item_id), None)
 
 
+KIND_WORDS = {"url": "url", "link": "url", "web": "url", "site": "url", "website": "url",
+              "folder": "folder", "dir": "folder", "directory": "folder", "explorer": "folder",
+              "terminal": "terminal", "shell": "terminal", "cmd": "terminal", "console": "terminal"}
+
+
+def kind_word(word):
+    """'link' / 'dir' / 'shell' ... -> url | folder | terminal, or None."""
+    return KIND_WORDS.get((word or "").strip().lower())
+
+
+def resolve(items, ref):
+    """What a command named: an id, or a name (the person's own, or the automatic one shown on the bar).
+    Order: exact id, exact name, then a name that contains the text - but only if that is unambiguous.
+    Returns (item, None) or (None, why)."""
+    ref = (ref or "").strip()
+    if not ref:
+        return None, "say which shortcut (its id or its name); quick:list shows them"
+    low = ref.lower()
+    for it in items:
+        if (it.get("id") or "").lower() == low:
+            return it, None
+    named = [(row["name"], row["id"]) for g in build_view(items) for row in g["items"]]
+    exact = [i for n, i in named if n.lower() == low]
+    if len(exact) == 1:
+        return find_item(items, exact[0]), None
+    if len(exact) > 1:
+        return None, f"more than one shortcut is called '{ref}': use its id (quick:list)"
+    part = [(n, i) for n, i in named if low in n.lower()]
+    if len(part) == 1:
+        return find_item(items, part[0][1]), None
+    if len(part) > 1:
+        return None, "more than one shortcut matches '" + ref + "': " + ", ".join(n for n, _ in part[:6]) + " (use the id from quick:list)"
+    return None, f"no shortcut called '{ref}' (quick:list shows them)"
+
+
+def describe(items):
+    """One line per shortcut for quick:list: id | name | kind | target (grouped order, as on the bar)."""
+    rows = [r for g in build_view(items) for r in g["items"]]
+    if not rows:
+        return "The Quick bar is empty."
+    return "\n".join(f"{r['id']} | {r['name']} | {r['kind']} | {r['target'] or '(home folder)'}" for r in rows)
+
+
+def folder_problem(path, allow_empty=False):
+    """Why a folder may not be opened by a command (None = fine). Only real, absolute, local folders: no network paths
+    (opening \\\\server\\share would make Windows send this PC's sign-in hash to that server), nothing relative."""
+    p = (path or "").strip()
+    if not p:
+        return None if allow_empty else "give the folder's full path"
+    if p.startswith("\\\\") or p.startswith("//"):
+        return "network paths are not opened (only folders on this PC)"
+    if not os.path.isabs(p):
+        return "give the folder's full path, e.g. C:\\Users\\me\\project"
+    if not os.path.isdir(p):
+        return f"that folder does not exist on this PC: {p}"
+    return None
+
+
 def same_target(items, kind, target):
     """An existing shortcut that points at the same thing (so adding it twice does nothing)."""
     key = target.rstrip("/\\").lower() if kind != "url" else target.rstrip("/").lower()
@@ -208,8 +266,9 @@ def open_item(item):
         webbrowser.open(url)
         return True, f"Opened {url}"
     if kind == "folder":
-        if not os.path.isdir(target):
-            return False, f"that folder does not exist on this PC: {target}"
+        why = folder_problem(target)
+        if why:
+            return False, why
         if IS_WIN:
             os.startfile(target)                                   # noqa: S606  (a folder the shortcut points at, opened in Explorer)
         else:
@@ -217,8 +276,9 @@ def open_item(item):
         return True, f"Opened folder {target}"
     if kind == "terminal":
         cwd = target if target else os.path.expanduser("~")
-        if not os.path.isdir(cwd):
-            return False, f"that folder does not exist on this PC: {cwd}"
+        why = folder_problem(cwd)
+        if why:
+            return False, why
         if IS_WIN:
             wt = shutil.which("wt")
             if wt:

@@ -12,12 +12,14 @@ Pure Python standard library, no tkinter and no Windows calls in here, so all of
 """
 import base64
 import json
+import os
 import re
 import threading
 import time
 import urllib.error
 import urllib.request
 
+import quick
 import scope
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -50,8 +52,14 @@ COMMANDS = {
     "stream": ("stream:on[:low|med|high] | stream:off", "input", "Start or stop the live screen view for the phone."),
     "cursor": ("cursor:on | cursor:off", "safe", "Show or hide the remote cursor."),
     "name": ("name:<text>", "safe", "The name shown next to the remote cursor."),
-    "quick": ("quick:run:<id>", "ask", "Open a saved Quick bar shortcut (a link, folder or terminal)."),
+    "quick": ("quick:open:<url|folder|terminal>:<address or full folder path> | quick:list | quick:run:<id or name> | quick:add:<url|folder|terminal>:<target>[|name] | quick:save | quick:remove:<id or name> | quick:rename:<id or name>|<new name>", "ask",
+              "The Quick bar's own tools. quick:open opens a web link in the browser, a folder in Explorer or a terminal in a folder, right away, WITHOUT it having to be saved "
+              "(web links must be http/https, folders full local paths). quick:save keeps the last thing you opened on the bar; quick:add saves something without opening it; "
+              "quick:list shows the saved ones with their ids; quick:run opens a saved one by id or name. Opening a link or folder is the quickest way to get to a website or a folder."),
     "quickbar": ("quickbar:on | quickbar:off | quickbar:toggle", "safe", "Show or hide the Quick bar on the PC."),
+    "switch": ("switch:list | switch:<files|git|extract|zips|fetch|remote|ai>:on|off|toggle|status", "safe",
+               "The owner's permission switches (the tick boxes for what the phone may do: browse shared folders, git, extract zips, zip downloads, sending files to the phone, "
+               "live connection from another PC, the phone talking to the AI). switch:list shows all. Switching OFF is allowed; switching ON needs approval."),
     "git": ("git:status:<id>:<folder> | git:run:<id>:<push|commit|pushonly>:<folder>|<message>", "safe",
             "git:status reads a repository inside a shared folder. git:run commits and/or pushes it (never forced). Only run needs approval."),
     "autoupdate": ("autoupdate:status | msg:<text> | skip | jmsg:<id>:<text> | jskip:<id> | cancel:<id> | target:<id>:<project> | auto:<project>:on|off | add:<folder>", "safe",
@@ -60,7 +68,7 @@ COMMANDS = {
               + scope.HELP.replace("\n", "\n      ") + "\n      (Move it freely; it does not touch the real mouse until go or click.)"),
     "wait": ("wait:<seconds 1-10>", "safe", "Do nothing for a moment (let a window open or a page load) before the next screenshot."),
 }
-NEVER = ("ai",)                  # the AI can never start the AI
+NEVER = ("ai", "aikey")          # the AI can never start the AI, nor touch its own keys
 MAX_WAIT = 10
 
 
@@ -79,6 +87,23 @@ def classify(text):
         return "ask" if rest.strip().lower().startswith("run") else "safe"
     if name == "scope":
         return "input" if rest.strip().lower().split(":")[0] in ("go", "click") else "safe"
+    if name == "switch":
+        parts = [x.strip().lower() for x in rest.strip().split(":")]
+        op = parts[1] if len(parts) > 1 else "status"
+        return "safe" if op in ("status", "") else ("input" if op == "off" else "ask")
+    if name == "quick":
+        verb, _, tail = rest.strip().partition(":")
+        verb = verb.strip().lower()
+        if verb == "list":
+            return "safe"
+        if verb == "open":
+            kind = quick.kind_word(tail.partition(":")[0])
+            if kind is None and quick.normalize_url(tail.partition("|")[0]):
+                kind = "url"
+            return "input" if kind in ("url", "folder") else "ask"          # a terminal, or a saved shortcut named by id (could be a terminal): ask
+        if verb in ("add", "save", "rename"):
+            return "input"
+        return "ask"
     if name == "autoupdate":
         return "safe" if rest.strip().lower() == "status" else "ask"
     return tier
@@ -134,10 +159,13 @@ TOOL_PARAM = "The command text, exactly as in the list, e.g. screenshot or volum
 # Model back ends
 # ---------------------------------------------------------------------------------------------------------------------------
 class ProviderError(Exception):
-    def __init__(self, msg, retry_after=None, fatal=False):
+    """kind: "limit" (this key's free quota is used up: per minute, or per day when daily=True) | "badkey" (this key is refused) | "" (anything else)"""
+    def __init__(self, msg, retry_after=None, fatal=False, kind="", daily=False):
         super().__init__(msg)
         self.retry_after = retry_after
         self.fatal = fatal
+        self.kind = kind
+        self.daily = daily
 
 
 def http_json(url, body, headers=None, timeout=90, method="POST"):
@@ -164,11 +192,15 @@ def http_json(url, body, headers=None, timeout=90, method="POST"):
         except Exception:
             pass
         msg = (msg or raw or e.reason or "")[:300]
-        if e.code in (429, 503):
-            raise ProviderError(f"The model is busy or the free limit is used up ({e.code}): {msg}", retry_after=retry or 20)
+        if e.code == 429:
+            daily = bool(re.search(r"per ?day|daily|PerDay", raw, re.I))
+            raise ProviderError(f"The free limit of this key is used up ({e.code}{', per day' if daily else ''}): {msg}", retry_after=retry or 20, kind="limit", daily=daily)
+        if e.code == 503:
+            raise ProviderError(f"The model is busy ({e.code}): {msg}", retry_after=retry or 20)
         if e.code in (400, 401, 403, 404):
             hint = {401: " (check the API key)", 403: " (check the API key and that this model is allowed for it)", 404: " (check the model name)"}.get(e.code, "")
-            raise ProviderError(f"The model refused the request ({e.code}){hint}: {msg}", fatal=True)
+            badkey = e.code in (401, 403) or bool(re.search(r"api[ _]?key[^.]{0,40}(not valid|invalid|expired|revoked)|API_KEY_INVALID", raw, re.I))
+            raise ProviderError(f"The model refused the request ({e.code}){hint}: {msg}", fatal=True, kind="badkey" if badkey else "")
         raise ProviderError(f"Model error {e.code}: {msg}")
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise ProviderError(f"Could not reach the model: {getattr(e, 'reason', e)}")
@@ -291,11 +323,292 @@ class Ollama:
         return sorted(m["name"] for m in r.get("models", []))
 
 
+# ---------------------------------------------------------------------------------------------------------------------------
+# Several API keys, switched automatically
+# ---------------------------------------------------------------------------------------------------------------------------
+def _next_daily_reset(now):
+    """Gemini's free daily quota resets at midnight Pacific time = 07:00/08:00 UTC; 08:00 UTC is the safe (later) one."""
+    day = int(now // 86400) * 86400 + 8 * 3600
+    return day if day > now else day + 86400
+
+
+class KeyPool:
+    """The AI's API keys: kept in one file on this PC (never sent to the phone or the server), used one at a time.
+
+    The current key stays in use until it is in trouble; then the next usable one takes over by itself:
+      - "slow down" (per-minute limit)  -> that key rests for the time Google asks for
+      - "daily limit used up"           -> that key rests until the quota resets (08:00 UTC)
+      - key refused (invalid / revoked) -> that key is marked invalid and skipped until you re-enable it
+      - before the limit: a key that already made `rpm` requests in the last minute is passed over, if another key has room
+    Keys from the SAME Google project share one quota, so switching only helps with keys from different projects."""
+    ENV_ID = "env"
+
+    def __init__(self, path, legacy_path=None, env_key="", rpm=8, now=time.time):
+        self.path, self.legacy_path, self.now = path, legacy_path, now
+        self.rpm = int(rpm)
+        self._lock = threading.RLock()
+        self.cur = 0
+        self.keys = []               # persisted: {"id","label","key","on"}
+        self.rt = {}                 # runtime per id: {"until","why","bad","hits":[t..],"used","day"}
+        self.env_key = (env_key or "").strip()
+        self._load()
+
+    # --- file
+    def _load(self):
+        data = None
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            self.rpm = int(data.get("rpm", self.rpm) or 0)
+            self.keys = [{"id": str(k["id"]), "label": str(k.get("label") or ""), "key": str(k["key"]), "on": bool(k.get("on", True))}
+                         for k in data.get("keys", []) if isinstance(k, dict) and k.get("key") and k.get("id")]
+        elif self.legacy_path:
+            try:
+                with open(self.legacy_path, "r", encoding="utf-8") as f:
+                    old = f.read().strip()
+            except OSError:
+                old = ""
+            if old:
+                self.keys = [{"id": self._new_id(), "label": "Key 1", "key": old, "on": True}]
+                if self._save():
+                    try:
+                        os.remove(self.legacy_path)          # one copy of the secret only
+                    except OSError:
+                        pass
+
+    def _new_id(self):
+        return "k" + os.urandom(3).hex()
+
+    def _save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"rpm": self.rpm, "keys": self.keys}, f)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.path)
+            return True
+        except OSError:
+            return False
+
+    # --- the list
+    def _all(self):
+        env = [{"id": self.ENV_ID, "label": "GEMINI_API_KEY (environment)", "key": self.env_key, "on": True}] if self.env_key else []
+        return env + self.keys
+
+    def _r(self, kid):
+        return self.rt.setdefault(kid, {"until": 0.0, "why": "", "bad": False, "hits": [], "used": 0, "day": 0})
+
+    def _recent(self, kid, now):
+        r = self._r(kid)
+        r["hits"] = [t for t in r["hits"] if now - t < 60]
+        return len(r["hits"])
+
+    def _state(self, k, now):
+        r = self._r(k["id"])
+        if not k["on"]:
+            return "off", "switched off"
+        if r["bad"]:
+            return "invalid", r["why"] or "refused by Google"
+        if r["until"] > now:
+            return ("daily" if r["why"] == "daily" else "cooling"), f"ready again in {int(r['until'] - now) + 1} s" if r["until"] - now < 3600 else "ready again after the daily reset"
+        if self.rpm and self._recent(k["id"], now) >= self.rpm:
+            return "busy", "at its per-minute budget"
+        return "ready", ""
+
+    def has_keys(self):
+        with self._lock:
+            return bool(self._all())
+
+    def rows(self):
+        """For the window: [{id,label,tail,state,detail,used,current}] in order."""
+        with self._lock:
+            now = self.now()
+            allk = self._all()
+            cur = allk[self.cur]["id"] if 0 <= self.cur < len(allk) else None
+            out = []
+            for k in allk:
+                st, detail = self._state(k, now)
+                out.append({"id": k["id"], "label": k["label"] or "(no name)", "tail": "\u2026" + k["key"][-4:], "state": st, "detail": detail,
+                            "used": self._r(k["id"])["used"] if self._r(k["id"])["day"] == int(now // 86400) else 0, "current": k["id"] == cur})
+            return out
+
+    def peek_key(self):
+        """A key to build the provider with (the current one, else the first usable one, else any); "" if there is none."""
+        with self._lock:
+            allk = self._all()
+            if not allk:
+                return ""
+            now = self.now()
+            for k in allk[self.cur:] + allk[:self.cur]:
+                if self._state(k, now)[0] in ("ready", "busy"):
+                    return k["key"]
+            return allk[min(self.cur, len(allk) - 1)]["key"]
+
+    def add(self, key, label=""):
+        key = (key or "").strip()
+        if len(key) < 20 or re.search(r"\s", key):
+            return False, "That does not look like an API key (it is one long word, about 39 characters)."
+        with self._lock:
+            if any(k["key"] == key for k in self._all()):
+                return False, "That key is already in the list."
+            n = len(self.keys) + 1
+            k = {"id": self._new_id(), "label": (label or "").strip()[:30] or f"Key {n}", "key": key, "on": True}
+            self.keys.append(k)
+            self._save()
+            return True, f"Added '{k['label']}' (\u2026{key[-4:]})."
+
+    def _find(self, ref):
+        ref = (ref or "").strip().lower()
+        allk = self._all()
+        for k in allk:
+            if k["id"].lower() == ref:
+                return k
+        hits = [k for k in allk if ref and (k["label"].lower() == ref or k["label"].lower().startswith(ref) or k["key"][-4:].lower() == ref)]
+        return hits[0] if len(hits) == 1 else None
+
+    def remove(self, ref):
+        with self._lock:
+            k = self._find(ref)
+            if not k or k["id"] == self.ENV_ID:
+                return False, "No such key (the environment variable key can only be removed by unsetting it)."
+            self.keys[:] = [x for x in self.keys if x["id"] != k["id"]]
+            self.rt.pop(k["id"], None)
+            self.cur = 0
+            self._save()
+            return True, f"Removed '{k['label']}'."
+
+    def set_on(self, ref, on):
+        with self._lock:
+            k = self._find(ref)
+            if not k:
+                return False, "No such key."
+            k["on"] = bool(on)
+            r = self._r(k["id"])
+            if on:
+                r["bad"], r["until"], r["why"] = False, 0.0, ""          # switching it on again = give it another chance
+            self._save()
+            return True, f"'{k['label']}' is {'on' if on else 'off'}."
+
+    def move(self, ref, delta):
+        with self._lock:
+            k = self._find(ref)
+            if not k or k not in self.keys:
+                return False, "No such key."
+            i = self.keys.index(k)
+            j = max(0, min(len(self.keys) - 1, i + delta))
+            self.keys.insert(j, self.keys.pop(i))
+            self._save()
+            return True, "Moved."
+
+    def use(self, ref):
+        """Make this key the current one now."""
+        with self._lock:
+            k = self._find(ref)
+            allk = self._all()
+            if not k:
+                return False, "No such key."
+            self.cur = allk.index(k)
+            r = self._r(k["id"])
+            r["until"] = 0.0
+            return True, f"Using '{k['label']}' now."
+
+    def reset(self):
+        """Forget every rest period and 'invalid' mark (e.g. after the daily reset, or after fixing a key)."""
+        with self._lock:
+            for r in self.rt.values():
+                r.update(until=0.0, why="", bad=False, hits=[])
+            return True, "All keys are ready again."
+
+    def entries(self):
+        """Copies of every key WITH its secret - only for code on this PC that has to call Google with them."""
+        with self._lock:
+            return [dict(k) for k in self._all()]
+
+    def next(self):
+        """Move on to the next key that is switched on and not refused (the current one is left as it is)."""
+        with self._lock:
+            allk = self._all()
+            now = self.now()
+            for i in range(1, len(allk)):                     # (never the current key itself)
+                j = (self.cur + i) % len(allk) if allk else 0
+                if allk and self._state(allk[j], now)[0] in ("ready", "busy"):
+                    self.cur = j
+                    return True, f"Using '{allk[j]['label']}' now."
+            return False, "No other key is ready."
+
+    def set_rpm(self, n):
+        with self._lock:
+            self.rpm = max(0, min(600, int(n)))
+            self._save()
+
+    # --- used by the agent loop
+    def acquire(self):
+        """-> (key dict or None, seconds to wait or None, switched_from label or None).
+        A key dict is given when one may be used right now (the request is counted). With none ready: the shortest wait, or None when
+        every key is off / invalid."""
+        with self._lock:
+            now = self.now()
+            allk = self._all()
+            if not allk:
+                return None, None, None
+            n = len(allk)
+            self.cur = min(self.cur, n - 1)
+            order = [(self.cur + i) % n for i in range(n)]
+            waits = []
+            for idx in order:
+                k = allk[idx]
+                st, _ = self._state(k, now)
+                if st == "ready":
+                    switched = allk[self.cur]["label"] if idx != self.cur else None
+                    self.cur = idx
+                    r = self._r(k["id"])
+                    r["hits"].append(now)
+                    day = int(now // 86400)
+                    if r["day"] != day:
+                        r["day"], r["used"] = day, 0
+                    r["used"] += 1
+                    return dict(k), None, switched
+                r = self._r(k["id"])
+                if st in ("cooling", "daily"):
+                    waits.append(r["until"] - now)
+                elif st == "busy":
+                    waits.append(max(0.5, min(t for t in r["hits"]) + 60 - now))
+            return None, (min(waits) if waits else None), None
+
+    def report_limit(self, kid, retry_after, daily):
+        with self._lock:
+            now = self.now()
+            r = self._r(kid)
+            if daily:
+                r["until"], r["why"] = _next_daily_reset(now), "daily"
+            else:
+                r["until"], r["why"] = now + max(5.0, min(300.0, (retry_after or 30) + 1)), "minute"
+
+    def report_bad(self, kid, why):
+        with self._lock:
+            r = self._r(kid)
+            r["bad"], r["why"] = True, (why or "refused by Google")[:120]
+
+    def summary(self):
+        """One line per key for the phone / commands (labels and states only, never a key)."""
+        rows = self.rows()
+        if not rows:
+            return "No API keys yet."
+        return "\n".join(f"{'>' if r['current'] else ' '} {r['label']} ({r['tail']}): {r['state']}{' - ' + r['detail'] if r['detail'] else ''}, {r['used']} requests today" for r in rows)
+
+
 def make_provider(cfg, key, post=http_json):
     if cfg.get("provider") == "ollama":
         return Ollama(cfg.get("ollama_url"), cfg.get("model") or "gemma4:e4b", post=post)
     if not key:
-        raise ProviderError("There is no Gemini API key yet. Open the AI tab on the PC and paste one (free from Google AI Studio).", fatal=True)
+        raise ProviderError("There is no Gemini API key yet. Open the AI tab on the PC and add one (free from Google AI Studio).", fatal=True)
     return Gemini(key, cfg.get("model") or "gemini-3.8-flash", base=cfg.get("gemini_base"), post=post)
 
 
@@ -351,8 +664,9 @@ class Controller:
     APPROVE_WAIT_S = 120
     HISTORY_MAX = 40
 
-    def __init__(self, get_cfg, get_key, run_cmd, context=lambda: "", post=http_json, sleep=time.sleep, on_shot=None):
+    def __init__(self, get_cfg, get_key, run_cmd, context=lambda: "", post=http_json, sleep=time.sleep, on_shot=None, pool=None):
         self.get_cfg, self.get_key, self.run_cmd, self.context, self.post, self.sleep = get_cfg, get_key, run_cmd, context, post, sleep
+        self.pool = pool                 # a KeyPool: several keys, switched by themselves (None = just get_key())
         self.tr = Transcript()
         self.on_shot = on_shot or (lambda png: None)
         self.history = []
@@ -405,22 +719,48 @@ class Controller:
         return f"{'working' if self.busy() else 'idle'}, {len(self.tr.msgs)} messages" + (", waiting for your OK" if self.tr.pend else "")
 
     # ----- the loop
+    def _wait(self, secs, text):
+        self.tr.add("s", text)
+        end = time.time() + secs
+        while time.time() < end and not self._stop.is_set():
+            self.sleep(0.25)
+
     def _model_call(self, prov, system, vision):
         tries = 0
+        pool = self.pool if getattr(prov, "name", "") == "gemini" else None
+        switches = 0
         while True:
             if self._stop.is_set():
                 return None
+            entry = None
+            if pool is not None:
+                entry, wait, was = pool.acquire()
+                if entry is None:
+                    if wait is None:
+                        raise ProviderError("None of the API keys can be used right now (all are switched off or refused). Check the keys in the AI tab.", fatal=True)
+                    if wait > 90:
+                        raise ProviderError("Every API key has used up its free limit for now (the daily limits reset in the early morning UTC). Add another key, or try later.", fatal=True)
+                    self._wait(min(95.0, wait + 1), f"Every key is at its limit. Waiting {int(wait) + 1} s for the first one to be ready...")
+                    continue
+                if was:
+                    self.tr.add("s", f"Switched to key '{entry['label']}' ('{was}' is resting).")
+                prov.key = entry["key"]
             try:
                 return prov.chat(system, self.history, vision)
             except ProviderError as e:
+                if entry is not None and e.kind in ("limit", "badkey") and switches < 12:
+                    switches += 1
+                    if e.kind == "limit":
+                        pool.report_limit(entry["id"], e.retry_after, e.daily)
+                        self.tr.add("s", f"Key '{entry['label']}' hit its {'daily' if e.daily else 'per-minute'} limit.")
+                    else:
+                        pool.report_bad(entry["id"], str(e))
+                        self.tr.add("s", f"Key '{entry['label']}' was refused by Google and is marked invalid.")
+                    continue                            # acquire() now hands out the next usable key, or tells us how long to wait
                 tries += 1
                 if e.fatal or tries > 3 or e.retry_after is None:
                     raise
-                wait = min(70.0, max(2.0, e.retry_after) + 1)
-                self.tr.add("s", f"The model asked to slow down (free limit). Waiting {int(wait)} s...")
-                end = time.time() + wait
-                while time.time() < end and not self._stop.is_set():
-                    self.sleep(0.25)
+                self._wait(min(70.0, max(2.0, e.retry_after) + 1), f"The model asked to slow down (free limit). Waiting {int(min(70.0, max(2.0, e.retry_after) + 1))} s...")
 
     def _trim(self):
         while len(self.history) > self.HISTORY_MAX:
@@ -494,7 +834,8 @@ class Controller:
         try:
             cfg = dict(self.get_cfg())
             vision = bool(cfg.get("vision", True))
-            prov = make_provider(cfg, self.get_key(), post=self.post)
+            key = (self.pool.peek_key() if self.pool is not None else "") or self.get_key()
+            prov = make_provider(cfg, key, post=self.post)
             system = system_prompt(self.context(), vision)
             self.history.append({"k": "user", "text": task})
             for step in range(int(cfg.get("max_steps", 12))):

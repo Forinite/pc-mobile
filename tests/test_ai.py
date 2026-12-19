@@ -33,7 +33,11 @@ for t, want in [("screenshot", "safe"), ("volume:30", "safe"), ("mouse:50%,40%",
                 ("paste:hello", "ask"), ("keys:alt+f4", "ask"), ("drag:1%,1%>2%,2%", "ask"), ("fs:list:a1:1:0:C:\\x", "safe"),
                 ("git:status:a:C:\\x", "safe"), ("git:run:a:push:C:\\x|m", "ask"), ("autoupdate:status", "safe"), ("autoupdate:skip", "ask"),
                 ("extract:a|b|c", "ask"), ("ai:ask:hi", "bad"), ("AI:stop", "bad"), ("rm -rf /", "bad"), ("powershell:x", "bad"), ("", "bad"),
-                ("wait:2", "safe"), ("lock:on", "ask"), ("quick:run:x", "ask")]:
+                ("wait:2", "safe"), ("lock:on", "ask"), ("quick:run:x", "ask"),
+                ("quick:list", "safe"), ("quick:open:url:github.com", "input"), ("quick:open:folder:C:\\x", "input"), ("quick:open:terminal:C:\\x", "ask"),
+                ("quick:open:mysaved", "ask"), ("quick:add:url:x.com", "input"), ("quick:save", "input"), ("quick:remove:x", "ask"), ("quick:rename:a|b", "input"),
+                ("switch:list", "safe"), ("switch:files", "safe"), ("switch:files:off", "input"), ("switch:files:on", "ask"), ("switch:git:toggle", "ask"),
+                ("aikey:status", "bad"), ("aikey:use:x", "bad")]:
     check(ai.classify(t) == want, f"classify {t!r} = {ai.classify(t)} (want {want})")
 check(ai.needs_approval("ask", "normal") and not ai.needs_approval("input", "normal") and not ai.needs_approval("safe", "normal"), "normal mode")
 check(ai.needs_approval("input", "strict") and not ai.needs_approval("safe", "strict"), "strict mode")
