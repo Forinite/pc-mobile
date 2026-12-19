@@ -54,6 +54,26 @@ For Ollama: install Ollama, run `ollama pull gemma4:e4b`, then pick *Ollama (thi
 
 **What this does not protect against:** the AI can click. If it is allowed to click and the model is fooled or wrong, a click on the wrong button is a click on the wrong button. Watch the first runs, keep the default mode, and do not leave passwords or private pages open while it works. "Never ask" mode removes the safety net.
 
+## PC Pilot: the scope (aiming tool) and the floating AI icon
+
+**The scope** is a transparent, click-through layer over the whole screen with one red point that shows its own coordinates (screen percents, the same as `mouse:`), plus an optional grid with cell ids. It is built into the app, so moving it is instant and free (no real mouse movement, no screenshot); the AI walks it onto a target, checks, then clicks. It is an ordinary command (`scope:...`), so the phone can use it too.
+
+| Command | What it does |
+|---|---|
+| `scope:on` / `scope:off` | open / close the overlay |
+| `scope:to:50%,40%` or `scope:to:B2` (`B2@tl`, `@br`, `@t`...) | put the point at a place or a cell's centre / corner / edge |
+| `scope:move:left[:3 \| 12% \| 80px \| half]` | relative move. A step is one grid cell (or 10% of a focused region, or 5% of the screen). `half` = half of your previous step, so overshooting and going back with `half` bisects onto the target |
+| `scope:nudge:-3,2` | diagonal move in screen percents |
+| `scope:grid:6x4` / `scope:grid:off` | divide the current region into columns x rows (cells A1, B1 ... like a spreadsheet) |
+| `scope:focus:B2:3x3` | make cell B2 the region (point jumps to its centre) and grid it 3x3 in the same command. Nest as deep as you like; every cell has a unique path such as `B2>C1`; `scope:back` steps out, `scope:reset` clears |
+| `scope:cell:B2` | centre and edges (percent and pixels) of a cell, only when asked, so nothing is sent needlessly |
+| `scope:info`, `scope:zoom[:20]` | where everything is; a close-up picture around the point |
+| `scope:go`, `scope:click[:right\|double]` | move the real mouse to the point / move and click |
+
+The AI is told how to use it (aim, grid, focus, check, click). `go` and `click` count as input (ask only in strict mode); everything else is look-only.
+
+**The floating AI icon** (PC Pilot only; AI tab > "Floating AI icon"): a small round icon on top of everything, draggable, that shows what the AI is doing right now (the current command or its latest words). It turns amber and shows tick/cross buttons when the AI needs your OK. Click it to open a compact chat (messages, a box to type in, Send/Stop); right-click for a menu. It hides itself for the moment the AI takes a screenshot, so it is never in the picture or covering what the AI looks at.
+
 ## PC Pilot: what the phone shows
 
 The **AI** tab: your messages, the AI's replies, each command and its result, the last screenshot the AI saw, an **Allow / Deny** card when it waits for you, Stop and New chat. A dot appears on the tab while it waits for your OK. The chat itself lives on the PC and is copied to the server (`aichat` / `aishot`, newest only) so you can pick it up from any phone paired with that PC.
@@ -63,6 +83,7 @@ Commands behind it (you can also type them in the phone's raw message box): `ai:
 ## PC Pilot: files
 
 * `pc/edition.py` which app this is; `pc/pc_pilot.py` the Pilot entry point.
+* `pc/scope.py` (logic), `pc/scopewin.py` (the overlay), `pc/floatwin.py` (the floating icon / chat).
 * `pc/ai.py` the AI: command list and risk classes, Gemini and Ollama back ends, agent loop (no tkinter, fully tested offline).
 * `pc/pc_app.py` the PC app (AI tab, `ai:` command, approvals, chat upload).
 * `android/.../AiScreen.kt` the phone's chat.

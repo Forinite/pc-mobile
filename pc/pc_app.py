@@ -33,6 +33,9 @@ import quickbar
 import ai
 import autoupdate
 import edition
+import floatwin
+import scope
+import scopewin
 import gitops
 import rcclassic
 import rcclient
@@ -1276,7 +1279,7 @@ OVERLAY_MIN_S, OVERLAY_MAX_S, OVERLAY_DEFAULT_S = 5, 3600, 15
 HEARTBEAT_S = 5                       # the PC reports its status this often; the phone calls it "online" while the last report is < 20 s old
 OVERLAY_SETTLE_S = 0.3                # after the overlay is cleared for a phone command, wait this long so the real screen is on show (screenshots!)
 # Phone commands that mean "I am about to look at / use the screen": they clear the overlay first.
-SCREEN_COMMANDS = {"screenshot", "mouse", "drag", "click", "select", "copy", "paste", "enter", "keys", "stream"}
+SCREEN_COMMANDS = {"screenshot", "scope", "mouse", "drag", "click", "select", "copy", "paste", "enter", "keys", "stream"}
 OVERLAY_USAGE = f"usage: overlay:on, overlay:off, overlay:show, overlay:hide or overlay:delay:<{OVERLAY_MIN_S}-{OVERLAY_MAX_S} seconds>"
 AWAKE_USAGE = "usage: awake:on, awake:off, awake:screen:on or awake:screen:off"
 ZIP_USAGE = "usage: zip:download:<id> or zip:download:all"
@@ -1725,7 +1728,7 @@ LOCK_USAGE = "usage: lock:on, lock:off, lock:idle:<10-14400 seconds>, lock:hold[
 LOCK_IDLE_MIN, LOCK_IDLE_MAX, LOCK_IDLE_DEFAULT = 10, 14400, 120
 LOCK_HOLD_MAX_MIN = 240          # "lock now" can be set up to 4 hours ahead
 UNLOCK_DEFAULT = "ctrl+alt+shift+u"
-CONTROL_COMMANDS = {"mouse", "drag", "click", "select", "copy", "paste", "enter", "keys"}      # "the phone is operating this PC"
+CONTROL_COMMANDS = {"scope", "mouse", "drag", "click", "select", "copy", "paste", "enter", "keys"}      # "the phone is operating this PC"
 _NORM_VK = {0xA0: 0x10, 0xA1: 0x10, 0xA2: 0x11, 0xA3: 0x11, 0xA4: 0x12, 0xA5: 0x12, 0x5C: 0x5B}
 _VK_NAMES = {v: n for n, v in _VK.items()}
 _MOUSE_NAMES = {0x201: "left mouse button", 0x204: "right mouse button", 0x207: "middle mouse button", 0x20B: "side mouse button",
@@ -2045,6 +2048,77 @@ def act_name(arg):
     return Result(True, f"The remote cursor now shows the name \"{name}\"" if name else "The remote cursor shows no name")
 
 
+# ---- the scope: a red aiming point + grid the AI (or the phone) can move around cheaply (logic in scope.py, picture in scopewin.py) ----
+def real_screen_size():
+    if not IS_WIN:
+        return 1920, 1080
+    with _real_pixels():
+        return _user32.GetSystemMetrics(78), _user32.GetSystemMetrics(79)
+
+
+class ScopeState:
+    sc = scope.Scope(screen=real_screen_size)          # the app gives it a redraw callback once the window exists
+
+
+def crop_bgra(w, h, bgra, x0, y0, x1, y1):
+    return b"".join(bgra[(y * w + x0) * 4:(y * w + x1) * 4] for y in range(y0, y1))
+
+
+def upscale_bgra(w, h, bgra, k):
+    if k <= 1:
+        return bgra
+    out = []
+    for y in range(h):
+        row = bgra[y * w * 4:(y + 1) * w * 4]
+        big = b"".join(row[i:i + 4] * k for i in range(0, len(row), 4))
+        out.extend([big] * k)
+    return b"".join(out)
+
+
+def scope_zoom(sc, rest, grab=None):
+    """A close-up of the screen around the scope's point (native pixels, enlarged if small). Returns a Result with a preview picture."""
+    try:
+        pct = float(rest.strip().rstrip("%") or 20)
+    except ValueError:
+        return Result(False, "usage: scope:zoom[:<width in percent of the screen, 5-100>]")
+    frac = min(1.0, max(0.05, pct / 100))
+    w, h, bgra = (grab or _grab_screen)()
+    snap = sc.snapshot()
+    cw = max(16, min(w, round(w * frac)))
+    ch = max(10, min(h, round(cw * h / w)))
+    cx, cy = snap["px"] * (w - 1), snap["py"] * (h - 1)
+    x0 = int(min(max(0, cx - cw / 2), w - cw))
+    y0 = int(min(max(0, cy - ch / 2), h - ch))
+    data = crop_bgra(w, h, bgra, x0, y0, x0 + cw, y0 + ch)
+    k = max(1, min(4, -(-640 // cw)))
+    png = encode_png(cw * k, ch * k, upscale_bgra(cw, ch, data, k))
+    ix, iy = (cx - x0) / cw * 100, (cy - y0) / ch * 100
+    return Result(True, f"Close-up of x {x0 / (w - 1) * 100:.1f}-{(x0 + cw) / (w - 1) * 100:.1f}%, y {y0 / (h - 1) * 100:.1f}-{(y0 + ch) / (h - 1) * 100:.1f}% of the screen; "
+                        f"the point is at {ix:.0f}%,{iy:.0f}% of this picture.", preview=png, screen=(cw * k, ch * k))
+
+
+def act_scope(arg):
+    """scope:<op>... see scope.HELP. The ops that need the real screen or mouse (zoom, go, click) are handled here."""
+    sc = ScopeState.sc
+    op, _, rest = (arg or "").strip().partition(":")
+    op = op.strip().lower()
+    if op == "zoom":
+        if not IS_WIN:
+            return Result(False, "scope:zoom is only supported on Windows")
+        return scope_zoom(sc, rest)
+    if op in ("go", "click"):
+        if not IS_WIN:
+            return Result(False, "mouse control is only supported on Windows")
+        x, y = sc.point_px()
+        res = act_mouse(f"{x},{y}")
+        if not res.ok or op == "go":
+            return Result(res.ok, res.text)
+        clicked = act_click(rest.strip() or "left")
+        return Result(clicked.ok, f"At the scope point ({x},{y}): {clicked.text}")
+    ok, text = sc.run(arg)
+    return Result(ok, text)
+
+
 class AiState:
     ctl = None              # the ai.Controller, set by the app
     enabled = True          # PC setting: may the phone talk to the AI
@@ -2164,7 +2238,7 @@ ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mous
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
            "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
            "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
-           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate, "ai": act_ai}
+           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate, "ai": act_ai, "scope": act_scope}
 EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate", "ai")       # argument kept EXACTLY as sent (text, paths, a name)
 
 
@@ -2533,6 +2607,9 @@ class App(tk.Tk):
         AutoState.mgr = self.au
         AutoState.changed = self._au_changed
         self.au_dialogs = {}
+        self.scope_win = scopewin.ScopeWindow(self)
+        ScopeState.sc.changed = lambda: self.events.put(("scope", None, None))
+        self.float_ai = None
         self.ai_screen = None                                       # (width, height), kept up to date by ai_refresh
         self.ai_png = None                                          # the newest screenshot the AI took (shown on the phone's chat)
         self.ai_pub_ev = threading.Event()
@@ -2541,6 +2618,7 @@ class App(tk.Tk):
         self.ai_ctl.tr.notify = self.ai_pub_ev.set
         if ED["ai"]:
             AiState.ctl = self.ai_ctl
+            self.after(700, self.float_apply)                       # the floating AI icon (floatwin.py)
         AiState.enabled = bool(self.cfg.get("ai_phone", True))
         if ED["ai"]:
             threading.Thread(target=self._ai_pub_loop, daemon=True).start()
@@ -4969,6 +5047,11 @@ class App(tk.Tk):
         self.delayed_action(f"keys:{text}", label, "click into the window first")
 
     def on_close(self):
+        ScopeState.sc.on = False
+        try:
+            self.scope_win.apply(ScopeState.sc.snapshot())
+        except Exception:
+            pass
         if self.lid_keep and IS_WIN:
             self._lid_set(False)                          # put the normal lid action back (it is applied again at the next start)
         InputLock.release()
@@ -5197,6 +5280,8 @@ class App(tk.Tk):
         self.ai_mode_box.pack(side="left")
         ttk.Checkbutton(row3, text="AI may see screenshots", variable=self.ai_vision_var, style="Card.TCheckbutton").pack(side="left", padx=10)
         ttk.Checkbutton(row3, text="Phone may talk to the AI", variable=self.ai_phone_var, style="Card.TCheckbutton").pack(side="left")
+        self.ai_float_var = tk.BooleanVar(value=bool(self.cfg.get("ai_float", True)))
+        ttk.Checkbutton(row3, text="Floating AI icon", variable=self.ai_float_var, style="Card.TCheckbutton", command=self.float_toggle).pack(side="left", padx=10)
         self.ai_note = self.note(tab, "", pad=(2, 2), indent=10)
         self.ai_log = tk.Text(tab, state="disabled", wrap="word", font=(UI_FONT, 10), relief="flat", borderwidth=0, height=10,
                               background=PAL["card"], foreground=PAL["text"], padx=12, pady=8, spacing1=2, spacing3=2, highlightthickness=0)
@@ -5219,6 +5304,43 @@ class App(tk.Tk):
         ttk.Button(self.ai_bar, text="New chat", command=self.ai_new_chat).pack(side="left", padx=6)
         self.ai_provider_changed(keep_model=True)
         self.after(400, self.ai_refresh)
+
+    # ---- the floating AI icon / chat window ----
+    def float_toggle(self):
+        self.cfg["ai_float"] = bool(self.ai_float_var.get())
+        self.save_cfg_now()
+        self.float_apply()
+
+    def float_apply(self):
+        if not ED["ai"]:
+            return
+        want = bool(self.cfg.get("ai_float", True))
+        if want and self.float_ai is None:
+            self.float_ai = floatwin.FloatAI(self, self.ai_ctl, PAL, UI_FONT, self.float_pos_get, self.float_pos_set, open_main=self.float_open_main, hide_cb=self.float_hide_cb)
+            self.float_ai.show()
+        elif not want and self.float_ai is not None:
+            self.float_ai.close()
+            self.float_ai = None
+
+    def float_pos_get(self):
+        x, y = self.cfg.get("ai_float_x"), self.cfg.get("ai_float_y")
+        return (int(x), int(y)) if x is not None and y is not None else None
+
+    def float_pos_set(self, x, y):
+        self.cfg["ai_float_x"], self.cfg["ai_float_y"] = int(x), int(y)
+        self.save_cfg_now()
+
+    def float_open_main(self):
+        self.deiconify()
+        self.lift()
+        try:
+            self.notebook.select(self.pages["ai"])
+        except Exception:
+            pass
+
+    def float_hide_cb(self):
+        self.ai_float_var.set(False)
+        self.float_toggle()
 
     def ai_provider_changed(self, keep_model=False):
         ollama = self.ai_provider_var.get().startswith("Ollama")
@@ -5845,6 +5967,8 @@ class App(tk.Tk):
             if source in ("phone", "ai") and 0 < wait <= OVERLAY_SETTLE_S:
                 time.sleep(wait)                 # the overlay was just cleared: give Windows a moment to repaint before a screenshot / click
             CallState.from_pc = (source == "PC")
+            if source == "ai" and self.float_ai and self.float_ai.shot_hidden:
+                time.sleep(0.25)                             # let Windows repaint without the AI's floating window
             try:
                 res = execute(text)
             finally:
@@ -6039,8 +6163,24 @@ class App(tk.Tk):
                 if kind == "autoupd":
                     self.au_event(*data)
                     continue
+                if kind == "scope":
+                    self.scope_win.apply(ScopeState.sc.snapshot())
+                    continue
+                if kind == "floathide":
+                    if self.float_ai:
+                        self.float_ai.set_shot_hidden(bool(data))
+                    continue
                 if kind == "aiexec":
-                    self.run_action(data[0], "ai", hook=data[1])        # the AI's command goes the same road as one from the phone
+                    text, hook = data
+                    pc_ = parse_command(text)
+                    if self.float_ai and pc_ and (pc_[0] == "screenshot" or (pc_[0] == "scope" and pc_[1].startswith("zoom"))):
+                        self.float_ai.set_shot_hidden(True)             # the AI's own window must not be in (or cover) the picture it takes
+                        inner = hook
+
+                        def hook(res, delivery, inner=inner):
+                            inner(res, delivery)
+                            self.events.put(("floathide", None, False))
+                    self.run_action(text, "ai", hook=hook)               # the AI's command goes the same road as one from the phone
                     continue
                 if kind == "pair":
                     self.on_pair_event(room, data)

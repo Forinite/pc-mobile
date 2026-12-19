@@ -11,7 +11,7 @@ import os
 
 EDITIONS = {
     "remote": {"name": "PC Remote", "title": "PC Remote 2", "cfg": "PCRemote2", "run": "PCRemote2", "prefix": "pcr2.", "version": "0.19", "ai": False},
-    "pilot": {"name": "PC Pilot", "title": "PC Pilot", "cfg": "PCPilot", "run": "PCPilot", "prefix": "pcp1.", "version": "1.0", "ai": True},
+    "pilot": {"name": "PC Pilot", "title": "PC Pilot", "cfg": "PCPilot", "run": "PCPilot", "prefix": "pcp1.", "version": "1.1", "ai": True},
 }
 
 

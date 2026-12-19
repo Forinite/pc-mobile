@@ -14,6 +14,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python tests/test_ai.py
+      - run: python tests/test_scope.py
 
   pc-exe:
     runs-on: windows-latest
@@ -39,7 +40,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      # The runner image already contains the Android SDK (ANDROID_HOME); android-actions/setup-android failed here, so it is not used.
+      - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"

@@ -32,7 +32,7 @@ android {
         minSdk = 24
         targetSdk = 34
         versionCode = 100 + runNumber
-        versionName = (if (pilot) "1.0." else "0.19.") + runNumber
+        versionName = (if (pilot) "1.1." else "0.19.") + runNumber
         manifestPlaceholders["appLabel"] = if (pilot) "PC Pilot" else "PC Remote 2"
         buildConfigField("boolean", "AI", pilot.toString())
         buildConfigField("String", "APP_NAME", if (pilot) "\"PC Pilot\"" else "\"PC Remote\"")
