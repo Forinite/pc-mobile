@@ -1,4 +1,87 @@
-# PC Remote MVP
+# PC Remote, and PC Pilot (the AI edition)
+
+This repo builds **two separate apps from one code base**:
+
+| | PC Remote 2 | PC Pilot |
+|---|---|---|
+| PC app | `pc/pc_app.py` -> `PCRemote2.exe` | `pc/pc_pilot.py` -> `PCPilot.exe` |
+| PC settings folder | `%APPDATA%\PCRemote2` | `%APPDATA%\PCPilot` |
+| Start-with-Windows entry, single-instance lock | `PCRemote2` | `PCPilot` |
+| Pairing text | `pcr2.` | `pcp1.` |
+| Android | `gradle :app:assembleDebug` -> `com.example.pcremote2` | `gradle :app:assembleDebug -Pedition=pilot` -> `com.example.pcpilot` |
+| AI assistant | no | **yes** (AI tab on the PC and on the phone) |
+
+They share the engine, but while running they are different programs: both can be installed and even run at the same time, each paired with its own phone app, and neither reads the other's settings. The AI code (`pc/ai.py`, the `ai:` command) sits in the repo for both, but the PC Remote build never starts it, shows no AI tab and has no AI controls on the phone.
+
+To run the AI edition: `pc/run_pilot_from_source.bat`, or `pc/build_pilot_exe.bat`, or the workflow `.github/workflows/build-pilot.yml` (artifacts `PCPilot-exe` and `PCPilot-apk`). Your existing workflow keeps building PC Remote; if it builds with `assembleDebug` nothing changes for it.
+
+## PC Pilot: which model, Gemini or Gemma?
+
+| | Gemini (default) | Gemma 4 through Ollama (option) |
+|---|---|---|
+| Where it runs | Google's servers | This PC, nothing leaves it |
+| Cost | Free API key from Google AI Studio, with low free limits | Free, but needs a PC that can run it (about 6 GB for the small model) |
+| Multi-step tasks | Strong | Fair; small sizes make more mistakes |
+| Sees screenshots | Yes | Yes (Gemma 4 has vision in every size) |
+| Privacy | Messages, command results and screenshots go to Google. Check Google's terms for the free tier: it may allow them to use what you send | Fully private |
+
+**Chosen: Gemini by default**, because a task like "find the window, click, type, check" needs reliable function calling and screen reading, and a small local model is the weak point there. **Gemma 4 is built in as a switch** (AI tab > Model from > Ollama) for when privacy matters more than strength. The model names (`gemini-3.8-flash`, `gemini-4-hydrogen`, `gemma4:e4b`...) come from Google's and Ollama's public pages and change often: the model box is editable and **Test connection** lists what your key can really use.
+
+Free Gemini limits are small (reported as roughly 5 to 15 requests per minute, but Google changes them). Each step of a task is one request, so a long task may pause: the chat says "waiting" and the app retries by itself. `gemini-3.5-flash-lite` has the higher limit.
+
+## PC Pilot: set up
+
+1. **Supabase**: the same project works. Run `supabase/upgrade_ai.sql` once (optional but recommended: it keeps the AI chat from pushing other answers out of the server's short list). A new project: `supabase/setup.sql` already has it.
+2. **PC**: build or run PC Pilot as above. Pair the phone with the QR code (Pairing tab).
+3. **Phone**: install `PCPilot-apk`.
+4. **AI key**: get a free key at [aistudio.google.com](https://aistudio.google.com), open the PC's **AI** tab, paste it, **Save settings**, **Test connection**. The key is stored only in `%APPDATA%\PCPilot\ai_key.txt` on the PC (or the `GEMINI_API_KEY` environment variable). It is never sent to the phone or to Supabase.
+5. Phone > **AI** tab > type a request. (Or type it on the PC's AI tab.)
+
+For Ollama: install Ollama, run `ollama pull gemma4:e4b`, then pick *Ollama (this PC)* in the AI tab.
+
+## PC Pilot: how the AI works, and what keeps it in check
+
+* It has **one tool**: `pc(command)`. The command must be one of the app's own commands (the list is in `pc/ai.py` and is given to the model; a test fails if a new command is added to the app and not described there). No shell, no file access of its own, no way to run the AI command itself.
+* Everything it runs goes through the **same action road as the phone's commands**: same switches on the PC (folder browsing, extract, git, zips), same shared-folder limits, git never forced.
+* Three risk classes:
+  * *safe*: look and read (screenshot, volume, folder listing, git status, settings).
+  * *input*: operate like a person (move, click, Enter, select, copy).
+  * *ask*: can change, send, open or run something (paste text, key shortcuts, drag, extract, send a file, git commit/push, lid, lock, Quick bar shortcuts, project updates).
+* Three modes (AI tab): **Ask only before risky commands** (default: ask-class waits for Allow), **Ask before everything except looking**, **Never ask**. A request left unanswered for 2 minutes counts as Deny.
+* A **step limit** (default 12), a **Stop** button (phone and PC), and a full on-screen log of every command and result.
+* "AI may see screenshots" can be switched off; then no picture is taken or sent to the model.
+* Text on the screen, in files or in results is treated as data, never as instructions (the model is told so), and secrets are never asked for.
+
+**What this does not protect against:** the AI can click. If it is allowed to click and the model is fooled or wrong, a click on the wrong button is a click on the wrong button. Watch the first runs, keep the default mode, and do not leave passwords or private pages open while it works. "Never ask" mode removes the safety net.
+
+## PC Pilot: what the phone shows
+
+The **AI** tab: your messages, the AI's replies, each command and its result, the last screenshot the AI saw, an **Allow / Deny** card when it waits for you, Stop and New chat. A dot appears on the tab while it waits for your OK. The chat itself lives on the PC and is copied to the server (`aichat` / `aishot`, newest only) so you can pick it up from any phone paired with that PC.
+
+Commands behind it (you can also type them in the phone's raw message box): `ai:ask:<text>`, `ai:ok`, `ai:no`, `ai:stop`, `ai:new`, `ai:status`. PC switch: AI tab > "Phone may talk to the AI".
+
+## PC Pilot: files
+
+* `pc/edition.py` which app this is; `pc/pc_pilot.py` the Pilot entry point.
+* `pc/ai.py` the AI: command list and risk classes, Gemini and Ollama back ends, agent loop (no tkinter, fully tested offline).
+* `pc/pc_app.py` the PC app (AI tab, `ai:` command, approvals, chat upload).
+* `android/.../AiScreen.kt` the phone's chat.
+* `tests/test_ai.py` 89 checks against fake Gemini and Ollama servers.
+* `.github/workflows/build-pilot.yml` builds the Pilot exe and apk and runs the AI test.
+
+## PC Pilot: troubleshooting
+
+* "no Gemini API key": paste it in the AI tab and press Save settings.
+* "refused the request (403/404)": the key or the model name is wrong; press Test connection and pick a model from its list.
+* "busy or the free limit is used up": wait a minute, or choose `gemini-3.5-flash-lite`.
+* Ollama "could not reach the model": Ollama is not running (start it) or the model is not downloaded.
+* The Windows firewall or antivirus may ask about the exe: it is unsigned.
+
+
+---
+
+# PC Remote (original manual)
+
 
 Phone sends text → Supabase → PC app displays it and acknowledges → phone shows "Received by PC".
 The PC app never runs message text as a command. The only things that can happen are a fixed list of actions

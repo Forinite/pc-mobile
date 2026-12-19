@@ -23,7 +23,7 @@ import kotlin.concurrent.thread
 /**
  * Receives a file the PC sends on request (fetch:<request id>|<path>, see act_fetch on the PC).
  * The PC uploads it in 512 KB pieces to Supabase; this downloads each piece as soon as it is there (so both happen at
- * the same time), checks the SHA-256, and saves it in Downloads/PC Remote (Android 10+) or in the app's own
+ * the same time), checks the SHA-256, and saves it in Downloads/PC Remote or PC Pilot (Android 10+) or in the app's own
  * Downloads folder on older phones. The stored pieces are deleted from the server afterwards.
  */
 class FileReceiver(
@@ -159,7 +159,7 @@ class FileReceiver(
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/PC Remote")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + BuildConfig.APP_NAME)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri: Uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw IOException("could not create the file in Downloads")
@@ -174,7 +174,7 @@ class FileReceiver(
                 throw e
             }
             val open = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            return Pair("Downloads/PC Remote", open)
+            return Pair("Downloads/" + BuildConfig.APP_NAME, open)
         }
         val dir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(activity.filesDir, "downloads")
         dir.mkdirs()

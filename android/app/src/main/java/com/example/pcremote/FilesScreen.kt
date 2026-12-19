@@ -76,7 +76,7 @@ class FsNode(val name: String) {
  *  - Newest first everywhere (by modified date). The drop-down at the top filters the files shown (PDF, ZIP, videos, images, other).
  *  - Tap a .zip file, pick one of the folders the PC has saved, tap Extract: the PC unzips it there (see act_extract on the PC).
  *    The "Into" drop-down at the bottom is always there; it can also add the folder you have open to the PC's saved folders.
- *  - Tap any file, then "Get": the PC sends it to this phone (Downloads/PC Remote). See FileReceiver in Transfers.kt.
+ *  - Tap any file, then "Get": the PC sends it to this phone (Downloads/PC Remote or PC Pilot). See FileReceiver in Transfers.kt.
  *  - Press and hold a folder (or a column's title) to copy its path, copy a "cd" command, or run that cd on the PC.
  *  - Everything received is kept on the phone (a file in the app's private storage) and survives restarting the app.
  * Requests go to the PC as ordinary messages ("fs:..."), answers come back through the server and are polled for.

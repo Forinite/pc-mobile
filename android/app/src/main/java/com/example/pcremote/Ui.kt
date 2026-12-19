@@ -128,7 +128,7 @@ class UiButton(
 }
 
 /** One bottom-bar tab: icon in a 56x32 pill (filled when selected) with the name underneath. */
-class NavItem(context: Context, icon: String, name: String) : LinearLayout(context) {
+class NavItem(context: Context, private val icon: String, name: String) : LinearLayout(context) {
     private val pill = android.widget.TextView(context)
     private val label = android.widget.TextView(context)
 
@@ -142,7 +142,14 @@ class NavItem(context: Context, icon: String, name: String) : LinearLayout(conte
         setActive(false)
     }
 
+    private var badge = false
+    private var activeNow = false
+
+    /** A small dot next to the icon: something on this tab waits for you. */
+    fun setBadge(on: Boolean) { badge = on; pill.text = if (on) "$icon\u25CF" else icon }
+
     fun setActive(active: Boolean) {
+        activeNow = active
         pill.background = if (active) Ui.shape(Ui.soft, Ui.dpf(context, 16)) else null
         label.setTextColor(if (active) Ui.text else Ui.muted)
         label.typeface = Typeface.create("sans-serif-medium", if (active) Typeface.BOLD else Typeface.NORMAL)

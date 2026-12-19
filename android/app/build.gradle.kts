@@ -5,6 +5,11 @@ plugins {
 
 // GitHub Actions gives every build a higher run number. Android only accepts an update over an installed app if
 // (1) the new APK is signed with the SAME key and (2) its versionCode is HIGHER. Both are handled here.
+// One code base, two Android apps: PC Remote (default) and PC Pilot (the AI edition), chosen when building:
+//   gradle :app:assembleDebug                    -> PC Remote 2  (com.example.pcremote2)
+//   gradle :app:assembleDebug -Pedition=pilot    -> PC Pilot     (com.example.pcpilot, with the AI tab)
+// Different package names, so both install side by side and neither sees the other's data.
+val pilot = (project.findProperty("edition") as String?) == "pilot"
 val runNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toIntOrNull() ?: 0
 
 android {
@@ -23,15 +28,20 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.pcremote2"   // different from the old app, so both can be installed and neither sees the other's saved data
+        applicationId = if (pilot) "com.example.pcpilot" else "com.example.pcremote2"   // different from the old app, so both can be installed and neither sees the other's saved data
         minSdk = 24
         targetSdk = 34
         versionCode = 100 + runNumber
-        versionName = "0.19.$runNumber"
+        versionName = (if (pilot) "1.0." else "0.19.") + runNumber
+        manifestPlaceholders["appLabel"] = if (pilot) "PC Pilot" else "PC Remote 2"
+        buildConfigField("boolean", "AI", pilot.toString())
+        buildConfigField("String", "APP_NAME", if (pilot) "\"PC Pilot\"" else "\"PC Remote\"")
+        buildConfigField("String", "PAIR_PREFIX", if (pilot) "\"pcp1.\"" else "\"pcr2.\"")
     }
     buildTypes {
         getByName("debug") { signingConfig = signingConfigs.getByName("shared") }
     }
+    buildFeatures { buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

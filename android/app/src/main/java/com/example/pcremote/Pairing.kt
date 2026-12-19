@@ -140,7 +140,7 @@ class PairingUi(
     private fun steps(): LinearLayout {
         val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         listOf(
-            Triple("Open PC Remote on your PC", "Go to its Pairing tab.", 1),
+            Triple("Open ${BuildConfig.APP_NAME} on your PC", "Go to its Pairing tab.", 1),
             Triple("Create a pairing code", "A QR code appears on the PC.", 2),
             Triple("Scan it with this phone", "Takes about two seconds.", 3),
         ).forEach { (title, detail, n) ->
@@ -331,9 +331,9 @@ class PairingUi(
                 }
             }
         } else if (text.contains("|") || text.startsWith("pcr1.")) {
-            show(msg, "That is from an older version of PC Remote. Update the PC app and make a new pairing code.", true)
+            show(msg, "That is from an older version of ${BuildConfig.APP_NAME}. Update the PC app and make a new pairing code.", true)
         } else {
-            show(msg, "That is not a PC Remote pairing code.", true)
+            show(msg, "That is not a ${BuildConfig.APP_NAME} pairing code.", true)
         }
     }
 
@@ -365,7 +365,7 @@ class PairingUi(
     }
 
     private companion object {
-        const val PREFIX = "pcr2."
+        const val PREFIX = BuildConfig.PAIR_PREFIX
         const val ITERS = 100_000
         const val UNLOCK_MS = 10 * 60 * 1000L
     }

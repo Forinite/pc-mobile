@@ -118,6 +118,8 @@ class MainActivity : Activity() {
     private lateinit var quickBar: QuickBar
     private lateinit var tools: ToolsScreen              // third tab: idle overlay, keep awake, zip upload (ToolsScreen.kt)
     private lateinit var tabTools: NavItem
+    private lateinit var aiScreen: AiScreen             // fourth tab: chat with the AI that runs on the PC (AiScreen.kt)
+    private lateinit var tabAi: NavItem
     private lateinit var statusChips: StatusChips        // small "PC online" / "charging" indicators under the app bar
     private lateinit var tabRemote: NavItem
     private lateinit var tabFiles: NavItem
@@ -392,6 +394,18 @@ class MainActivity : Activity() {
             override fun onStatus(status: PcStatus) { if (::statusChips.isInitialized) statusChips.update(status) }
         })
 
+        aiScreen = AiScreen(this, object : AiHost {
+            override fun roomId(): String = room
+            override fun sendCommand(text: String, label: String, onDone: (String?) -> Unit) {
+                send(text, false, label = label, onFail = { why -> onDone(why) }) { onDone(null) }
+            }
+            override fun fetchFs(req: String): String {
+                val rows = JSONArray(rpc("fetch_fs", JSONObject().put("p_room", room).put("p_req", req), 20000))
+                return if (rows.length() == 0) "" else rows.getJSONObject(0).getString("body")
+            }
+            override fun onPending(pending: Boolean) { if (::tabAi.isInitialized) tabAi.setBadge(pending) }
+        })
+
         fun label(t: String, size: Float = 14f) = TextView(this).apply { text = t; textSize = size; setTextColor(Ui.text) }
         fun smallButton(t: String, onClick: () -> Unit) = UiButton(this, UiKind.TONAL, compact = true).apply {
             text = t; setOnClickListener { onClick() }
@@ -402,7 +416,7 @@ class MainActivity : Activity() {
         // ---- app bar: title + pairing state on the left, Landscape and Pairing on the right ----
         val appBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titles.addView(label("PC Remote", 20f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
+        titles.addView(label(BuildConfig.APP_NAME, 20f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) })
         pairStatus = label("", 12f).apply { setTextColor(Ui.muted) }
         titles.addView(pairStatus)
         appBar.addView(titles, LinearLayout.LayoutParams(0, wrap, 1f))
@@ -663,6 +677,7 @@ class MainActivity : Activity() {
         tabRemote = navItem("🖥", "Remote") { selectTab(0) }
         tabFiles = navItem("📁", "Files") { selectTab(1) }
         tabTools = navItem("🧰", "Tools") { selectTab(2) }
+        tabAi = navItem("🤖", "AI") { selectTab(3) }
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Ui.surface)
@@ -671,10 +686,12 @@ class MainActivity : Activity() {
         nav.addView(tabRemote, LinearLayout.LayoutParams(0, match, 1f))
         nav.addView(tabFiles, LinearLayout.LayoutParams(0, match, 1f))
         nav.addView(tabTools, LinearLayout.LayoutParams(0, match, 1f))
+        if (BuildConfig.AI) nav.addView(tabAi, LinearLayout.LayoutParams(0, match, 1f))      // the AI tab exists only in the PC Pilot build
         val body = FrameLayout(this)
         body.addView(portraitRoot, FrameLayout.LayoutParams(match, match))
         body.addView(files, FrameLayout.LayoutParams(match, match))
         body.addView(tools, FrameLayout.LayoutParams(match, match))
+        if (BuildConfig.AI) body.addView(aiScreen, FrameLayout.LayoutParams(match, match))
         appRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Ui.bg) }
         appRoot.addView(body, LinearLayout.LayoutParams(match, 0, 1f))
         appRoot.addView(View(this).apply { setBackgroundColor(Ui.line) }, LinearLayout.LayoutParams(match, dp(1)))
@@ -749,7 +766,7 @@ class MainActivity : Activity() {
         if (savedInstanceState == null) handleIncoming(intent)
     }
 
-    /** 0 = Remote, 1 = Files, 2 = Tools. */
+    /** 0 = Remote, 1 = Files, 2 = Tools, 3 = AI. */
     private fun selectTab(i: Int) {
         currentTab = i
         currentFocus?.let {
@@ -760,9 +777,12 @@ class MainActivity : Activity() {
         files.onShown(i == 1)
         tools.visibility = if (i == 2) View.VISIBLE else View.GONE
         tools.onShown(i == 2)
+        aiScreen.visibility = if (i == 3) View.VISIBLE else View.GONE
+        aiScreen.onShown(i == 3)
         styleNav(tabRemote, i == 0)
         styleNav(tabFiles, i == 1)
         styleNav(tabTools, i == 2)
+        styleNav(tabAi, i == 3)
     }
 
     private fun styleNav(v: NavItem, active: Boolean) = v.setActive(active)
@@ -804,6 +824,7 @@ class MainActivity : Activity() {
         ui.post(poller); ui.post(clipPoller); ui.postDelayed(idleCheck, 15000)
         files.onResume()
         tools.onResume()
+        if (BuildConfig.AI) aiScreen.onResume()
         quickBar.onResume()
         if (liveWanted) startLink()
         if (liveMode) startClassicLive()                 // back in the app with live view on; the link takes over by itself once the PC answers
@@ -819,6 +840,7 @@ class MainActivity : Activity() {
         ui.removeCallbacks(poller); ui.removeCallbacks(clipPoller); ui.removeCallbacks(idleCheck)
         files.onPause()
         tools.onPause()
+        aiScreen.onPause()
         quickBar.onPause()
         liveGen++                                        // stop polling; the PC stops streaming by itself ~20 s after we stop looking
         if (liveMode && linkFrames) link?.send("stop", JSONObject().put("s", linkSid))
@@ -856,7 +878,7 @@ class MainActivity : Activity() {
         val before = room
         baseUrl = url.trim().trimEnd('/'); apiKey = key.trim(); room = newRoom.trim()
         prefs.edit().putString("pairing", "$baseUrl|$apiKey|$room").apply()     // same stored format as before: start-up code is unchanged
-        if (room != before) { setLive(false); stopLink(); startLink(); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged(); quickBar.onRoomChanged() }
+        if (room != before) { setLive(false); stopLink(); startLink(); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged(); aiScreen.onRoomChanged(); quickBar.onRoomChanged() }
         updatePairStatus()
         pairBox.visibility = View.GONE
     }
@@ -865,7 +887,7 @@ class MainActivity : Activity() {
         val had = room.isNotEmpty()
         baseUrl = ""; apiKey = ""; room = ""
         prefs.edit().remove("pairing").apply()
-        if (had) { setLive(false); stopLink(); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged(); quickBar.onRoomChanged() }
+        if (had) { setLive(false); stopLink(); resetShot(); resetClip(); files.onRoomChanged(); tools.onRoomChanged(); aiScreen.onRoomChanged(); quickBar.onRoomChanged() }
         updatePairStatus()
     }
 
@@ -1312,12 +1334,12 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         if (editorOpen) closeEditor()
         else if (landscapeMode) exitLandscape()
-        else if (currentTab == 2) selectTab(0)
+        else if (currentTab == 2 || currentTab == 3) selectTab(0)
         else if (currentTab == 1) { if (!files.handleBack()) selectTab(0) }     // Files: close the newest column, then go back to Remote
         else super.onBackPressed()
     }
 
-    // ---------------- zip upload: file picker result, and "Share to PC Remote" from other apps ----------------
+    // ---------------- zip upload: file picker result, and "Share to the app" from other apps ----------------
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -1376,7 +1398,7 @@ class MainActivity : Activity() {
 
     private fun copyToPhone() {
         if (clipText.isEmpty()) { toast("There is no text to copy."); return }
-        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("PC Remote", clipText))
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(BuildConfig.APP_NAME, clipText))
         toastShort("Copied to this phone")
     }
 

@@ -1,4 +1,4 @@
-"""PC Remote MVP (Windows). Standard library only: tkinter + urllib + ctypes. No pip packages needed to run.
+"""PC Remote / PC Pilot (Windows; the edition is chosen in edition.py). Standard library only: tkinter + urllib + ctypes. No pip packages needed to run.
 
 Shows text messages sent from the phone via Supabase and acknowledges them.
 
@@ -30,7 +30,9 @@ import zlib
 import struct
 import quick
 import quickbar
+import ai
 import autoupdate
+import edition
 import gitops
 import rcclassic
 import rcclient
@@ -45,7 +47,11 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 from typing import Optional
 
-CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PCRemote2")
+ED = edition.current()          # which app this is: PC Remote or PC Pilot (see edition.py)
+APP_NAME = ED["name"]
+APP_VERSION = ED["version"]
+
+CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), ED["cfg"])
 CFG_FILE = os.path.join(CFG_DIR, "config.json")
 SHOT_DIR = os.path.join(CFG_DIR, "screenshots")
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no look-alike characters
@@ -53,7 +59,6 @@ POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
 IS_WIN = sys.platform == "win32"
-APP_VERSION = "0.19"
 # ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
 PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
@@ -1340,7 +1345,7 @@ class LidControl:
     """Keep the laptop running when its lid is closed, by setting the power plan's "when I close the lid" action to "do nothing".
 
     Uses powercfg (part of Windows, no extra install; changing the plan you are using normally needs no administrator rights).
-    The setting the PC had before is remembered and put back when you turn this off or close PC Remote, so a laptop does not stay
+    The setting the PC had before is remembered and put back when you turn this off or close this app, so a laptop does not stay
     awake in a bag by accident. Needs a laptop: PCs with no lid simply ignore the setting.
     """
     SUB, SETTING = "SUB_BUTTONS", "LIDACTION"          # 0 = do nothing, 1 = sleep, 2 = hibernate, 3 = shut down
@@ -2040,6 +2045,36 @@ def act_name(arg):
     return Result(True, f"The remote cursor now shows the name \"{name}\"" if name else "The remote cursor shows no name")
 
 
+class AiState:
+    ctl = None              # the ai.Controller, set by the app
+    enabled = True          # PC setting: may the phone talk to the AI
+
+
+AI_USAGE = "usage: ai:ask:<what the AI should do>, ai:ok, ai:no, ai:stop, ai:new or ai:status"
+
+
+def act_ai(arg):
+    """The phone's way to the AI assistant. The AI itself then gives the PC ordinary commands (see ai.py), never this one."""
+    ctl = AiState.ctl
+    if ctl is None:
+        return Result(False, "The AI assistant is only in PC Pilot (the AI edition)")
+    if not AiState.enabled and not CallState.from_pc:
+        return Result(False, "The AI is switched off for the phone (PC: AI tab)")
+    verb, _, rest = (arg or "").partition(":")
+    verb = verb.strip().lower()
+    if verb == "ask":
+        return Result(*ctl.ask(rest))
+    if verb in ("ok", "no"):
+        return Result(*ctl.answer(verb == "ok"))
+    if verb == "stop":
+        return Result(*ctl.stop())
+    if verb == "new":
+        return Result(*ctl.new_chat())
+    if verb == "status":
+        return Result(True, ctl.status())
+    return Result(False, AI_USAGE)
+
+
 class AutoState:
     mgr = None              # the autoupdate.Updater, set by the app
     changed = staticmethod(lambda: None)    # the app saves the project list and redraws it
@@ -2129,8 +2164,8 @@ ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mous
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
            "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
            "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
-           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate}
-EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate")       # argument kept EXACTLY as sent (text, paths, a name)
+           "quick": act_quick, "quickbar": act_quickbar, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate, "ai": act_ai}
+EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate", "ai")       # argument kept EXACTLY as sent (text, paths, a name)
 
 
 def parse_command(text):
@@ -2158,7 +2193,7 @@ def execute(text):
 
 # ---- start with Windows (like Discord): one value under HKCU\...\Run, no admin rights, removed when switched off ----
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_NAME = "PCRemote2"
+RUN_NAME = ED["run"]
 
 
 def autostart_command():
@@ -2255,7 +2290,7 @@ def single_instance():
     if not IS_WIN:
         return True
     ctypes.set_last_error(0)
-    _INSTANCE_MUTEX = _kernel32.CreateMutexW(None, False, "Local\\PCRemote2.single-instance")
+    _INSTANCE_MUTEX = _kernel32.CreateMutexW(None, False, "Local\\" + ED["run"] + ".single-instance")
     return ctypes.get_last_error() != 183                        # ERROR_ALREADY_EXISTS
 
 
@@ -2297,7 +2332,7 @@ class Tooltip:
 # ======================================================================================
 # v0.15: accounts, pairing by QR code, scrolling pages
 # ======================================================================================
-PAIR_PREFIX = "pcr2."          # the long pairing text (and the QR code) start with this
+PAIR_PREFIX = ED["prefix"]          # the long pairing text (and the QR code) start with this
 PAIR_MINUTES = 10              # how long one pairing code works (the server enforces the same 10 minutes)
 PBKDF2_ITERS = 200_000
 PW_MIN = 6
@@ -2438,7 +2473,7 @@ class ScrollPage(ttk.Frame):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(f"PC Remote 2 v{APP_VERSION} (build {BUILD})")
+        self.title(f"{ED['title']} v{APP_VERSION} (build {BUILD})")
         self.geometry("900x940")
         self.minsize(720, 560)
         self.cfg = load_cfg()
@@ -2489,7 +2524,7 @@ class App(tk.Tk):
         ControlState.post = lambda name, val: self.events.put(("ctl", None, (name, val)))
         ZipState.enabled = bool(self.cfg.get("allow_zip", True))
         ZipState.start = self.zip_request
-        self.zip_dir = str(self.cfg.get("zip_dir") or os.path.join(os.path.expanduser("~"), "Downloads", "PC Remote uploads"))
+        self.zip_dir = str(self.cfg.get("zip_dir") or os.path.join(os.path.expanduser("~"), "Downloads", f"{APP_NAME} uploads"))
         self.zip_rows, self.zip_seen, self.zip_progress, self.zip_active = [], None, {}, set()
         self.zip_q = queue.Queue()
         self.au_projects = [dict(p) for p in (self.cfg.get("au_projects") or []) if isinstance(p, dict) and p.get("folder")]
@@ -2498,6 +2533,17 @@ class App(tk.Tk):
         AutoState.mgr = self.au
         AutoState.changed = self._au_changed
         self.au_dialogs = {}
+        self.ai_screen = None                                       # (width, height), kept up to date by ai_refresh
+        self.ai_png = None                                          # the newest screenshot the AI took (shown on the phone's chat)
+        self.ai_pub_ev = threading.Event()
+        self.ai_sent = (None, 0)                                    # what the phone already has: (chat version, screenshot number)
+        self.ai_ctl = ai.Controller(self.ai_cfg, self.ai_key, self.ai_run_cmd, context=self.ai_context, on_shot=self._ai_on_shot)
+        self.ai_ctl.tr.notify = self.ai_pub_ev.set
+        if ED["ai"]:
+            AiState.ctl = self.ai_ctl
+        AiState.enabled = bool(self.cfg.get("ai_phone", True))
+        if ED["ai"]:
+            threading.Thread(target=self._ai_pub_loop, daemon=True).start()
         self.au_watcher = None
         self.zip_busy, self.zip_err_shown, self.tick_n = False, False, 0
         # v0.14: files to the phone, live view, local input lock, remote cursor, start with Windows
@@ -2566,7 +2612,7 @@ class App(tk.Tk):
             ttk.Label(header, image=self.logo).pack(side="left", padx=(0, 10))
         titles = ttk.Frame(header)
         titles.pack(side="left")
-        ttk.Label(titles, text="PC Remote 2", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(titles, text=ED["title"], style="Title.TLabel").pack(anchor="w")
         ttk.Label(titles, text=f"v{APP_VERSION}  ·  build {BUILD}", style="Muted.TLabel").pack(anchor="w")
         self.settings_btn = ttk.Button(header, text="⚙  Settings", command=lambda: self.show_page("settings"))
         self.settings_btn.pack(side="right")
@@ -2591,6 +2637,8 @@ class App(tk.Tk):
         self.notebook.pack(fill="both", expand=True, padx=16, pady=(2, 14))
         self.pages = {}
         self.build_control_page()
+        if ED["ai"]:
+            self.build_ai_tab()
         self.build_remote_page()
         self.build_rc_page()
         self.build_files_tab()
@@ -2602,7 +2650,7 @@ class App(tk.Tk):
         self.build_activity_page()
         self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_changed)
 
-        self.log(f"PC Remote MVP v{APP_VERSION} (build {BUILD})\nFeatures: {FEATURES}\n", "dim")
+        self.log(f"{APP_NAME} v{APP_VERSION} (build {BUILD})\nFeatures: {FEATURES}\n", "dim")
         self.log(f"Copied-text sharing with the phone: {'ON' if self.share_clip else 'OFF'} (checkbox under the toolbar)\n\n", "dim")
         self.refresh_pairing_label()
         if not self.cfg.get("phones") and not self.cfg.get("account"):
@@ -2856,7 +2904,7 @@ class App(tk.Tk):
                         "Otherwise the screen may turn off, and a locked screen cannot be captured.")
         self.lid_var = tk.BooleanVar(value=self.lid_keep)
         self.option_row(c6, self.lid_var, self.on_lid_toggle, "Keep running when the laptop lid is closed",
-                        "Changes the power plan's lid action to \"do nothing\" while PC Remote is open, and puts your old setting back when you turn "
+                        "Changes the power plan's lid action to \"do nothing\" while this app is open, and puts your old setting back when you turn "
                         "this off or close the app. Leave the laptop somewhere with air around it: a closed, running laptop gets hot. "
                         "With the lid closed and no external monitor the screen is off, so screenshots may be black.")
 
@@ -2901,11 +2949,11 @@ class App(tk.Tk):
 
         c = self.card("This PC", p)
         self.autostart_var = tk.BooleanVar(value=bool(self.cfg.get("autostart", True)))
-        self.option_row(c, self.autostart_var, self.save_autostart_setting, "Start PC Remote when Windows starts",
+        self.option_row(c, self.autostart_var, self.save_autostart_setting, f"Start {APP_NAME} when Windows starts",
                         "Opens minimized, like Discord.")
 
         c = self.card("About", p)
-        self.note(c, f"PC Remote v{APP_VERSION} (build {BUILD})\nSettings are kept in {CFG_DIR}")
+        self.note(c, f"{APP_NAME} v{APP_VERSION} (build {BUILD})\nSettings are kept in {CFG_DIR}")
 
     def build_activity_page(self):
         frame = ttk.Frame(self.notebook, style="Card.TFrame")
@@ -3304,7 +3352,7 @@ class App(tk.Tk):
         self.gate_pw.set("")
 
     def pair_forgot(self):
-        if not messagebox.askyesno("PC Remote", "There is no way to recover a forgotten password.\n\nYou can start again: this removes the account AND "
+        if not messagebox.askyesno(APP_NAME, "There is no way to recover a forgotten password.\n\nYou can start again: this removes the account AND "
                                    "makes a new secret key, so every phone paired so far stops working until it is paired again.\n\nContinue?"):
             return
         self.cfg.pop("account", None)
@@ -3399,7 +3447,7 @@ class App(tk.Tk):
 
     def pair_create(self):
         if not self.server_ok():
-            messagebox.showinfo("PC Remote", "There is no server yet. Open Settings and enter the project's address and key first.")
+            messagebox.showinfo(APP_NAME, "There is no server yet. Open Settings and enter the project's address and key first.")
             return
         self.ensure_room()
         self.pair_cancel()
@@ -3538,7 +3586,7 @@ class App(tk.Tk):
     def save(self):
         url, key = self.url_var.get().strip().rstrip("/"), self.key_var.get().strip()
         if not url.startswith("https://") or not key:
-            messagebox.showerror("PC Remote", "Enter an https:// project URL and the anon/publishable key.")
+            messagebox.showerror(APP_NAME, "Enter an https:// project URL and the anon/publishable key.")
             return
         if (url, key) != (self.cfg.get("url"), self.cfg.get("key")):
             self.history_done = False       # new server: whatever is already there is backlog, not commands
@@ -3584,7 +3632,7 @@ class App(tk.Tk):
     def regenerate(self):
         if not self.cfg.get("url"):
             return
-        if messagebox.askyesno("PC Remote", "Make a new secret key? Every phone paired so far stops working until it is paired again."):
+        if messagebox.askyesno(APP_NAME, "Make a new secret key? Every phone paired so far stops working until it is paired again."):
             self.new_key()
 
     def new_key(self):
@@ -3728,11 +3776,11 @@ class App(tk.Tk):
         iid = sel[0] if sel else None
         zpath = self.fs_path_of.get(iid, "") if iid else ""
         if not iid or "file" not in self.fs_tree.item(iid, "tags") or not zpath.lower().endswith(".zip"):
-            messagebox.showinfo("PC Remote", "Click a .zip file in the tree first (click its folder to list its files).")
+            messagebox.showinfo(APP_NAME, "Click a .zip file in the tree first (click its folder to list its files).")
             return
         pick = self.dest_list.curselection()
         if not pick:
-            messagebox.showinfo("PC Remote", "Click one of the saved folders first (use Add folder... to save one).")
+            messagebox.showinfo(APP_NAME, "Click one of the saved folders first (use Add folder... to save one).")
             return
         self.run_action(f"extract:local|{ExtractState.dirs[pick[0]]}|{zpath}", "PC")
 
@@ -3768,7 +3816,7 @@ class App(tk.Tk):
 
     def fs_choose(self):
         if not self.pairing_string():
-            messagebox.showinfo("PC Remote", "Set up the server and pair a phone first (Pairing tab).")
+            messagebox.showinfo(APP_NAME, "Set up the server and pair a phone first (Pairing tab).")
             return
         path = filedialog.askdirectory(title="Folder to share with the phone", mustexist=True, initialdir=FsState.root or None)
         if not path:
@@ -3796,7 +3844,7 @@ class App(tk.Tk):
     def fs_unshare(self):
         pick = self.shared_list.curselection()
         if not pick:
-            messagebox.showinfo("PC Remote", "Click one of the shared folders first.")
+            messagebox.showinfo(APP_NAME, "Click one of the shared folders first.")
             return
         del FsState.roots[pick[0]]
         self.fs_save_roots()
@@ -3914,7 +3962,7 @@ class App(tk.Tk):
         try:
             tk.PhotoImage(file=path)                         # make sure Tk can really read it before saving
         except tk.TclError:
-            messagebox.showerror("PC Remote", "That image could not be read. Use a PNG or GIF file (JPEG is not supported without extra libraries).")
+            messagebox.showerror(APP_NAME, "That image could not be read. Use a PNG or GIF file (JPEG is not supported without extra libraries).")
             return
         self.overlay_image = path
         self.cfg["overlay_image"] = path
@@ -4561,7 +4609,7 @@ class App(tk.Tk):
         try:
             combo = parse_unlock(text)
         except ValueError as e:
-            messagebox.showerror("PC Remote", f"Unlock keys not changed: {e}")
+            messagebox.showerror(APP_NAME, f"Unlock keys not changed: {e}")
             self.unlock_var.set(self.unlock_text)
             return
         InputLock.unlock = combo
@@ -4903,7 +4951,7 @@ class App(tk.Tk):
         on = bool(self.autostart_var.get())
         err = autostart_set(on)
         if err:
-            messagebox.showerror("PC Remote", f"Could not change 'Start with Windows': {err}")
+            messagebox.showerror(APP_NAME, f"Could not change 'Start with Windows': {err}")
             self.autostart_var.set(not on)
             return
         self.cfg["autostart"] = on
@@ -4915,7 +4963,7 @@ class App(tk.Tk):
         try:
             label = ", then ".join(combo_label(*c) for c in parse_keys(text))
         except ValueError as e:
-            messagebox.showerror("PC Remote", str(e))
+            messagebox.showerror(APP_NAME, str(e))
             return
         self.cfg["last_keys"] = text
         self.delayed_action(f"keys:{text}", label, "click into the window first")
@@ -4942,6 +4990,89 @@ class App(tk.Tk):
         self.destroy()
 
     # ---- status report (online / charging / settings) -> phone ----
+    # ---- the AI assistant (ai.py): settings, the road a command takes, and the chat shown on the phone ----
+    AI_KEY_FILE = os.path.join(CFG_DIR, "ai_key.txt")           # the API key lives ONLY in this file on this PC; it is never sent to the phone
+
+    def ai_cfg(self):
+        return {"provider": self.cfg.get("ai_provider", "gemini"), "model": self.cfg.get("ai_model") or ("gemma4:e4b" if self.cfg.get("ai_provider") == "ollama" else "gemini-3.8-flash"),
+                "mode": self.cfg.get("ai_mode", "normal"), "max_steps": int(self.cfg.get("ai_steps", 12) or 12), "vision": bool(self.cfg.get("ai_vision", True)),
+                "ollama_url": self.cfg.get("ai_ollama_url") or "http://localhost:11434", "gemini_base": self.cfg.get("ai_base") or None}
+
+    def ai_key(self):
+        k = os.environ.get("GEMINI_API_KEY", "").strip()
+        if k:
+            return k
+        try:
+            with open(self.AI_KEY_FILE, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def ai_save_key(self, key):
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(self.AI_KEY_FILE, "w", encoding="utf-8") as f:
+            f.write(key.strip())
+        try:
+            os.chmod(self.AI_KEY_FILE, 0o600)
+        except OSError:
+            pass
+
+    def ai_run_cmd(self, text):
+        """Called from the AI thread: run ONE command through the normal action road (same worker, same checks) and wait for the answer."""
+        box, done = {}, threading.Event()
+
+        def hook(res, delivery):
+            box["res"] = res
+            done.set()
+        self.events.put(("aiexec", None, (text, hook)))
+        if not done.wait(240):
+            return False, "The PC did not answer in time.", None
+        res = box.get("res")
+        if res is None:
+            return False, "not a command", None
+        if res.ok and res.fs:
+            return True, res.fs[1], None
+        return res.ok, res.text, (res.preview if res.ok else None)
+
+    def ai_context(self):
+        lines = []
+        if self.ai_screen:
+            lines.append("Main screen about %dx%d." % self.ai_screen)     # (measured on the window thread: Tk must not be called from the AI thread)
+        roots = [r for r in FsState.roots] if FsState.roots else []
+        lines.append("Folders shared with the phone (the only places fs, extract, fetch and git work): " + ("; ".join(roots) if roots else "none shared yet"))
+        if ExtractState.dirs:
+            lines.append("Saved extract folders: " + "; ".join(ExtractState.dirs))
+        if self.au_projects:
+            lines.append("Projects for zip updates: " + ", ".join(f"{p['name']} ({'automatic' if p.get('auto') else 'manual'})" for p in self.au_projects[:12]))
+        lines.append("Shortcuts in the Quick bar: " + (", ".join(f"{i.get('name') or i.get('target', '?')} (id {i.get('id', '?')})" for i in (self.quick_store.items or [])[:20]) or "none"))
+        return "\n".join(lines)
+
+    def _ai_on_shot(self, png):
+        self.ai_png = png
+
+    def _ai_pub_loop(self):
+        """Keeps the phone's copy of the chat up to date (newest only; a burst of changes becomes one upload)."""
+        while True:
+            self.ai_pub_ev.wait()
+            time.sleep(0.25)
+            self.ai_pub_ev.clear()
+            try:
+                if not (self.cfg.get("url") and self.cfg.get("key") and self.cfg.get("room")) or not self.pairing_string():
+                    continue
+                body = self.ai_ctl.tr.to_json()
+                ver, shot = json.loads(body)["v"], self.ai_ctl.tr.shot
+                if (ver, shot) == self.ai_sent:
+                    continue
+                if shot != self.ai_sent[1] and self.ai_png:
+                    rpc(self.cfg["url"], self.cfg["key"], "put_fs", {"p_room": self.cfg["room"], "p_req": "aishot",
+                                                                     "p_body": base64.b64encode(self.ai_png).decode("ascii")}, timeout=30)
+                rpc(self.cfg["url"], self.cfg["key"], "put_fs", {"p_room": self.cfg["room"], "p_req": "aichat", "p_body": body}, timeout=30)
+                self.ai_sent = (ver, shot)
+                self.hb_force = True                             # the phone's tab badge (waiting for your OK) follows quickly
+            except Exception:
+                self.ai_pub_ev.set()                             # try again in a moment
+                time.sleep(3)
+
     def status_dict(self):
         p = self.power or {}
         return {"v": APP_VERSION, "bat": p.get("percent"), "hb": p.get("has_battery"), "ac": p.get("ac"), "chg": p.get("charging"),
@@ -4951,6 +5082,7 @@ class App(tk.Tk):
                 "lkm": self.manual_until is not None, "lkr": self.manual_left(), "rc": bool(self.rc_host and self.rc_host.session),
                 "st": self.stream_thread is not None and self.stream_thread.is_alive(), "stp": self.stream_preset,
                 "cu": self.cursor_on, "nm": self.remote_name,
+                "aib": 1 if self.ai_ctl.busy() else 0, "aip": 1 if self.ai_ctl.tr.pend else 0,
                 "aup": [[p["name"], 1 if p.get("auto") else 0] for p in self.au_projects[:12]],
                 "auj": [[j.id, j.zipname[:40], j.pname if j.project else "", 1 if (j.project is not None and j.message is None) else 0, j.state, j.status[:60]] for j in self.au.active()[:6]]}
 
@@ -5016,6 +5148,167 @@ class App(tk.Tk):
     def hide_banner(self):
         self.banner_job = None
         self.banner.pack_forget()
+
+    # ---- AI tab: talk to the assistant, pick the model, say how careful it must be ----
+    AI_MODES = (("normal", "Ask me only before risky commands (recommended)"), ("strict", "Ask me before everything except looking"), ("free", "Never ask (I accept the risk)"))
+    AI_MODELS = {"gemini": ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"), "ollama": ("gemma4:e4b", "gemma4:e2b", "gemma4")}
+
+    def build_ai_tab(self):
+        tab = ttk.Frame(self.notebook, style="Card.TFrame")
+        self.pages["ai"] = tab
+        self.notebook.add(tab, text="  AI  ")
+        self.ai_shown_ver = -1
+        top = ttk.Frame(tab, style="Card.TFrame")
+        top.pack(fill="x", padx=10, pady=(8, 2))
+        self.autowrap(ttk.Label(top, style="CardMuted.TLabel", justify="left", text=(
+            "Tell the AI what to do here or from the phone's AI tab. It looks at the screen and gives this PC the same commands the phone gives, one at a time, "
+            "and every step is shown. Gemini (cloud) sends your messages, command results and screenshots to Google; Ollama keeps everything on this PC. "
+            "Never leave passwords on the screen while the AI is working."))).pack(fill="x")
+        row = ttk.Frame(tab, style="Card.TFrame")
+        row.pack(fill="x", padx=10, pady=(6, 2))
+        self.ai_provider_var = tk.StringVar(value="Gemini (cloud)" if self.cfg.get("ai_provider", "gemini") != "ollama" else "Ollama (this PC)")
+        self.ai_model_var = tk.StringVar(value=self.ai_cfg()["model"])
+        self.ai_mode_var = tk.StringVar(value=dict(self.AI_MODES).get(self.cfg.get("ai_mode", "normal"), self.AI_MODES[0][1]))
+        self.ai_vision_var = tk.BooleanVar(value=bool(self.cfg.get("ai_vision", True)))
+        self.ai_phone_var = tk.BooleanVar(value=bool(self.cfg.get("ai_phone", True)))
+        self.ai_steps_var = tk.StringVar(value=str(self.cfg.get("ai_steps", 12)))
+        ttk.Label(row, text="Model from", style="CardMuted.TLabel").pack(side="left")
+        pbox = ttk.Combobox(row, textvariable=self.ai_provider_var, values=("Gemini (cloud)", "Ollama (this PC)"), state="readonly", width=16)
+        pbox.pack(side="left", padx=(4, 10))
+        pbox.bind("<<ComboboxSelected>>", lambda e: self.ai_provider_changed())
+        ttk.Label(row, text="Model", style="CardMuted.TLabel").pack(side="left")
+        self.ai_model_box = ttk.Combobox(row, textvariable=self.ai_model_var, values=self.AI_MODELS["gemini"], width=22)
+        self.ai_model_box.pack(side="left", padx=(4, 10))
+        ttk.Label(row, text="Max steps", style="CardMuted.TLabel").pack(side="left")
+        ttk.Spinbox(row, from_=1, to=40, textvariable=self.ai_steps_var, width=4).pack(side="left", padx=4)
+        row2 = ttk.Frame(tab, style="Card.TFrame")
+        row2.pack(fill="x", padx=10, pady=2)
+        ttk.Label(row2, text="Gemini API key", style="CardMuted.TLabel").pack(side="left")
+        self.ai_key_var = tk.StringVar(value="")
+        self.ai_key_entry = ttk.Entry(row2, textvariable=self.ai_key_var, show="\u2022", width=34)
+        self.ai_key_entry.pack(side="left", padx=(4, 6))
+        self.ai_key_state = ttk.Label(row2, text="", style="CardMuted.TLabel")
+        self.ai_key_state.pack(side="left")
+        ttk.Button(row2, text="Test connection", width=15, command=self.ai_test).pack(side="right")
+        ttk.Button(row2, text="Save settings", width=14, style="Accent.TButton", command=self.ai_save_settings).pack(side="right", padx=6)
+        row3 = ttk.Frame(tab, style="Card.TFrame")
+        row3.pack(fill="x", padx=10, pady=2)
+        self.ai_mode_box = ttk.Combobox(row3, textvariable=self.ai_mode_var, values=[t for _, t in self.AI_MODES], state="readonly", width=52)
+        self.ai_mode_box.pack(side="left")
+        ttk.Checkbutton(row3, text="AI may see screenshots", variable=self.ai_vision_var, style="Card.TCheckbutton").pack(side="left", padx=10)
+        ttk.Checkbutton(row3, text="Phone may talk to the AI", variable=self.ai_phone_var, style="Card.TCheckbutton").pack(side="left")
+        self.ai_note = self.note(tab, "", pad=(2, 2), indent=10)
+        self.ai_log = tk.Text(tab, state="disabled", wrap="word", font=(UI_FONT, 10), relief="flat", borderwidth=0, height=10,
+                              background=PAL["card"], foreground=PAL["text"], padx=12, pady=8, spacing1=2, spacing3=2, highlightthickness=0)
+        self.ai_log.pack(fill="both", expand=True, padx=10, pady=(4, 2))
+        for tag, color in (("u", PAL["accent"]), ("a", PAL["text"]), ("c", PAL["muted"]), ("o", PAL["ok"]), ("x", PAL["err"]), ("s", PAL["warn"])):
+            self.ai_log.tag_configure(tag, foreground=color)
+        self.ai_log.tag_configure("u", font=(UI_FONT, 10, "bold"))
+        self.ai_approve_bar = ttk.Frame(tab, style="Card.TFrame")
+        self.ai_approve_lbl = ttk.Label(self.ai_approve_bar, text="", style="CardMuted.TLabel", wraplength=560, justify="left")
+        self.ai_approve_lbl.pack(side="left", fill="x", expand=True)
+        ttk.Button(self.ai_approve_bar, text="Deny", command=lambda: self.ai_ctl.answer(False)).pack(side="right", padx=(6, 0))
+        ttk.Button(self.ai_approve_bar, text="Allow", style="Accent.TButton", command=lambda: self.ai_ctl.answer(True)).pack(side="right")
+        self.ai_bar = ttk.Frame(tab, style="Card.TFrame")
+        self.ai_bar.pack(fill="x", padx=10, pady=(2, 10))
+        self.ai_input = ttk.Entry(self.ai_bar)
+        self.ai_input.pack(side="left", fill="x", expand=True)
+        self.ai_input.bind("<Return>", lambda e: self.ai_send())
+        ttk.Button(self.ai_bar, text="Send", style="Accent.TButton", command=self.ai_send).pack(side="left", padx=6)
+        ttk.Button(self.ai_bar, text="Stop", command=lambda: self.ai_ctl.stop()).pack(side="left")
+        ttk.Button(self.ai_bar, text="New chat", command=self.ai_new_chat).pack(side="left", padx=6)
+        self.ai_provider_changed(keep_model=True)
+        self.after(400, self.ai_refresh)
+
+    def ai_provider_changed(self, keep_model=False):
+        ollama = self.ai_provider_var.get().startswith("Ollama")
+        self.ai_model_box.configure(values=self.AI_MODELS["ollama" if ollama else "gemini"])
+        if not keep_model:
+            self.ai_model_var.set(self.AI_MODELS["ollama" if ollama else "gemini"][0])
+        self.ai_key_entry.configure(state="disabled" if ollama else "normal")
+        have = bool(self.ai_key())
+        self.ai_key_state.config(text="" if ollama else ("a key is saved on this PC (type a new one to replace it)" if have else "no key yet: free from Google AI Studio"))
+        self.ai_note.config(text=("Ollama must be installed and running on this PC (ollama.com) with the model downloaded: ollama pull gemma4:e4b. "
+                                  "Small local models are slower and make more mistakes than Gemini." if ollama else
+                                  "Get a free key at aistudio.google.com. The free tier has low request limits (a few per minute), so a long task may pause and wait."))
+
+    def ai_save_settings(self):
+        ollama = self.ai_provider_var.get().startswith("Ollama")
+        self.cfg["ai_provider"] = "ollama" if ollama else "gemini"
+        self.cfg["ai_model"] = self.ai_model_var.get().strip()
+        self.cfg["ai_mode"] = next((k for k, t in self.AI_MODES if t == self.ai_mode_var.get()), "normal")
+        self.cfg["ai_vision"] = bool(self.ai_vision_var.get())
+        self.cfg["ai_phone"] = bool(self.ai_phone_var.get())
+        AiState.enabled = self.cfg["ai_phone"]
+        try:
+            self.cfg["ai_steps"] = max(1, min(40, int(self.ai_steps_var.get())))
+        except ValueError:
+            self.cfg["ai_steps"] = 12
+        key = self.ai_key_var.get().strip()
+        if key and not ollama:
+            self.ai_save_key(key)
+            self.ai_key_var.set("")
+        self.save_cfg_now()
+        self.ai_provider_changed(keep_model=True)
+        self.show_banner("AI settings saved", "ok", 4000)
+
+    def ai_test(self):
+        self.ai_save_settings()
+        cfg = self.ai_cfg()
+        key = self.ai_key()
+
+        def work():
+            try:
+                prov = ai.make_provider(cfg, key)
+                names = prov.models()
+                want = cfg["model"]
+                found = want in names or any(n.split(":")[0] == want.split(":")[0] and ":" in want for n in names)
+                msg = (f"Connected. {len(names)} models available." if found else
+                       f"Connected, but '{want}' is not in the list. Available: " + ", ".join(n for n in names if "flash" in n or "gemma" in n or "hydrogen" in n)[:240])
+                self.after(0, lambda: self.show_banner(msg[:160], "ok" if found else "warn", 9000))
+            except ai.ProviderError as e:
+                self.after(0, lambda: self.show_banner(str(e)[:160], "err", 9000))
+        threading.Thread(target=work, daemon=True).start()
+
+    def ai_send(self):
+        text = self.ai_input.get().strip()
+        if not text:
+            return
+        ok, msg = self.ai_ctl.ask(text)
+        if ok:
+            self.ai_input.delete(0, "end")
+        else:
+            self.show_banner(msg, "warn", 5000)
+
+    def ai_new_chat(self):
+        ok, msg = self.ai_ctl.new_chat()
+        if not ok:
+            self.show_banner(msg, "warn", 4000)
+
+    def ai_refresh(self):
+        tr = self.ai_ctl.tr
+        try:
+            self.ai_screen = (self.winfo_screenwidth(), self.winfo_screenheight())
+            if tr.ver != self.ai_shown_ver:
+                self.ai_shown_ver = tr.ver
+                with tr.lock:
+                    msgs, pend = list(tr.msgs), tr.pend
+                self.ai_log.config(state="normal")
+                self.ai_log.delete("1.0", "end")
+                prefix = {"u": "You: ", "a": "AI: ", "c": "  \u25B6 ", "o": "    \u2714 ", "x": "    \u2716 ", "s": "\u2139 "}
+                for m in msgs:
+                    self.ai_log.insert("end", prefix.get(m["r"], "") + m["t"] + "\n", m["r"])
+                self.ai_log.see("end")
+                self.ai_log.config(state="disabled")
+                if pend:
+                    self.ai_approve_lbl.config(text="The AI wants to run:  " + pend["cmd"])
+                    if not self.ai_approve_bar.winfo_manager():
+                        self.ai_approve_bar.pack(fill="x", padx=10, pady=2, before=self.ai_bar)
+                    self.show_banner("The AI is waiting for your OK (AI tab, or the phone)", "warn", 8000)
+                elif self.ai_approve_bar.winfo_manager():
+                    self.ai_approve_bar.pack_forget()
+        finally:
+            self.after(300, self.ai_refresh)
 
     # ---- Projects tab: update a project from a new zip, commit and push ----
     def build_projects_tab(self):
@@ -5127,14 +5420,14 @@ class App(tk.Tk):
             return
         p = autoupdate.new_project(path)
         if not os.path.isdir(os.path.join(p["folder"], ".git")):
-            if not messagebox.askyesno("PC Remote", "That folder has no .git folder, so a commit and push is not possible there (it would only be extracted into).\n\nAdd it anyway?"):
+            if not messagebox.askyesno(APP_NAME, "That folder has no .git folder, so a commit and push is not possible there (it would only be extracted into).\n\nAdd it anyway?"):
                 return
         self.au_edit_dialog(p, new=True)
 
     def au_edit(self):
         i = self.au_selected()
         if i is None:
-            messagebox.showinfo("PC Remote", "Click a project in the list first.")
+            messagebox.showinfo(APP_NAME, "Click a project in the list first.")
             return
         self.au_edit_dialog(self.au_projects[i], new=False)
 
@@ -5173,7 +5466,7 @@ class App(tk.Tk):
     def au_toggle(self):
         i = self.au_selected()
         if i is None:
-            messagebox.showinfo("PC Remote", "Click a project in the list first.")
+            messagebox.showinfo(APP_NAME, "Click a project in the list first.")
             return
         self.au_projects[i]["auto"] = not self.au_projects[i].get("auto")
         self.au_save()
@@ -5181,7 +5474,7 @@ class App(tk.Tk):
 
     def au_remove(self):
         i = self.au_selected()
-        if i is not None and messagebox.askyesno("PC Remote", f"Remove '{self.au_projects[i]['name']}' from this list?\n(Nothing on disk is deleted.)"):
+        if i is not None and messagebox.askyesno(APP_NAME, f"Remove '{self.au_projects[i]['name']}' from this list?\n(Nothing on disk is deleted.)"):
             del self.au_projects[i]
             self.au_save()
 
@@ -5309,11 +5602,11 @@ class App(tk.Tk):
     def zip_download_selected(self):
         r = self.zip_selected_row()
         if r is None:
-            messagebox.showinfo("PC Remote", "Click a zip file in the list first.")
+            messagebox.showinfo(APP_NAME, "Click a zip file in the list first.")
         elif r["status"] == "downloaded":
-            messagebox.showinfo("PC Remote", "That one was already downloaded. Send it again from the phone to get a new copy.")
+            messagebox.showinfo(APP_NAME, "That one was already downloaded. Send it again from the phone to get a new copy.")
         elif r["status"] == "uploading":
-            messagebox.showinfo("PC Remote", "That upload from the phone is not finished yet.")
+            messagebox.showinfo(APP_NAME, "That upload from the phone is not finished yet.")
         else:
             self.run_action(f"zip:download:{r['id']}", "PC")
 
@@ -5321,7 +5614,7 @@ class App(tk.Tk):
         r = self.zip_selected_row()
         if r is None or not self.pairing_string():
             return
-        if not messagebox.askyesno("PC Remote", f"Remove '{r['name']}' from the list?\n(A downloaded file on this PC is not deleted. A file not yet downloaded is deleted from the server.)"):
+        if not messagebox.askyesno(APP_NAME, f"Remove '{r['name']}' from the list?\n(A downloaded file on this PC is not deleted. A file not yet downloaded is deleted from the server.)"):
             return
         url, key, room, zid = self.cfg["url"], self.cfg["key"], self.cfg["room"], r["id"]
 
@@ -5518,7 +5811,7 @@ class App(tk.Tk):
             self.zip_refresh()
 
     # ---- running actions (shared by phone messages and GUI icons) ----
-    def run_action(self, text, source):
+    def run_action(self, text, source, hook=None):
         """Queue a command for the single worker thread (window never freezes; commands run in the order given).
 
         Order matters: the action itself ALWAYS runs first and does not depend on the phone. Only afterwards do
@@ -5526,25 +5819,30 @@ class App(tk.Tk):
         """
         cmd = parse_command(text)
         if cmd is None:
+            if hook:
+                hook(Result(False, "not a command"), None)
             return
-        if source == "phone" and cmd[0] in SCREEN_COMMANDS:
+        if source in ("phone", "ai") and cmd[0] in SCREEN_COMMANDS:
             self.overlay_remote_activity()       # the phone is about to look at / use the screen: clear the overlay and restart its idle count
-        if source == "phone" and cmd[0] in CONTROL_COMMANDS:
+        if source in ("phone", "ai") and cmd[0] in CONTROL_COMMANDS:
             self.remote_control_activity(text)   # input lock + remote cursor follow what the phone is doing
-        self.action_q.put((text, source, self.cfg.get("room")))
+        self.action_q.put((text, source, self.cfg.get("room"), hook))
 
     def _action_loop(self):
         while True:
-            text, source, room = self.action_q.get()
+            text, source, room, hook = self.action_q.get()
             try:
-                self._action_worker(text, source, room)
+                self._action_worker(text, source, room, hook)
             except Exception as e:   # one bad action must never stop the queue
-                self.events.put(("action", room, (text, source, Result(False, f"{text} failed: {e}"), None)))
+                bad = Result(False, f"{text} failed: {e}")
+                self.events.put(("action", room, (text, source, bad, None)))
+                if hook:
+                    hook(bad, None)
 
-    def _action_worker(self, text, source, room):
+    def _action_worker(self, text, source, room, hook=None):
         with self.action_lock:
             wait = OVERLAY_SETTLE_S - (time.time() - self.overlay_hidden_at)
-            if source == "phone" and 0 < wait <= OVERLAY_SETTLE_S:
+            if source in ("phone", "ai") and 0 < wait <= OVERLAY_SETTLE_S:
                 time.sleep(wait)                 # the overlay was just cleared: give Windows a moment to repaint before a screenshot / click
             CallState.from_pc = (source == "PC")
             try:
@@ -5552,11 +5850,15 @@ class App(tk.Tk):
             finally:
                 CallState.from_pc = False
             delivery = None
-            if res is not None and res.ok and res.file:
+            if source == "ai":
+                pass                                         # the AI's screenshots go to its own chat, not to the phone's Remote tab
+            elif res is not None and res.ok and res.file:
                 delivery = self.deliver_to_phone(res)
             elif res is not None and res.fs:                 # folder answers go back even when they are an error message
                 delivery = self.deliver_fs(res)
         self.events.put(("action", room, (text, source, res, delivery)))
+        if hook:
+            hook(res, delivery)
 
     def deliver_to_phone(self, res):
         """Try to hand an action's result (a screenshot) to the phone.
@@ -5737,6 +6039,9 @@ class App(tk.Tk):
                 if kind == "autoupd":
                     self.au_event(*data)
                     continue
+                if kind == "aiexec":
+                    self.run_action(data[0], "ai", hook=data[1])        # the AI's command goes the same road as one from the phone
+                    continue
                 if kind == "pair":
                     self.on_pair_event(room, data)
                     continue
@@ -5828,9 +6133,13 @@ class App(tk.Tk):
         self.log("\n")
 
 
-if __name__ == "__main__":
+def main():
     if not single_instance():
         if "--minimized" not in sys.argv:             # a second copy would run every phone command twice
-            _user32.MessageBoxW(None, "PC Remote is already running.\n\nLook for it in the taskbar.", "PC Remote", 0x40)
+            _user32.MessageBoxW(None, f"{APP_NAME} is already running.\n\nLook for it in the taskbar.", APP_NAME, 0x40)
         sys.exit(0)
     App().mainloop()
+
+
+if __name__ == "__main__":
+    main()

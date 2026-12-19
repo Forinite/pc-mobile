@@ -4,5 +4,5 @@ pluginManagement {
 dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
-rootProject.name = "PCRemote"
+rootProject.name = "PCPilot"
 include(":app")
