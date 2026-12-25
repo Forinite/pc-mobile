@@ -30,13 +30,16 @@ import zlib
 import struct
 import quick
 import quickbar
+import typer
 import ai
 import autoupdate
+import backup
 import edition
 import floatwin
 import scope
 import scopewin
 import gitops
+import mcpsrv
 import rcclassic
 import rcclient
 import rchost
@@ -916,6 +919,104 @@ def act_paste(arg):
 
 
 # ======================================================================================
+# Typing text key by key (the phone's keyboard "Type on PC"): type:<text>, typeat:<ms>:<text>, typing:stop|status.
+# Real key presses (virtual keys with Shift where the PC's keyboard layout needs it; anything else as a Unicode character),
+# one after another and in the order received, on a background thread so that typing:stop works at any moment.
+# ======================================================================================
+def _vk_scan(ch):
+    """The key (and whether Shift is needed) that types this character on THIS PC's current keyboard layout, or None."""
+    if not IS_WIN:
+        return None
+    r = _user32.VkKeyScanW(ord(ch)) & 0xFFFF
+    vk, state = r & 0xFF, (r >> 8) & 0xFF
+    if vk == 0xFF or state & ~1:                           # not on this layout, or needs Ctrl / Alt / AltGr: send the character itself
+        return None
+    return vk, bool(state & 1)
+
+
+def _press_vk(vk, shift):
+    if shift:
+        _user32.keybd_event(0x10, 0, 0, 0)                 # VK_SHIFT down
+    try:
+        _user32.keybd_event(vk, 0, 0, 0)
+        _user32.keybd_event(vk, 0, 2, 0)
+    finally:
+        if shift:
+            _user32.keybd_event(0x10, 0, 2, 0)
+
+
+def _press_unicode(ch):
+    """A character the layout has no key for (emoji, accents, other alphabets): sent as Unicode key events."""
+    units = struct.unpack("<%dH" % (len(ch.encode("utf-16-le")) // 2), ch.encode("utf-16-le"))
+    for flags in (4, 4 | 2):                               # KEYEVENTF_UNICODE, then the same + KEYEVENTF_KEYUP
+        for u in units:
+            _send_unicode_unit(u, flags)
+
+
+if IS_WIN:
+    from ctypes import wintypes as _wt
+
+    class _KBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", _wt.WORD), ("wScan", _wt.WORD), ("dwFlags", _wt.DWORD), ("time", _wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", _wt.LONG), ("dy", _wt.LONG), ("mouseData", _wt.DWORD), ("dwFlags", _wt.DWORD), ("time", _wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("ki", _KBDINPUT), ("mi", _MOUSEINPUT)]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [("type", _wt.DWORD), ("u", _INPUTUNION)]
+
+    _user32.VkKeyScanW.restype = ctypes.c_short
+    _user32.VkKeyScanW.argtypes = [_wt.WCHAR]
+
+    def _send_unicode_unit(unit, flags):
+        i = _INPUT(1, _INPUTUNION(ki=_KBDINPUT(0, unit, flags, 0, 0)))
+        _user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(_INPUT))
+else:
+    def _send_unicode_unit(unit, flags):
+        pass
+
+
+TYPER = typer.Typer(_vk_scan, _press_vk, _press_unicode)
+
+
+def _type_delay_default():
+    try:
+        return max(0, min(typer.MAX_DELAY_MS, int((SwitchState.cfg or {}).get("type_delay_ms", typer.DEFAULT_DELAY_MS))))
+    except (TypeError, ValueError):
+        return typer.DEFAULT_DELAY_MS
+
+
+def act_type(arg):
+    """type:<text> -> type it into the focused window key by key (not pasted), in order. Speed: the PC's typing delay (Settings)."""
+    if not IS_WIN:
+        return Result(False, "typing is only supported on Windows")
+    return Result(*TYPER.submit(arg, _type_delay_default()))
+
+
+def act_typeat(arg):
+    """typeat:<milliseconds between keys>:<text> -> the same, at a speed chosen by the phone (0 = as fast as possible, up to 1000)."""
+    ms, sep, text = (arg or "").partition(":")
+    if not sep or not ms.strip().isdigit():
+        return Result(False, "usage: typeat:<milliseconds between keys, 0-1000>:<text>")
+    if not IS_WIN:
+        return Result(False, "typing is only supported on Windows")
+    return Result(*TYPER.submit(text, int(ms)))
+
+
+def act_typing(arg):
+    """typing:stop | typing:status -> stop the typing (clears what is waiting) / how far it is."""
+    verb = (arg or "").strip().lower()
+    if verb == "stop":
+        return Result(*TYPER.stop())
+    if verb in ("", "status"):
+        return Result(True, TYPER.status())
+    return Result(False, "usage: typing:stop or typing:status")
+
+
+# ======================================================================================
 # Folder browsing for the phone's "Files" screen. Only NAMES (and file sizes) are ever read: no file is opened,
 # copied or sent, and nothing is run. The phone asks, the PC answers through Supabase (put_fs / fetch_fs).
 # The PC user picks ONE folder with the "Choose folder & send" button (Files tab); the phone can only ever browse inside it.
@@ -1449,6 +1550,7 @@ SWITCHES = {
     "fetch":   ("Send files to the phone when it asks", lambda: FetchState.enabled),
     "remote":  ("Live connection from another PC", lambda: bool((SwitchState.cfg or {}).get("allow_rc", True))),
     "ai":      ("Phone may talk to the AI", lambda: AiState.enabled),
+    "assistant": ("The AI assistant itself (tab, floating icon, phone AI tab)", lambda: AiState.master),
 }
 SWITCH_USAGE = "usage: switch:list | switch:<name>:on|off|toggle|status   names: " + ", ".join(SWITCHES) + "  (aliases: folders=files, zip=zips, live=remote)"
 SWITCH_ALIASES = {"folders": "files", "fs": "files", "zip": "zips", "live": "remote", "rc": "remote", "extraction": "extract"}
@@ -1458,11 +1560,11 @@ def act_switch(arg):
     """switch:<name>:on|off|toggle|status  and  switch:list - the permission switches, from a command. The tick box is changed by the window thread."""
     parts = (arg or "").strip().lower().split(":")
     if parts == [""] or parts[0] in ("list", "status", "all"):
-        return Result(True, "\n".join(f"{n}: {'ON' if g() else 'OFF'} - {label}" for n, (label, g) in SWITCHES.items() if n != "ai" or AiState.ctl is not None))
+        return Result(True, "\n".join(f"{n}: {'ON' if g() else 'OFF'} - {label}" for n, (label, g) in SWITCHES.items() if n not in ("ai", "assistant") or AiState.ctl is not None))
     name = SWITCH_ALIASES.get(parts[0], parts[0])
     if name == "run":
         return Result(False, "the 'Run commands' switch can only be changed at the PC (switching it off from the phone would lock the phone out)")
-    if name not in SWITCHES or (name == "ai" and AiState.ctl is None):
+    if name not in SWITCHES or (name in ("ai", "assistant") and AiState.ctl is None):
         return Result(False, SWITCH_USAGE)
     label, getter = SWITCHES[name]
     op = parts[1] if len(parts) > 1 and parts[1] else "status"
@@ -2254,6 +2356,8 @@ class AiState:
     ctl = None              # the ai.Controller, set by the app
     pool = None             # the ai.KeyPool (the API keys), set by the app
     enabled = True          # PC setting: may the phone talk to the AI
+    master = False          # PC setting: is the AI assistant switched on at all (Settings > AI assistant). Off = no tab, no icon, nothing runs
+    memory = None           # the ai.Memory (the AI's notes), set by the app
 
 
 def act_aikey(arg):
@@ -2261,6 +2365,8 @@ def act_aikey(arg):
     pool = AiState.pool
     if pool is None:
         return Result(False, "The AI assistant is only in PC Pilot (the AI edition)")
+    if not AiState.master:
+        return Result(False, "The AI assistant is switched off (PC: Settings > AI assistant)")
     if not AiState.enabled and not CallState.from_pc:
         return Result(False, "The AI is switched off for the phone (PC: AI tab)")
     verb, _, rest = (arg or "").strip().partition(":")
@@ -2276,6 +2382,78 @@ def act_aikey(arg):
     return Result(False, "usage: aikey:status, aikey:next, aikey:use:<name>, aikey:on:<name>, aikey:off:<name> or aikey:reset (keys are added on the PC only)")
 
 
+MEMORY_USAGE = ("usage: memory:list | memory:add:<like|dont|fact>:<note> | memory:forget:<id or words> | memory:clear[:task] | memory:ai:on|off "
+                "(whether the AI may save notes by itself). The notes are what the AI keeps in mind between chats.")
+
+
+def act_memory(arg):
+    """memory:... - the AI's notes, from the phone (the AI itself uses remember / forget / think inside its own chat)."""
+    mem = AiState.memory
+    if mem is None:
+        return Result(False, "The AI assistant is only in PC Pilot (the AI edition)")
+    verb, _, rest = (arg or "").strip().partition(":")
+    verb = verb.strip().lower()
+    if verb in ("", "list"):
+        return Result(True, mem.listing())
+    if verb == "add":
+        return Result(*ai.run_memory_command(mem, "remember", rest.strip(), "you"))
+    if verb in ("forget", "remove", "delete"):
+        return Result(*mem.forget(rest))
+    if verb == "clear":
+        kind = rest.strip().lower() or None
+        if kind and kind not in ai.Memory.KINDS:
+            return Result(False, MEMORY_USAGE)
+        return Result(True, f"Removed {mem.clear(kind) if kind else mem.clear()} notes")
+    if verb == "ai":
+        on = rest.strip().lower() in ("on", "yes", "1", "true")
+        mem.ai_may_write = on
+        return Result(True, "The AI may save notes by itself" if on else "The AI may not save notes by itself (you can still add them)")
+    return Result(False, MEMORY_USAGE)
+
+
+class BackupState:
+    app = None                  # the App sets this: collect() -> the backup dict, restore(clean, full) -> text
+
+
+BACKUP_USAGE = ("usage: backup:save[:file name] | backup:list | backup:load:<file name> (from the backup folder; from the phone it restores only Quick bar shortcuts and AI notes - "
+                "shared folders, update projects and settings are restored on the PC: Settings > Backup)")
+
+
+def backup_folder():
+    return os.path.join(CFG_DIR, "backups")
+
+
+def act_backup(arg):
+    """backup:... - save everything you added yourself into a file, list the files, or load one back (merging, never deleting)."""
+    app = BackupState.app
+    if app is None:
+        return Result(False, "backup is not ready yet")
+    verb, _, rest = (arg or "").strip().partition(":")
+    verb, rest = verb.strip().lower(), rest.strip()
+    folder = backup_folder()
+    if verb == "save":
+        try:
+            path = backup.write(folder, app.collect_backup(), rest or None)
+        except OSError as e:
+            return Result(False, f"Could not save the backup: {e}")
+        return Result(True, f"Backup saved: {path}")
+    if verb in ("", "list"):
+        rows = backup.listing(folder)
+        if not rows:
+            return Result(True, f"No backups yet in {folder}. backup:save makes one.")
+        return Result(True, f"Backups in {folder}:\n" + "\n".join(f"{n}  ({fmt_size(sz)}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(t))})" for n, sz, t in rows[:30]))
+    if verb == "load":
+        text, err = backup.read(folder, rest)
+        if err:
+            return Result(False, err)
+        obj, err = backup.parse(text)
+        if err:
+            return Result(False, err)
+        clean, skipped = backup.clean(obj)
+        return Result(True, app.restore_backup(clean, full=False, skipped=skipped))
+    return Result(False, BACKUP_USAGE)
+
+
 AI_USAGE = "usage: ai:ask:<what the AI should do>, ai:ok, ai:no, ai:stop, ai:new or ai:status"
 
 
@@ -2284,6 +2462,8 @@ def act_ai(arg):
     ctl = AiState.ctl
     if ctl is None:
         return Result(False, "The AI assistant is only in PC Pilot (the AI edition)")
+    if not AiState.master:
+        return Result(False, "The AI assistant is switched off (PC: Settings > AI assistant)")
     if not AiState.enabled and not CallState.from_pc:
         return Result(False, "The AI is switched off for the phone (PC: AI tab)")
     verb, _, rest = (arg or "").partition(":")
@@ -2390,8 +2570,8 @@ ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mous
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
            "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
            "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
-           "quick": act_quick, "quickbar": act_quickbar, "switch": act_switch, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate, "ai": act_ai, "aikey": act_aikey, "scope": act_scope}
-EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate", "ai", "quick")  # (aikey is lower-cased like any other command)       # argument kept EXACTLY as sent (text, paths, a name)
+           "quick": act_quick, "quickbar": act_quickbar, "switch": act_switch, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate, "ai": act_ai, "aikey": act_aikey, "memory": act_memory, "backup": act_backup, "type": act_type, "typeat": act_typeat, "typing": act_typing, "scope": act_scope}
+EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate", "ai", "quick", "memory", "backup", "type", "typeat")  # (aikey is lower-cased like any other command)       # argument kept EXACTLY as sent (text, paths, a name)
 
 
 def parse_command(text):
@@ -2738,6 +2918,8 @@ class App(tk.Tk):
         self.quick_open_req = 0                 # bumped when this PC wants the phone's Quick bar opened too (reported as "qo")
         self.quick_store = quickbar.QuickStore(self.quick_server, rpc, self.cfg, save_cfg, lambda: None)
         QuickState.store = self.quick_store
+        BackupState.app = self
+        self.after(20000, self.backup_auto)                          # the daily copy, once the quick list had time to sync
         SwitchState.cfg = self.cfg
         QuickState.changed = lambda: self.events.put(("quick", None, None))
         self.quick_bar = quickbar.QuickBar(self, self.quick_store, UI_FONT)
@@ -2768,15 +2950,20 @@ class App(tk.Tk):
         self.ai_png = None                                          # the newest screenshot the AI took (shown on the phone's chat)
         self.ai_pub_ev = threading.Event()
         self.ai_sent = (None, 0)                                    # what the phone already has: (chat version, screenshot number)
+        self.ai_memory = ai.Memory(os.path.join(CFG_DIR, "ai_memory.json"))
+        self.ai_memory.ai_may_write = bool(self.cfg.get("ai_memory_write", True))
+        if ED["ai"]:
+            AiState.memory = self.ai_memory
+            AiState.master = bool(self.cfg.get("ai_enabled", False))
         self.key_pool = ai.KeyPool(os.path.join(CFG_DIR, "ai_keys.json"), legacy_path=self.AI_KEY_FILE, env_key=os.environ.get("GEMINI_API_KEY", ""),
                                    rpm=int(self.cfg.get("ai_rpm", 8) or 0))
         if ED["ai"]:
             AiState.pool = self.key_pool
-        self.ai_ctl = ai.Controller(self.ai_cfg, self.ai_key, self.ai_run_cmd, context=self.ai_context, on_shot=self._ai_on_shot, pool=self.key_pool)
+        self.ai_ctl = ai.Controller(self.ai_cfg, self.ai_key, self.ai_run_cmd, context=self.ai_context, on_shot=self._ai_on_shot, pool=self.key_pool, memory=self.ai_memory)
         self.ai_ctl.tr.notify = self.ai_pub_ev.set
         if ED["ai"]:
             AiState.ctl = self.ai_ctl
-            self.after(700, self.float_apply)                       # the floating AI icon (floatwin.py)
+            self.after(300, self.ai_apply_enabled)                       # the floating AI icon (floatwin.py)
         AiState.enabled = bool(self.cfg.get("ai_phone", True))
         if ED["ai"]:
             threading.Thread(target=self._ai_pub_loop, daemon=True).start()
@@ -2881,6 +3068,7 @@ class App(tk.Tk):
         self.build_zips_tab()
         self.build_projects_tab()
         self.build_quick_page()
+        self.build_mcp_page()
         self.build_pairing_page()
         self.build_settings_page()
         self.build_activity_page()
@@ -3144,6 +3332,213 @@ class App(tk.Tk):
                         "this off or close the app. Leave the laptop somewhere with air around it: a closed, running laptop gets hot. "
                         "With the lid closed and no external monitor the screen is off, so screenshots may be black.")
 
+    # ---------------- MCP server (mcpsrv.py) ----------------
+    MCP_LEVELS = (("view", "View only", "Clients can look (screenshots, lists, status) but not press, type or change anything."),
+                  ("normal", "Normal (asks first)", "Mouse, clicks and keys work; anything that can send, run, copy or change things asks you here first."),
+                  ("full", "Full", "Everything the AI assistant could do, without asking. Only for a client you trust."))
+
+    def mcp_token(self):
+        if not self.cfg.get("mcp_token"):
+            self.cfg["mcp_token"] = secrets.token_urlsafe(32)
+            self.save_cfg_now()
+        return self.cfg["mcp_token"]
+
+    def mcp_port(self):
+        try:
+            return max(1024, min(65535, int(self.cfg.get("mcp_port") or 8765)))
+        except (TypeError, ValueError):
+            return 8765
+
+    def build_mcp_page(self):
+        p = self.new_page("mcp", "MCP")
+        self.mcp_srv = mcpsrv.Server(self.ai_run_cmd, self.mcp_confirm, lambda: self.cfg.get("mcp_level", "normal"), self.mcp_token, version=APP_VERSION,
+                                     status=lambda: f"PC: {self.cfg.get('remote_name') or 'this PC'}", log=lambda m: self.events.put(("mcplog", None, m)), port=self.mcp_port())
+        c = self.card("MCP server", p)
+        self.note(c, "MCP lets an AI app that supports it (Claude Code, Claude Desktop, Cursor and others) look at this PC and use it with the same commands the phone sends. "
+                     "It is off until you switch it on, it only listens on this PC (127.0.0.1, never the network) and every request needs the secret token below.", pad=(0, 6))
+        self.mcp_on_var = tk.BooleanVar(value=bool(self.cfg.get("mcp_on", False)))
+        self.option_row(c, self.mcp_on_var, self.mcp_toggle, "Turn the MCP server on", "Needs the app to be running. Switch it off here at any time.")
+        self.mcp_status_lbl = ttk.Label(c, text="", style="Card.TLabel")
+        self.mcp_status_lbl.pack(anchor="w", pady=(0, 6))
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="Port", style="Card.TLabel").pack(side="left")
+        self.mcp_port_var = tk.StringVar(value=str(self.mcp_port()))
+        ttk.Entry(row, textvariable=self.mcp_port_var, width=7).pack(side="left", padx=(6, 6))
+        ttk.Button(row, text="Apply", command=self.mcp_set_port).pack(side="left")
+
+        c = self.card("What a client may do", p)
+        cur = self.cfg.get("mcp_level", "normal")
+        self.mcp_level_var = tk.StringVar(value=cur if cur in mcpsrv.LEVELS else "normal")
+        for key, title, desc in self.MCP_LEVELS:
+            r = ttk.Frame(c, style="Card.TFrame")
+            r.pack(fill="x", pady=(0, 6))
+            ttk.Radiobutton(r, text=title, value=key, variable=self.mcp_level_var, command=self.mcp_set_level, style="Card.TRadiobutton").pack(anchor="w")
+            self.note(r, desc, indent=24)
+        self.note(c, "The AI keys, the AI's notes and backups can never be reached through MCP, at any level. Every MCP command is written in the Activity log.", pad=(4, 0))
+
+        c = self.card("Connect a client", p)
+        self.note(c, "Copy the token and paste it where the client asks for it, or copy a ready-made setting for your client:", pad=(0, 6))
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="Token", style="Card.TLabel").pack(side="left")
+        self.mcp_token_var = tk.StringVar(value="•" * 16)
+        self.mcp_token_shown = False
+        ttk.Entry(row, textvariable=self.mcp_token_var, state="readonly", width=34).pack(side="left", padx=(6, 6))
+        ttk.Button(row, text="Show", command=self.mcp_show_token).pack(side="left")
+        ttk.Button(row, text="Copy", command=lambda: self.mcp_copy(self.mcp_token())).pack(side="left", padx=(6, 0))
+        ttk.Button(row, text="New token", command=self.mcp_new_token).pack(side="left", padx=(6, 0))
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="Client", style="Card.TLabel").pack(side="left")
+        self.mcp_client_var = tk.StringVar()
+        self.mcp_client_box = ttk.Combobox(row, textvariable=self.mcp_client_var, state="readonly", width=44, values=list(mcpsrv.client_configs(0, "x")))
+        self.mcp_client_box.pack(side="left", padx=(6, 6))
+        self.mcp_client_box.current(0)
+        self.mcp_client_box.bind("<<ComboboxSelected>>", lambda e: self.mcp_show_config())
+        ttk.Button(row, text="Copy setting", style="Accent.TButton", command=lambda: self.mcp_copy(self.mcp_config_text())).pack(side="left")
+        self.mcp_cfg_txt = tk.Text(c, height=7, wrap="word", font=("Consolas", 9), relief="flat", bg=PAL.get("bg", "#f4f4f4"))
+        self.mcp_cfg_txt.pack(fill="x", pady=(0, 4))
+        self.mcp_show_config()
+        self.note(c, "The setting contains the token (shown masked above, but written out in the copy). Only paste it into a program you trust.")
+
+        c = self.card("What a client gets", p)
+        rows = mcpsrv.tool_catalog()
+        self.note(c, f"{len(rows)} tools (one per PC command, named pc_<command>, each with its full help), plus pc_command for any command written out; "
+                     "resources pc://commands, pc://status and pc://screen; and two ready-made prompts. Full list: docs/MCP.md.", pad=(0, 6))
+        tree = ttk.Treeview(c, columns=("tool", "risk", "what"), show="headings", height=8, selectmode="browse")
+        for col, title, width, stretch in (("tool", "Tool", 110, False), ("risk", "Class", 60, False), ("what", "What it does", 520, True)):
+            tree.heading(col, text=title, anchor="w")
+            tree.column(col, width=width, stretch=stretch, anchor="w")
+        for name, cmd, usage, tier, help_ in rows:
+            tree.insert("", "end", values=(name, tier, help_))
+        tree.pack(fill="x")
+        self.after(500, self.mcp_boot)
+
+    def mcp_boot(self):
+        if self.cfg.get("mcp_on", False):
+            self.mcp_apply()
+        else:
+            self.mcp_refresh_status()
+
+    def mcp_apply(self):
+        """Make the server match the switch."""
+        want = bool(self.cfg.get("mcp_on", False))
+        try:
+            if want and not self.mcp_srv.running:
+                self.mcp_srv.start(self.mcp_port())
+                self.log(f"MCP server listening on 127.0.0.1:{self.mcp_srv.port}\n", "dim")
+            elif not want and self.mcp_srv.running:
+                self.mcp_srv.stop()
+                self.log("MCP server stopped\n", "dim")
+        except OSError as e:
+            self.cfg["mcp_on"] = False
+            self.mcp_on_var.set(False)
+            self.save_cfg_now()
+            messagebox.showerror(APP_NAME, f"Could not start the MCP server on port {self.mcp_port()}: {e}\n\nPick another port and try again.", parent=self)
+        self.mcp_refresh_status()
+
+    def mcp_refresh_status(self):
+        if self.mcp_srv.running:
+            self.mcp_status_lbl.config(text=f"On: listening on 127.0.0.1:{self.mcp_srv.port}   (address http://127.0.0.1:{self.mcp_srv.port}/mcp)", foreground=PAL["ok"])
+        else:
+            self.mcp_status_lbl.config(text="Off", foreground=PAL["muted"])
+        self.mcp_show_config()
+
+    def mcp_toggle(self):
+        self.cfg["mcp_on"] = bool(self.mcp_on_var.get())
+        self.save_cfg_now()
+        self.mcp_apply()
+
+    def mcp_set_port(self):
+        try:
+            port = int(self.mcp_port_var.get())
+            if not 1024 <= port <= 65535:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(APP_NAME, "The port must be a number from 1024 to 65535.", parent=self)
+            return
+        self.cfg["mcp_port"] = port
+        self.save_cfg_now()
+        if self.mcp_srv.running:
+            self.mcp_srv.stop()
+        self.mcp_srv.port = port
+        self.mcp_apply()
+
+    def mcp_set_level(self):
+        self.cfg["mcp_level"] = self.mcp_level_var.get()
+        self.save_cfg_now()
+        self.log(f"MCP access level: {self.cfg['mcp_level']}\n", "dim")
+
+    def mcp_show_token(self):
+        self.mcp_token_shown = not self.mcp_token_shown
+        self.mcp_token_var.set(self.mcp_token() if self.mcp_token_shown else "•" * 16)
+
+    def mcp_new_token(self):
+        if messagebox.askyesno(APP_NAME, "Make a new token? Every client using the old one stops working until you give it the new one.", parent=self):
+            self.cfg["mcp_token"] = secrets.token_urlsafe(32)
+            self.save_cfg_now()
+            self.mcp_token_shown = False
+            self.mcp_token_var.set("•" * 16)
+            self.mcp_show_config()
+
+    def mcp_config_text(self):
+        return mcpsrv.client_configs(self.mcp_port(), self.mcp_token()).get(self.mcp_client_var.get(), "")
+
+    def mcp_show_config(self):
+        if not hasattr(self, "mcp_cfg_txt"):
+            return
+        masked = mcpsrv.client_configs(self.mcp_port(), "<your token>").get(self.mcp_client_var.get(), "")
+        self.mcp_cfg_txt.config(state="normal")
+        self.mcp_cfg_txt.delete("1.0", "end")
+        self.mcp_cfg_txt.insert("1.0", masked)
+        self.mcp_cfg_txt.config(state="disabled")
+
+    def mcp_copy(self, text):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.log("Copied to the clipboard (it contains the MCP token: paste it only into the client).\n", "dim")
+
+    def mcp_confirm(self, text, tier):
+        """Called from the MCP server's thread: ask the owner on this PC and wait (at most 2 minutes)."""
+        box, ev = {}, threading.Event()
+        self.events.put(("mcpask", None, (text, box, ev)))
+        ev.wait(mcpsrv.CONFIRM_WAIT_S)
+        box["gone"] = True
+        return bool(box.get("ok"))
+
+    def mcp_ask_dialog(self, text, box, ev):
+        win = tk.Toplevel(self)
+        win.title(APP_NAME)
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        shown = text if len(text) <= 300 else text[:300] + "…"
+        ttk.Label(win, text="An MCP client wants to do this on your PC:", font=(UI_FONT, 10, "bold")).pack(padx=16, pady=(14, 4), anchor="w")
+        ttk.Label(win, text=shown, wraplength=420, justify="left").pack(padx=16, pady=(0, 10), anchor="w")
+
+        def answer(ok):
+            box["ok"] = ok
+            ev.set()
+            win.destroy()
+
+        row = ttk.Frame(win)
+        row.pack(padx=16, pady=(0, 14), anchor="e")
+        ttk.Button(row, text="Don't allow", command=lambda: answer(False)).pack(side="left", padx=(0, 8))
+        ttk.Button(row, text="Allow once", style="Accent.TButton", command=lambda: answer(True)).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", lambda: answer(False))
+
+        def poll():
+            if box.get("gone") and win.winfo_exists():
+                win.destroy()
+            elif win.winfo_exists():
+                win.after(400, poll)
+        win.after(400, poll)
+        try:
+            win.lift()
+            win.focus_force()
+        except tk.TclError:
+            pass
+
     def build_settings_page(self):
         p = self.new_page("settings", "Settings")
 
@@ -3182,6 +3577,23 @@ class App(tk.Tk):
         self.fetch_var = tk.BooleanVar(value=FetchState.enabled)
         self.option_row(c, self.fetch_var, self.save_fetch_setting, "Send files to the phone when it asks",
                         f"Only from the shared folders, up to {fmt_size(FETCH_MAX_BYTES)}.")
+
+        if ED["ai"]:
+            c = self.card("AI assistant", p)
+            self.ai_master_var = tk.BooleanVar(value=AiState.master)
+            self.option_row(c, self.ai_master_var, self.save_ai_master, "Turn the AI assistant on",
+                            "Adds the AI tab, lets the phone's AI tab work and lets the AI use this PC (it asks you first for risky steps). "
+                            "Off: the AI is not shown and cannot do anything. The floating AI icon is a separate option in the AI tab.")
+
+        c = self.card("Backup", p)
+        self.note(c, "Save everything you added yourself (Quick bar shortcuts, update projects, shared and extract folders, AI notes, preferences) into one file, "
+                     "and load it back if the app ever loses it. The file holds no pairing keys, API keys or passwords. "
+                     f"A copy is also saved automatically once a day in {backup_folder()} (the last 7 are kept).", pad=(0, 6))
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(anchor="w")
+        ttk.Button(row, text="Save backup…", style="Accent.TButton", command=self.backup_save_dialog).pack(side="left")
+        ttk.Button(row, text="Load backup…", command=self.backup_load_dialog).pack(side="left", padx=(8, 0))
+        ttk.Button(row, text="Open backup folder", command=lambda: (os.makedirs(backup_folder(), exist_ok=True), quick.open_item({"kind": "folder", "target": backup_folder()}))).pack(side="left", padx=(8, 0))
 
         c = self.card("This PC", p)
         self.autostart_var = tk.BooleanVar(value=bool(self.cfg.get("autostart", True)))
@@ -3364,6 +3776,111 @@ class App(tk.Tk):
 
     def save_cfg_now(self):
         save_cfg(self.cfg)
+
+    # ---------------- backup file (backup.py) ----------------
+    def collect_backup(self):
+        notes = [{"kind": m["kind"], "text": m["text"]} for m in list(self.ai_memory.items)]
+        return backup.make(quick_items=list(self.quick_store.items), projects=list(self.au_projects), fs_roots=list(FsState.roots),
+                           extract_dirs=list(ExtractState.dirs), notes=notes, cfg=self.cfg, app=APP_NAME)
+
+    def backup_existing(self):
+        return {"quick": list(self.quick_store.items), "projects": list(self.au_projects), "fs_roots": list(FsState.roots),
+                "extract_dirs": list(ExtractState.dirs), "notes": [{"kind": m["kind"], "text": m["text"]} for m in list(self.ai_memory.items)],
+                "settings": {k: self.cfg.get(k) for k in backup.SETTINGS}}
+
+    def restore_backup(self, cl, full, skipped=()):
+        """Merge a cleaned backup in. full=False (a command from the phone): only Quick bar shortcuts and AI notes, because those grant nothing."""
+        ex = self.backup_existing()
+        done = []
+        added = 0
+        for it in backup.merge_quick(ex["quick"], cl.get("quick", [])):
+            if self.quick_store.add(it["kind"], it["target"], it["name"]):
+                added += 1
+        if added:
+            done.append(f"{added} Quick bar shortcut(s)")
+            if QuickState.changed:
+                QuickState.changed()
+        n = 0
+        for m in backup.merge_notes(ex["notes"], cl.get("notes", [])):
+            if self.ai_memory.add(m["kind"], m["text"], by="you")[0]:
+                n += 1
+        if n:
+            done.append(f"{n} AI note(s)")
+        if full:
+            new = backup.merge_projects(ex["projects"], cl.get("projects", []))
+            if new:
+                self.au_projects.extend(dict(p) for p in new)
+                self.au_save()
+                done.append(f"{len(new)} update project(s)")
+            roots = backup.merge_folders(ex["fs_roots"], cl.get("fs_roots", []))
+            if roots:
+                FsState.roots.extend(roots)
+                FsState.root = FsState.roots[-1]
+                self.cfg["fs_roots"] = list(FsState.roots)
+                done.append(f"{len(roots)} shared folder(s)")
+            dirs = backup.merge_folders(ex["extract_dirs"], cl.get("extract_dirs", []))
+            if dirs:
+                ExtractState.dirs.extend(dirs)
+                self.cfg["extract_dirs"] = list(ExtractState.dirs)
+                done.append(f"{len(dirs)} extract folder(s)")
+            st = {k: v for k, v in cl.get("settings", {}).items() if ex["settings"].get(k) != v}
+            if st:
+                self.cfg.update(st)
+                done.append(f"{len(st)} setting(s) (restart the app to apply them all)")
+            if roots or dirs or st:
+                self.save_cfg_now()
+        text = ("Restored: " + ", ".join(done) + ".") if done else "Nothing new: everything in that backup is already here."
+        if not full and (cl.get("projects") or cl.get("fs_roots") or cl.get("extract_dirs") or cl.get("settings")):
+            text += " (Shared folders, update projects and settings are only restored on the PC: Settings > Backup > Load backup.)"
+        if skipped:
+            text += f" Skipped {len(skipped)} unusable entr{'y' if len(skipped) == 1 else 'ies'}."
+        return text
+
+    def backup_save_dialog(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Save a backup of what you added", defaultextension=".json",
+                                            initialfile=f"pc-remote-backup-{backup.stamp()}.json", filetypes=[("Backup", "*.json")])
+        if not path:
+            return
+        try:
+            data = self.collect_backup()
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(backup.dumps(data))
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Could not save the backup:\n{e}", parent=self)
+            return
+        messagebox.showinfo(APP_NAME, "Backup saved.\n\nIt holds your Quick bar shortcuts, update projects, shared and extract folders, AI notes and preferences.\n"
+                                      "It does NOT hold pairing keys, API keys or passwords, so it is safe to keep or share.", parent=self)
+
+    def backup_load_dialog(self):
+        path = filedialog.askopenfilename(parent=self, title="Load a backup", filetypes=[("Backup", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            if os.path.getsize(path) > backup.MAX_BYTES:
+                raise OSError("that file is too big to be a backup")
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeError) as e:
+            messagebox.showerror(APP_NAME, f"Could not read that file:\n{e}", parent=self)
+            return
+        obj, err = backup.parse(text)
+        if err:
+            messagebox.showerror(APP_NAME, err, parent=self)
+            return
+        cl, skipped = backup.clean(obj)
+        line, counts, st = backup.preview(cl, self.backup_existing())
+        if not any(counts.values()) and not st:
+            messagebox.showinfo(APP_NAME, "Nothing new: everything in that backup is already here.", parent=self)
+            return
+        if messagebox.askyesno(APP_NAME, f"{line}\n\nThings you already have are kept; nothing is deleted. Add them?", parent=self):
+            messagebox.showinfo(APP_NAME, self.restore_backup(cl, full=True, skipped=skipped), parent=self)
+
+    def backup_auto(self):
+        """Once a day (and only when something changed) a copy goes into the backup folder; the last 7 are kept."""
+        try:
+            backup.auto_backup(backup_folder(), self.collect_backup())
+        except Exception:
+            pass
 
     def quick_start(self):
         self.quick_store.sync(force=True, done=lambda: self.events.put(("quick", None, None)))
@@ -4412,6 +4929,9 @@ class App(tk.Tk):
             if key == "remote":
                 self.rc_allow_var.set(on)
                 self.on_rc_allow()
+            elif key == "assistant" and ED["ai"]:
+                self.ai_master_var.set(on)
+                self.save_ai_master()
             elif key == "ai" and ED["ai"]:
                 self.ai_phone_var.set(on)
                 self.cfg["ai_phone"] = on
@@ -5223,6 +5743,10 @@ class App(tk.Tk):
         self.delayed_action(f"keys:{text}", label, "click into the window first")
 
     def on_close(self):
+        try:
+            self.mcp_srv.stop()
+        except Exception:
+            pass
         ScopeState.sc.on = False
         try:
             self.scope_win.apply(ScopeState.sc.snapshot())
@@ -5326,7 +5850,7 @@ class App(tk.Tk):
                 "lkm": self.manual_until is not None, "lkr": self.manual_left(), "rc": bool(self.rc_host and self.rc_host.session),
                 "st": self.stream_thread is not None and self.stream_thread.is_alive(), "stp": self.stream_preset,
                 "cu": self.cursor_on, "nm": self.remote_name,
-                "aib": 1 if self.ai_ctl.busy() else 0, "aip": 1 if self.ai_ctl.tr.pend else 0,
+                "aie": 1 if AiState.master else 0, "aib": 1 if self.ai_ctl.busy() else 0, "aip": 1 if self.ai_ctl.tr.pend else 0,
                 "aup": [[p["name"], 1 if p.get("auto") else 0] for p in self.au_projects[:12]],
                 "auj": [[j.id, j.zipname[:40], j.pname if j.project else "", 1 if (j.project is not None and j.message is None) else 0, j.state, j.status[:60]] for j in self.au.active()[:6]]}
 
@@ -5469,14 +5993,18 @@ class App(tk.Tk):
         self.ai_mode_box.pack(side="left")
         ttk.Checkbutton(row3, text="AI may see screenshots", variable=self.ai_vision_var, style="Card.TCheckbutton").pack(side="left", padx=10)
         ttk.Checkbutton(row3, text="Phone may talk to the AI", variable=self.ai_phone_var, style="Card.TCheckbutton").pack(side="left")
-        self.ai_float_var = tk.BooleanVar(value=bool(self.cfg.get("ai_float", True)))
+        self.ai_float_var = tk.BooleanVar(value=bool(self.cfg.get("ai_float", False)))
         ttk.Checkbutton(row3, text="Floating AI icon", variable=self.ai_float_var, style="Card.TCheckbutton", command=self.float_toggle).pack(side="left", padx=10)
+        self.ai_thoughts_var = tk.BooleanVar(value=bool(self.cfg.get("ai_show_thoughts", True)))
+        ttk.Checkbutton(row3, text="Show thoughts", variable=self.ai_thoughts_var, style="Card.TCheckbutton", command=self.ai_thoughts_toggle).pack(side="left")
+        ttk.Button(row3, text="Thoughts & memory...", command=self.ai_memory_dialog).pack(side="right")
         self.ai_note = self.note(tab, "", pad=(2, 2), indent=10)
         self.ai_log = tk.Text(tab, state="disabled", wrap="word", font=(UI_FONT, 10), relief="flat", borderwidth=0, height=10,
                               background=PAL["card"], foreground=PAL["text"], padx=12, pady=8, spacing1=2, spacing3=2, highlightthickness=0)
         self.ai_log.pack(fill="both", expand=True, padx=10, pady=(4, 2))
-        for tag, color in (("u", PAL["accent"]), ("a", PAL["text"]), ("c", PAL["muted"]), ("o", PAL["ok"]), ("x", PAL["err"]), ("s", PAL["warn"])):
+        for tag, color in (("u", PAL["accent"]), ("a", PAL["text"]), ("c", PAL["muted"]), ("o", PAL["ok"]), ("x", PAL["err"]), ("s", PAL["warn"]), ("t", PAL["muted"])):
             self.ai_log.tag_configure(tag, foreground=color)
+        self.ai_log.tag_configure("t", font=(UI_FONT, 9, "italic"), lmargin1=14, lmargin2=14)
         self.ai_log.tag_configure("u", font=(UI_FONT, 10, "bold"))
         self.ai_approve_bar = ttk.Frame(tab, style="Card.TFrame")
         self.ai_approve_lbl = ttk.Label(self.ai_approve_bar, text="", style="CardMuted.TLabel", wraplength=560, justify="left")
@@ -5495,6 +6023,125 @@ class App(tk.Tk):
         self.after(400, self.ai_refresh)
 
     # ---- the floating AI icon / chat window ----
+    def ai_thoughts_toggle(self):
+        self.cfg["ai_show_thoughts"] = bool(self.ai_thoughts_var.get())
+        self.save_cfg_now()
+        self.ai_shown_ver = -1
+
+    def ai_memory_dialog(self):
+        """The AI's notes: see, add, remove. (The AI saves notes itself when you tell it what you like or do not want.)"""
+        win = getattr(self, "_mem_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        mem = self.ai_memory
+        win = self._mem_win = tk.Toplevel(self)
+        win.title("Thoughts & memory")
+        win.configure(background=PAL["card"])
+        win.geometry("640x460")
+        win.transient(self)
+        ttk.Label(win, style="CardMuted.TLabel", justify="left", wraplength=600, text=(
+            "What the AI keeps in mind between chats. 'You like' and 'You do not want' notes steer what it does; facts are lasting details about you or this PC; "
+            "'This task' notes are scratch for the job at hand and go with a new chat. Notes never change the approval rules, and the AI never saves passwords. "
+            "Its thoughts show in the chat (and the floating window).")).pack(fill="x", padx=12, pady=(10, 4))
+        box = ttk.Frame(win, style="Card.TFrame")
+        box.pack(fill="both", expand=True, padx=12, pady=4)
+        tree = ttk.Treeview(box, columns=("kind", "text", "by"), show="headings", selectmode="extended")
+        for col, w, t in (("kind", 110, "Kind"), ("text", 400, "Note"), ("by", 50, "By")):
+            tree.heading(col, text=t)
+            tree.column(col, width=w, stretch=(col == "text"))
+        sb = ttk.Scrollbar(box, command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+
+        def draw():
+            sel = set(tree.selection())
+            tree.delete(*tree.get_children())
+            for m in list(mem.items):
+                tree.insert("", "end", iid=m["id"], values=(ai.Memory.KINDS[m["kind"]], m["text"], m["by"]))
+                if m["id"] in sel:
+                    tree.selection_add(m["id"])
+
+        add = ttk.Frame(win, style="Card.TFrame")
+        add.pack(fill="x", padx=12, pady=4)
+        kinds = {v: k for k, v in ai.Memory.KINDS.items()}
+        kv, tv = tk.StringVar(value=ai.Memory.KINDS["like"]), tk.StringVar()
+        ttk.Combobox(add, textvariable=kv, values=list(kinds), state="readonly", width=16).pack(side="left")
+        ent = ttk.Entry(add, textvariable=tv)
+        ent.pack(side="left", fill="x", expand=True, padx=6)
+
+        def do_add(_e=None):
+            ok, msg = mem.add(kinds[kv.get()], tv.get(), "you")
+            self.show_banner(msg[:120], "ok" if ok else "err", 3000)
+            if ok:
+                tv.set("")
+            draw()
+
+        ent.bind("<Return>", do_add)
+        ttk.Button(add, text="Add note", style="Accent.TButton", command=do_add).pack(side="left")
+        bar = ttk.Frame(win, style="Card.TFrame")
+        bar.pack(fill="x", padx=12, pady=(2, 10))
+
+        def remove():
+            for iid in tree.selection():
+                mem.forget(iid)
+            draw()
+
+        def clear_all():
+            if mem.items and messagebox.askyesno(APP_NAME, "Remove ALL notes the AI keeps?", parent=win):
+                mem.clear()
+                draw()
+
+        ttk.Button(bar, text="Remove selected", command=remove).pack(side="left")
+        ttk.Button(bar, text="Clear all", command=clear_all).pack(side="left", padx=6)
+        wv = tk.BooleanVar(value=mem.ai_may_write)
+
+        def set_w():
+            mem.ai_may_write = bool(wv.get())
+            self.cfg["ai_memory_write"] = mem.ai_may_write
+            self.save_cfg_now()
+
+        ttk.Checkbutton(bar, text="The AI may save notes by itself", variable=wv, command=set_w, style="Card.TCheckbutton").pack(side="right")
+        draw()
+
+        def tick():
+            if win.winfo_exists():
+                if getattr(win, "_ver", None) != mem.ver:
+                    win._ver = mem.ver
+                    draw()
+                win.after(1000, tick)
+
+        tick()
+
+    def save_ai_master(self):
+        self.cfg["ai_enabled"] = bool(self.ai_master_var.get())
+        self.save_cfg_now()
+        self.ai_apply_enabled()
+
+    def ai_apply_enabled(self):
+        """Show or hide everything of the AI according to Settings > AI assistant."""
+        if not ED["ai"]:
+            return
+        on = bool(self.cfg.get("ai_enabled", False))
+        AiState.master = on
+        if getattr(self.ai_ctl.tr, "off", None) is not (not on):
+            self.ai_ctl.tr.off = not on                                 # the phone's AI tab says "switched off on the PC"
+            self.ai_ctl.tr.ver += 1
+            self.ai_pub_ev.set()
+        tab = self.pages["ai"]
+        try:
+            shown = self.notebook.tab(tab, "state") != "hidden"
+            if on and not shown:
+                self.notebook.add(tab)
+            elif not on and shown:
+                self.notebook.hide(tab)
+        except tk.TclError:
+            pass
+        if not on:
+            self.ai_ctl.stop()
+        self.float_apply()
+
     def float_toggle(self):
         self.cfg["ai_float"] = bool(self.ai_float_var.get())
         self.save_cfg_now()
@@ -5503,7 +6150,7 @@ class App(tk.Tk):
     def float_apply(self):
         if not ED["ai"]:
             return
-        want = bool(self.cfg.get("ai_float", True))
+        want = bool(self.cfg.get("ai_float", False)) and AiState.master
         if want and self.float_ai is None:
             self.float_ai = floatwin.FloatAI(self, self.ai_ctl, PAL, UI_FONT, self.float_pos_get, self.float_pos_set, open_main=self.float_open_main, hide_cb=self.float_hide_cb)
             self.float_ai.show()
@@ -5689,7 +6336,9 @@ class App(tk.Tk):
                     msgs, pend = list(tr.msgs), tr.pend
                 self.ai_log.config(state="normal")
                 self.ai_log.delete("1.0", "end")
-                prefix = {"u": "You: ", "a": "AI: ", "c": "  \u25B6 ", "o": "    \u2714 ", "x": "    \u2716 ", "s": "\u2139 "}
+                prefix = {"u": "You: ", "a": "AI: ", "c": "  \u25B6 ", "o": "    \u2714 ", "x": "    \u2716 ", "s": "\u2139 ", "t": "\U0001F4AD "}
+                show_t = bool(self.cfg.get("ai_show_thoughts", True))
+                msgs = [m for m in msgs if show_t or m["r"] != "t"]
                 for m in msgs:
                     self.ai_log.insert("end", prefix.get(m["r"], "") + m["t"] + "\n", m["r"])
                 self.ai_log.see("end")
@@ -6437,6 +7086,12 @@ class App(tk.Tk):
                     continue
                 if kind == "scope":
                     self.scope_win.apply(ScopeState.sc.snapshot())
+                    continue
+                if kind == "mcpask":
+                    self.mcp_ask_dialog(*data)
+                    continue
+                if kind == "mcplog":
+                    self.log(str(data) + "\n", "dim")
                     continue
                 if kind == "floathide":
                     if self.float_ai:

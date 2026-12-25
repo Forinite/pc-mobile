@@ -44,6 +44,7 @@ class AiScreen(private val activity: Activity, private val host: AiHost) : Linea
     private var lastVer = Long.MIN_VALUE
     private var lastShot = -1
     private var busy = false
+    private var off = false                               // the PC says the AI assistant is switched off (PC: Settings > AI assistant)
     private var pending = false
     private var gotAny = false
     private var sentAtMs = 0L
@@ -154,12 +155,13 @@ class AiScreen(private val activity: Activity, private val host: AiHost) : Linea
         stopBtn.isEnabled = busy
         sendBtn.isEnabled = true
         state.text = when {
+            off -> "The AI is switched off on the PC (PC app: Settings > Turn the AI assistant on)"
             pending -> "Waiting for your Allow"
             busy -> "Working..."
             gotAny -> "Ready"
             else -> "Ready. The PC shows the chat here once you start."
         }
-        state.setTextColor(if (pending) Ui.warn else Ui.muted)
+        state.setTextColor(if (pending || off) Ui.warn else Ui.muted)
     }
 
     private fun fetchChat() {
@@ -201,6 +203,7 @@ class AiScreen(private val activity: Activity, private val host: AiHost) : Linea
                 tv.background = Ui.shape(Ui.surface, Ui.dpf(c, 16), Ui.line, Ui.dp(c, 1)); lp.gravity = Gravity.START; lp.rightMargin = Ui.dp(c, 48); tv.layoutParams = lp; tv }
             "c" -> { tv.text = "▶ $text"; tv.textSize = 12.5f; tv.typeface = Typeface.MONOSPACE; tv.setTextColor(Ui.muted); lp.topMargin = Ui.dp(c, 4); lp.leftMargin = Ui.dp(c, 8); tv.layoutParams = lp; tv }
             "o" -> { tv.text = "✔ $text"; tv.textSize = 12f; tv.setTextColor(Ui.ok); lp.leftMargin = Ui.dp(c, 20); tv.layoutParams = lp; tv }
+            "t" -> { tv.text = "💭 $text"; tv.textSize = 12.5f; tv.setTypeface(null, Typeface.ITALIC); tv.setTextColor(Ui.muted); lp.leftMargin = Ui.dp(c, 12); tv.layoutParams = lp; tv }
             "x" -> { tv.text = "✖ $text"; tv.textSize = 12f; tv.setTextColor(Ui.danger); lp.leftMargin = Ui.dp(c, 20); tv.layoutParams = lp; tv }
             else -> { tv.textSize = 12.5f; tv.setTextColor(Ui.warn); tv.layoutParams = lp; tv }
         }
@@ -220,6 +223,7 @@ class AiScreen(private val activity: Activity, private val host: AiHost) : Linea
         list.addView(shotView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = Ui.dp(activity, 4) })
         gotAny = true
         busy = o.optBoolean("busy")
+        off = o.optBoolean("off")
         val pend = o.optJSONObject("pend")
         val nowPending = pend != null
         if (pend != null) { approveText.text = pend.optString("cmd"); approveCard.visibility = View.VISIBLE } else approveCard.visibility = View.GONE

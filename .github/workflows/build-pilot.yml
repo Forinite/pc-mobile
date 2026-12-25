@@ -17,6 +17,10 @@ jobs:
       - run: python tests/test_scope.py
       - run: python tests/test_aikeys.py
       - run: python tests/test_cmds.py
+      - run: python tests/test_memory.py
+      - run: python tests/test_typer.py
+      - run: python tests/test_backup.py
+      - run: python tests/test_mcp.py
 
   pc-exe:
     runs-on: windows-latest
@@ -33,6 +37,13 @@ jobs:
         with:
           name: PCPilot-exe
           path: pc/dist/PCPilot.exe
+      # the small bridge for MCP clients that only start programs (Claude Desktop): see docs/MCP.md
+      - run: pyinstaller --onefile --console --name PCMCP mcp_stdio.py
+        working-directory: pc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PCMCP-exe
+          path: pc/dist/PCMCP.exe
 
   android-apk:
     runs-on: ubuntu-latest

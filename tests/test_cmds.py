@@ -100,7 +100,7 @@ check(not run("aikey:status").ok, "only in the AI edition")
 tmp = tempfile.mkdtemp()
 pool = ai.KeyPool(os.path.join(tmp, "k.json"), None)
 pool.add("A" * 39, "First"); pool.add("B" * 39, "Second")
-pc_app.AiState.pool = pool; pc_app.AiState.enabled = True
+pc_app.AiState.pool = pool; pc_app.AiState.enabled = True; pc_app.AiState.master = True
 r = run("aikey:status");                                     check(r.ok and "First" in r.text and "Second" in r.text and "A" * 20 not in r.text, "no key is ever shown: " + r.text)
 r = run("aikey:next");                                       check(r.ok and "Second" in r.text, r.text)
 r = run("aikey:use:first");                                  check(r.ok and "First" in r.text, r.text)

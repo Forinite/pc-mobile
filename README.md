@@ -54,6 +54,22 @@ For Ollama: install Ollama, run `ollama pull gemma4:e4b`, then pick *Ollama (thi
 
 **What this does not protect against:** the AI can click. If it is allowed to click and the model is fooled or wrong, a click on the wrong button is a click on the wrong button. Watch the first runs, keep the default mode, and do not leave passwords or private pages open while it works. "Never ask" mode removes the safety net.
 
+## v0.23 additions (PC Remote 2 v0.21 / PC Pilot 1.3)
+
+**The AI is now optional.** In PC Pilot the AI is OFF until you tick **Settings > Turn the AI assistant on**. Off: no AI tab, no floating icon, the phone's AI tab says "switched off on the PC" and the AI cannot do anything. The **floating AI icon is a second, separate option** (AI tab). `switch:assistant:on|off` does the same from the phone.
+
+**Floating AI window.** Collapsed it is only a small, half-see-through orb; a short status pill shows while the AI works (and for 6 seconds after). It can be dragged and collapsed at any time, also while the AI is running (the old window redrew itself so often that it dropped the mouse press). The header button switches between the chat and the **memory** view.
+
+**Thoughts and memory.** The AI shows its short thoughts in the chat (grey, 💭; switch off with *Show thoughts*) and keeps notes between chats: what you like, what you do not want, facts, and notes for the current task (`think`, `remember`, `forget`, handled inside the AI, no approval needed). AI tab > **Thoughts & memory...** lists, adds and removes notes; *AI may save notes by itself* can be switched off. The phone can do the same with `memory:list | add:<like|dont|fact|task>:<text> | forget:<id or words> | clear[:kind] | ai:on|off`. Notes are shown to the AI as data, can never change the approval rules, and passwords/keys are refused.
+
+**Type text key by key (phone keyboard feature).** In the phone's text editor (and under the copied-text card) **Type on PC** sends the text and the PC presses the keys itself, one at a time and in order (letters, Shift, Enter for new lines, Tab; anything the keyboard layout has no key for, such as emoji, is sent as a Unicode character). Use it where Ctrl+V does not work (remote desktops, some games and forms). The speed button picks Fast / Normal / Slow / Very slow; **Stop typing** ends it at once (`typing:stop`). Commands: `type:<text>`, `typeat:<ms>:<text>`, `typing:stop|status`. Up to 20,000 characters; texts sent one after another are typed one after another. PC default speed: config `type_delay_ms` (12). Needs Windows and a focused window on the PC; the AI needs your OK for `type` (class *ask*).
+
+**Backup file.** PC > Settings > **Backup**: *Save backup...* writes one readable JSON file with your Quick bar shortcuts, update projects, shared folders, extract folders, AI notes and preferences; *Load backup...* merges it back (nothing is deleted, duplicates are skipped, a short summary is asked first). The file holds **no secrets** (no pairing keys, API keys, MCP token or passwords) and a hand-edited file cannot add any. A copy is also saved automatically once a day (only when something changed) in `%APPDATA%\<app>\backups`, last 7 kept. Commands: `backup:save[:name]`, `backup:list`, `backup:load:<name>`; a load started from the phone restores only Quick bar shortcuts and AI notes (shared folders, projects and preferences carry safety switches and are restored on the PC). Not in the file: things stored only on the phone (text templates, git targets).
+
+**MCP server.** PC > **MCP** tab: let Claude Code, Claude Desktop, Cursor and other MCP clients use the PC. Off by default; 127.0.0.1 only; secret token; three access levels (view only / normal, asks on the PC for risky steps / full); every command logged. Tools are generated from the same command catalog as the AI (with full help, risk class and hints), plus resources and prompts. `PCMCP.exe` (build artifact) bridges clients that can only start programs. Full guide and tool list: [docs/MCP.md](docs/MCP.md).
+
+Tests added: `test_memory.py`, `test_typer.py`, `test_backup.py`, `test_mcp.py` (real loopback HTTP). Not verified on real hardware: typing with real keyboards and layouts, the see-through floating window on Windows, the APK build.
+
 ## v0.22 additions (PC Remote 2 v0.20 / PC Pilot 1.2)
 
 **Quick bar from commands** (also usable by the AI, saved or not). Send any of these as a message from the phone, or let the AI use them:

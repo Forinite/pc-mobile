@@ -576,6 +576,17 @@ class MainActivity : Activity() {
         clipBtns.addView(UiButton(this, UiKind.PRIMARY, compact = true).apply { text = "Paste on PC"; setOnClickListener { pasteOnPc(clipText) } },
             LinearLayout.LayoutParams(0, dp(36), 1.3f).apply { setMargins(dp(6), 0, 0, 0) })
         clipCard.addView(clipBtns, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(4) })
+        val typeBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        typeBtns.addView(UiButton(this, UiKind.TONAL, compact = true, radiusDp = 12).apply { text = "⌨ Type on PC"; contentDescription = "Type this text on the PC key by key, in order"; setOnClickListener { typeOnPc(clipText) } },
+            LinearLayout.LayoutParams(0, dp(36), 1.4f))
+        typeBtns.addView(UiButton(this, UiKind.OUTLINE, compact = true).apply {
+            text = typeSpeedName(); contentDescription = "Typing speed"
+            setOnClickListener { cycleTypeSpeed(); text = typeSpeedName() }
+        }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { setMargins(dp(6), 0, 0, 0) })
+        typeBtns.addView(UiButton(this, UiKind.TEXT, compact = true).apply {
+            text = "Stop typing"; setOnClickListener { send("typing:stop", false, label = "stop typing") { toastShort("Stop sent") } }
+        }, LinearLayout.LayoutParams(0, dp(36), 1.2f).apply { setMargins(dp(6), 0, 0, 0) })
+        clipCard.addView(typeBtns, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(4) })
         root.addView(clipCard, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
 
         // ---- activity: one slim line with the last thing sent; tap for the raw message box and the full log ----
@@ -720,6 +731,10 @@ class MainActivity : Activity() {
         editorBar.addView(UiButton(this, UiKind.TEXT).apply { text = "Done"; setOnClickListener { closeEditor() } })
         editorCount = label("", 12f).apply { gravity = Gravity.CENTER; setTextColor(Ui.muted) }
         editorBar.addView(editorCount, LinearLayout.LayoutParams(0, wrap, 1f))
+        editorBar.addView(UiButton(this, UiKind.TONAL, radiusDp = 12).apply {
+            text = "Type on PC"
+            setOnClickListener { if (typeOnPc(editorInput.text.toString())) closeEditor() }
+        }, LinearLayout.LayoutParams(wrap, wrap).apply { rightMargin = dp(6) })
         editorBar.addView(UiButton(this, UiKind.PRIMARY, radiusDp = 12).apply {
             text = "Paste on PC"
             setOnClickListener { if (pasteOnPc(editorInput.text.toString())) closeEditor() }
@@ -730,6 +745,11 @@ class MainActivity : Activity() {
         templateBar.addView(UiButton(this, UiKind.TONAL, compact = true).apply { text = "Templates"; setOnClickListener { templateUi.openList() } }, barLp())
         templateBar.addView(UiButton(this, UiKind.TONAL, compact = true).apply { text = "Save as template"; setOnClickListener { templateUi.saveCurrent() } }, barLp())
         templateBar.addView(UiButton(this, UiKind.TEXT, compact = true).apply { text = "Clear"; setOnClickListener { editorInput.setText("") } }, barLp())
+        templateBar.addView(UiButton(this, UiKind.OUTLINE, compact = true).apply {
+            text = "Typing: ${typeSpeedName()}"
+            contentDescription = "How fast the PC types the text key by key"
+            setOnClickListener { cycleTypeSpeed(); text = "Typing: ${typeSpeedName()}" }
+        }, barLp())
         editorOverlay.addView(templateBar, LinearLayout.LayoutParams(match, wrap))
         editorInput = EditText(this).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -1396,6 +1416,23 @@ class MainActivity : Activity() {
         return true
     }
 
+    // ---- typing key by key ("type on PC"): the PC presses the keys itself, one at a time and in order, instead of pasting
+    private val typeSpeeds = listOf("Fast" to 4, "Normal" to 15, "Slow" to 50, "Very slow" to 150)
+    private fun typeSpeedIndex() = prefs.getInt("type_speed", 1).coerceIn(0, typeSpeeds.size - 1)
+    private fun typeSpeedName() = typeSpeeds[typeSpeedIndex()].first
+    private fun cycleTypeSpeed() { prefs.edit().putInt("type_speed", (typeSpeedIndex() + 1) % typeSpeeds.size).apply(); toastShort("Typing: ${typeSpeedName()} (${typeSpeeds[typeSpeedIndex()].second} ms per key)") }
+
+    /** Sent as the ordinary message "typeat:<ms>:<text>": the PC types it into whatever window has focus there. Long texts take a while; "Stop typing" ends it. */
+    private fun typeOnPc(text: String): Boolean {
+        if (text.isEmpty()) { toast("There is no text to type. Tap ✎ to type or paste some."); return false }
+        if (text.length > MAX_TYPE) { toast("That text is too long to type (max $MAX_TYPE characters)."); return false }
+        if (room.isEmpty()) { toast("Pair with the PC first."); return false }
+        setClipText(text)
+        val ms = typeSpeeds[typeSpeedIndex()].second
+        send("typeat:$ms:$text", false, label = "type (${text.length} characters, ${typeSpeedName()}): " + previewOf(text, 40)) { toastShort("Typing started on the PC") }
+        return true
+    }
+
     private fun copyToPhone() {
         if (clipText.isEmpty()) { toast("There is no text to copy."); return }
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(BuildConfig.APP_NAME, clipText))
@@ -1543,6 +1580,7 @@ class MainActivity : Activity() {
         const val SHOT_FILE = "last_screenshot.png"
         const val MAX_BODY = 20000                        // longest message; must match supabase/setup.sql
         const val MAX_PASTE = MAX_BODY - 6                // minus the "paste:" prefix
+        const val MAX_TYPE = MAX_BODY - 12                // minus the "typeat:1000:" prefix (the PC accepts 20000 characters)
         const val SHOT_IDLE = 0                           // screenshot status dot states
         const val SHOT_PENDING = 1
         const val SHOT_OK = 2

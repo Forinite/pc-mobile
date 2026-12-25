@@ -24,7 +24,7 @@ sys.modules["tkinter.ttk"].Frame = object
 import pc_app
 missing = [a for a in pc_app.ACTIONS if a not in ai.COMMANDS and a not in ai.NEVER]
 check(not missing, f"commands the AI is not told about: {missing}")
-extra = [a for a in ai.COMMANDS if a not in pc_app.ACTIONS and a != "wait"]
+extra = [a for a in ai.COMMANDS if a not in pc_app.ACTIONS and a not in ai.INTERNAL]
 check(not extra, f"commands described but not in the app: {extra}")
 check("ai" in pc_app.ACTIONS, "the ai command exists")
 
