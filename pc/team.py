@@ -58,6 +58,13 @@ def short(v, n=300):
     return " ".join(str(v or "").split())[:n]
 
 
+def bare(commands):
+    """Commands without separators and numbering, to compare a suggested fix with a proposal."""
+    if isinstance(commands, (list, tuple)):
+        commands = " ".join(str(c) for c in commands)
+    return re.sub(r"[\W_]+", "", re.sub(r"(?m)^\s*\d+[.)]\s+", "", str(commands or "")).lower())
+
+
 class Team:
     """ask(role, system, text, img) -> the model's answer as text; raises an exception if it cannot answer.   say(text): a line in the chat."""
 
@@ -70,6 +77,7 @@ class Team:
         self.log = []                # what really happened, as short lines
         self.img = None              # the newest screenshot (base64)
         self.talk = []               # the discussion about the current step
+        self.fixes = {}              # role -> what it said it would accept for the current step
         self.objections = 0          # objections in a row
         self.ran = 0                 # commands run in this task
         self.trouble = 0             # failures and objections in this task (only then are lessons worth asking for)
@@ -145,6 +153,12 @@ class Team:
         votes, against, lost = 0, [], []
         for role, d in zip(("reviewer", "planner"), self._both([lambda r=r: self._json(r, VOTE_FORM, text, self.img) for r in ("reviewer", "planner")])):
             ok = as_bool(d.get("agree")) if isinstance(d, dict) else None
+            if ok is False:                          # small models object and then "suggest" the very same commands, or reject what they asked for before
+                want = bare(commands)
+                if want and (bare(d.get("fix")) == want or want in self.fixes.get(role, ())):
+                    ok, d = True, {"why": "this is what it suggested itself"}
+                elif bare(d.get("fix")):
+                    self.fixes.setdefault(role, set()).add(bare(d.get("fix")))
             if ok is None:
                 lost.append(role)
                 self.say(f"{ICON[role]} {LABEL[role]} could not answer" + (f" ({short(d, 120)})." if isinstance(d, Exception) else "."))
@@ -170,6 +184,7 @@ class Team:
     def agreed(self):
         self.objections = 0
         self.talk = []
+        self.fixes = {}
 
     # ---- 3. what happened
     def note(self, command, result, img=None):

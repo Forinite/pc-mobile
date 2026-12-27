@@ -103,6 +103,13 @@ op2 = json.dumps([s for s in net.seen if s[0] == "op"][1][3])
 check("NOT RUN" in op2 and "wrong window" in op2 and "window:focus:Notepad" in op2, "the operator gets the objection and the suggested fix")
 check("THE DISCUSSION ABOUT THIS STEP" in json.dumps([s for s in net.seen if s[0] == "rev"][1][3]), "the reviewers remember the discussion")
 
+same = {"agree": False, "why": "type first", "fix": "1. window:focus:Notepad\n2. paste:hello"}
+net = Net([call("window:focus:Notepad", "paste:hello"), text("Done.")], pla=[same]); c, pc = go(net)
+check(pc.ran == ["window:focus:Notepad", "paste:hello"] and net.n("pla") == 1, "an objection that suggests the same commands is an agreement")
+net = Net([call("paste:hello"), call("window:focus:Notepad", "paste:hello"), text("Done.")], rev=[dict(same), {"agree": False, "why": "hm", "fix": "enter"}]); c, pc = go(net)
+check(pc.ran == ["window:focus:Notepad", "paste:hello"] and net.n("rev") == 2, "it cannot reject what it asked for before")
+check(team.bare(["paste:a", "enter"]) != team.bare(["paste:ab", "enter"]), "different text is a different proposal")
+
 for yes in (False, True):
     net = Net([call("click"), call("click"), call("click"), text("I stopped.")], pla=[NO])
     if yes: net.q["op"] = [call("click"), call("click"), text("ok")]

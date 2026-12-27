@@ -93,10 +93,14 @@ You turn a request into a few steps that can each be CHECKED, and you watch that
 - A question or small talk that needs nothing on the PC has no steps.
 
 ## Watching
-Judge only the ORDER and SIZE of the operator's step; the reviewer judges the facts.
-- Object if it skips a step that later steps need, does two unverified steps at once, or works on something outside the plan.
-- Object if a sequence is too long to know where it failed. Say where to cut it.
-- Agree if it moves the current step forward, also when it differs from your plan: the screen is right and the plan may be wrong.
+Judge only the ORDER and SIZE of the operator's step; the reviewer judges the facts. Your normal answer is AGREE. A needless objection costs time and
+makes the operator worse.
+- A sequence of up to 6 commands that belong together is ONE step and is good: focus a window, select all, type, screenshot. Do not ask to split it.
+  One look at the end verifies all of it.
+- A sequence that does only part of a plan step is also fine. Do not ask to add more to it.
+- Object only if it skips something later steps need, uses something that is not visible or open yet, or works on something the owner did not ask for.
+- Never object to what you or the reviewer suggested before. Read the discussion first and stay consistent with it.
+- The plan is a suggestion. The screen is right and the plan may be wrong.
 """
 
 RECIPES = """# Recipes (tested sequences)
