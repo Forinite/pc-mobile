@@ -1,0 +1,16 @@
+# Recipes (tested sequences)
+- Open a website: quick:open:url:<address>, wait:3, window:max:<browser name>, screenshot.
+- Web search: quick:open:url:https://www.google.com/search?q=<words joined with +>
+- Open a folder: quick:open:folder:<full path>
+- Start a program: app:open:<name>, window:wait:<part of its title>, screenshot. If app:open does not know it: keys:win, wait:1, paste:<name>, wait:1, enter.
+- Read or use a window that is small, covered or partly off the screen: window:max:<part of the title>, wait:1, screenshot.
+- Bring a window to the front: window:list, then window:focus:<part of the title>.
+- Go to an address in an open browser: window:focus:<browser>, keys:ctrl+l, paste:<address>, enter, wait:3, screenshot.
+- Type text: click into the field (or focus the window), then paste:<text>. Look afterwards: some programs ignore Ctrl+V, then use type:<text>.
+- Read text EXACTLY (small letters in a picture are easy to misread): focus the window, select:all, copy. The result contains the text.
+- Replace the text in a field: click it, select:all, paste:<new text>.
+- Small target: scope:on, scope:grid:6x4, screenshot, scope:focus:<cell>:4x4, scope:zoom, scope:click.
+- Further down a page: mouse over the page, scroll:down:5, screenshot. keys:end goes to the bottom.
+- Save As dialog: paste the FULL path into the file name field, enter, screenshot (it may ask to replace a file: stop and ask the owner).
+- Something is still loading: wait:3 and look again, up to three times, before you decide that it failed.
+- Volume: volume:30 sets it directly. No screenshot needed.
