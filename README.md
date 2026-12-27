@@ -81,7 +81,7 @@ start of every task. *Get latest* downloads newer texts from `guide/guide.json` 
 move them to `lessons.md`. From the phone: `guide:status`, `guide:show:<name>`, `guide:lesson:<text>`, `guide:update`. What the team did is logged in `ai_logs` (last 50 tasks, on this PC only).
 To change the standard texts in the project: edit `pc/guide.py`, then run `python pc/guide.py`.
 
-**New commands** (phone, AI and MCP): `window:list|active|focus|wait|close`, `app:open|find:<name>`, `scroll:up|down|left|right[:n]`. Mouse and keyboard results now say which window is in front.
+**New commands** (phone, AI and MCP): `window:list|active|focus|max|wait|close`, `app:open|find:<name>`, `scroll:up|down|left|right[:n]`. Mouse and keyboard results now say which window is in front. `copy` returns the exact copied text to the AI and MCP, so small text is not guessed from a picture.
 
 ## v0.23 additions (PC Remote 2 v0.21 / PC Pilot 1.3)
 
