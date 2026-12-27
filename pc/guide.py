@@ -4,6 +4,7 @@ Folder: <settings folder>/ai_guide/
     operator.md    how the model that gives the commands should work
     reviewer.md    how the model that checks its thinking should judge
     planner.md     how the model that breaks tasks into steps should work
+    advocate.md    how the model that speaks for the owner should work
     recipes.md     known-good command sequences for common jobs (all three see it)
     lessons.md     your own additions: one "- " line per lesson (all three see it; never replaced by an update)
     suggested.md   lessons the AI team proposes after a task. NOT used until somebody moves them to lessons.md
@@ -34,8 +35,8 @@ One line per lesson, starting with "- ". This file is yours: updates never repla
 """
 
 DEFAULTS = {**TEXTS, "lessons": LESSONS}
-UPDATABLE = ("operator", "reviewer", "planner", "recipes")
-ROLES = ("operator", "reviewer", "planner")
+UPDATABLE = ("operator", "reviewer", "planner", "advocate", "recipes")
+ROLES = ("operator", "reviewer", "planner", "advocate")
 
 
 def _digest(text):
@@ -121,7 +122,7 @@ class Guide:
 
     def prompt(self, role):
         """The instruction block for one role, read fresh."""
-        parts = [self.text(role), self.text("recipes")]
+        parts = [self.text(role)] + ([] if role == "advocate" else [self.text("recipes")])      # (the advocate never says how)
         lessons = self.text("lessons")
         if re.search(r"^\s*[-*] \S", lessons, re.M):
             parts.append(lessons)

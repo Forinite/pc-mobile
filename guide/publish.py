@@ -1,6 +1,6 @@
 """Publish new AI instructions WITHOUT building the app.
 
-1. Edit guide/operator.md, reviewer.md, planner.md or recipes.md.
+1. Edit guide/operator.md, reviewer.md, planner.md, advocate.md or recipes.md.
 2. Run:  python guide/publish.py "what changed"
 3. In the app: AI tab > Team, keys & instructions > Get latest  (from the phone: guide:update).
 
@@ -14,7 +14,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-NAMES = ("operator", "reviewer", "planner", "recipes")
+NAMES = ("operator", "reviewer", "planner", "advocate", "recipes")
 FILES = [f"guide/{n}.md" for n in NAMES] + ["guide/guide.json", "pc/guide_texts.py"]
 
 

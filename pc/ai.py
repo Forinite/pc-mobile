@@ -155,8 +155,9 @@ def catalog_text():
 
 TEAM_TEXT = (
     "YOUR TEAM\n"
-    "Two other models check you: the REVIEWER compares your reasoning with the instructions and the screen, the PLANNER watches the order and size of your steps. "
-    "Your commands run only when both agree. So with every call say what you see and why you do this (`reason`), and put a short sequence that belongs together into `commands`. "
+    "Three other models check you: the REVIEWER compares your reasoning with the instructions and the screen, the PLANNER watches the order and size of your steps, and the ADVOCATE "
+    "speaks for the owner: it says what they want, objects when you drift away from it, and decides whether the task is complete. "
+    "Your commands run only when they agree. So with every call say what you see and why you do this (`reason`), and put a short sequence that belongs together into `commands`. "
     "If a result says NOT RUN, nothing happened on the PC: read the objection, then propose something better, or explain what you see that proves it wrong.\n\n")
 
 
@@ -195,7 +196,7 @@ def system_prompt(context, vision, notes="", guide="", in_team=False):
 
 TOOL_DESC = "Run ONE command on the owner's PC (exactly one of the listed commands) and get its result back."
 TOOL_PARAM = "The command text, exactly as in the list, e.g. screenshot or volume:30 or mouse:50%,40%"
-SEQ_DESC = "Propose one command or a short sequence for the owner's PC. It runs after the reviewer and the planner agree; you get every result back."
+SEQ_DESC = "Propose one command or a short sequence for the owner's PC. It runs after your team agrees; you get every result back."
 
 
 def tool_schema(sequence=False):
@@ -340,7 +341,7 @@ class Gemini:
         return {"text": text, "calls": calls, "raw": parts if calls else None}
 
     def judge(self, system, text, img=None):
-        """One question without tools, answered as JSON text (the reviewer and the planner)."""
+        """One question without tools, answered as JSON text (the reviewer, the planner and the advocate)."""
         parts = [{"text": text}] + ([{"inlineData": {"mimeType": "image/png", "data": img}}] if img else [])
         r = self.post(f"{self.base}/models/{self.model}:generateContent",
                       {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}],
@@ -888,12 +889,13 @@ class Controller:
         self.pool = pool                 # a KeyPool: several keys, switched by themselves (None = just get_key())
         self.memory = memory if memory is not None else Memory()     # what the AI keeps in mind (a Memory; None = a private one that is not saved)
         self.guide = guide               # a guide.Guide: the instruction files (None = no extra instructions, as before)
-        self.pools = pools or {}         # {"reviewer": KeyPool, "planner": KeyPool}: their own keys
+        self.pools = pools or {}         # {"reviewer": KeyPool, "planner": ..., "advocate": ...}: their own keys
         self.on_log = on_log or (lambda line: None)      # every finished step, for the training log on this PC
         self.team = None                 # the team.Team of the task that is running
         self.tr = Transcript()
         self.on_shot = on_shot or (lambda png: None)
         self.history = []
+        self.chat = []                   # the whole conversation in words, for the advocate (history is shortened, this is not)
         self.thread = None
         self._stop = threading.Event()
         self._decision = None
@@ -935,7 +937,7 @@ class Controller:
     def new_chat(self):
         if self.busy():
             return False, "Stop the AI first"
-        self.history = []
+        self.history, self.chat = [], []
         self.tr.clear()
         self.memory.clear("task")            # scratch notes belong to the task at hand
         return True, "New chat"
@@ -997,7 +999,7 @@ class Controller:
                 self._wait(min(70.0, max(2.0, e.retry_after) + 1), f"{who}The model asked to slow down (free limit). Waiting {int(min(70.0, max(2.0, e.retry_after) + 1))} s...")
 
     def _judge(self, cfg, role, system, text, img):
-        """Ask the reviewer or the planner, with their own model and keys (the operator's when they have none)."""
+        """Ask the reviewer, the planner or the advocate, with their own model and keys (the operator's when they have none)."""
         pool = self.pools.get(role)
         if pool is None or not pool.has_keys():
             pool = self.pool
@@ -1150,16 +1152,20 @@ class Controller:
             prov.sequence = use_team
             self.team = None
             self.on_log({"task": task, "model": cfg.get("model"), "team": use_team})
-            plan = ""
+            plan = wish = ""
+            self.chat.append(("Owner", task))
             if use_team:
                 self.team = team_mod.Team(lambda role, sy, text, img: self._judge(cfg, role, sy, text, img), self.guide or guide_mod.Guide(), lambda t: tr.add("t", t),
                                           facts=self.context(), commands=usage_text(), rounds=cfg.get("team_rounds") or team_mod.DEFAULT_ROUNDS, every_step=cfg.get("team_every"))
                 recent = "\n".join(("Owner: " if t["k"] == "user" else "Operator: ") + team_mod.short(t["text"]) for t in self.history if t["k"] in ("user", "model") and t.get("text"))[-1200:]
-                plan = self.team.plan(task, recent)
+                self.team.task = task
+                wish = self.team.understand(self.chat)
+                self.on_log({"wants": wish})
+                plan = self.team.plan(task, recent) if not self._stop.is_set() else ""
                 if self._stop.is_set():
                     tr.add("s", "Stopped.")
                     return
-            self.history.append({"k": "user", "text": task + (f"\n\n(The planner's suggestion, checkable steps. The screen is right if they differ.)\n{plan}" if plan else "")})
+            self.history.append({"k": "user", "text": task + (f"\n\n(The advocate, from the whole chat, about what the owner wants)\n{wish}" if wish and self.team.action is not False else "") + (f"\n\n(The planner's suggestion, checkable steps. The screen is right if they differ.)\n{plan}" if plan else "")})
             sent_back = 0
             max_steps = int(cfg.get("max_steps", 12))
             free_turns = 0                              # turns that only wrote notes cost no step, but not forever
@@ -1182,11 +1188,17 @@ class Controller:
                     if not reply["text"]:
                         tr.add("s", "The model gave no answer.")
                     self.on_log({"answer": reply["text"]})
-                    if self.team is not None and reply["text"] and sent_back < 2:
+                    self.chat.append(("AI", reply["text"]))
+                    if self.team is not None and reply["text"]:
                         done, missing = self.team.finished(reply["text"])
+                        self.on_log({"final_check": self.team.verdict, "missing": missing})
                         if not done and not self._stop.is_set():
+                            if sent_back >= team_mod.MAX_SENT_BACK:
+                                tr.add("s", "NOT CONFIRMED AS COMPLETE. " + missing[:500])
+                                return
                             sent_back += 1
-                            self.history.append({"k": "user", "text": f"(From the reviewer, not the owner) Not finished yet: {missing}\nCheck it and finish the task, or tell the owner honestly what does not work."})
+                            self.history.append({"k": "user", "text": f"(From your team, not a new message of the owner) Not accepted as complete. {missing}\n"
+                                                                      "Find your own way to get there and check it, or tell the owner honestly what does not work."})
                             continue
                     return
                 items = [self._team_step(c, reply["text"], cfg, vision) if self.team is not None else self._one(c, cfg, vision) for c in reply["calls"]]

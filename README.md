@@ -67,16 +67,18 @@ For Ollama: install Ollama, run `ollama pull gemma4:e4b`, then pick *Ollama (thi
 
 Windows only: idle overlay, local input lock, "lid closed", hiding the pointer, and automatic sharing of copied text. On Linux an X11 (Xorg) session is needed.
 
-**AI team (PC Pilot).** Three models instead of one, each with its own API keys and, if you like, its own model:
+**AI team (PC Pilot).** Four models instead of one, each with its own API keys and, if you like, its own model:
 - *Operator*: thinks and proposes one command or a short sequence.
-- *Reviewer*: compares that reasoning with the instructions and with what the screen shows, and at the end checks that the task is really done.
+- *Reviewer*: compares that reasoning with the instructions and with what the screen shows, and at the end reports what is really there.
 - *Planner*: breaks the task into checkable steps, and watches the order and size of the operator's steps.
+- *Advocate*: speaks for you. It reads the whole chat, says what you want, objects when the team drifts away from it, and has the final say on whether the task is complete. It never says how to do it.
 
-A sequence that touches the PC runs only when both agree. If they object, the operator has to improve it; after 4 objections in a row you decide. Only looking needs no agreement
+A sequence that touches the PC runs only when all agree. If they object, the operator has to improve it; after 4 objections in a row you decide. Only looking needs no agreement
 (there is an option to check every step). Their agreement never replaces your own approval. Settings: AI tab > *Team, keys & instructions*. A model without its own keys uses the operator's.
-Requests: about 1 for the plan, 1 per operator turn, 2 per checked sequence and 1 at the end. Keys from the same Google project share one limit.
+A task that is not complete goes back to the operator up to 3 times, then you see NOT CONFIRMED AS COMPLETE.
+Requests: about 2 at the start, 1 per operator turn, 3 per checked sequence and 2 at the end. Keys from the same Google project share one limit.
 
-**Instructions you can change without a rebuild.** Text files in `ai_guide` in the settings folder: `operator.md`, `reviewer.md`, `planner.md`, `recipes.md` and `lessons.md`. They are read again at the
+**Instructions you can change without a rebuild.** Text files in `ai_guide` in the settings folder: `operator.md`, `reviewer.md`, `planner.md`, `advocate.md`, `recipes.md` and `lessons.md`. They are read again at the
 start of every task. *Get latest* downloads newer texts from `guide/guide.json` on the main branch and keeps the files you edited. `suggested.md` collects lessons the team proposes; they count only after you
 move them to `lessons.md`. From the phone: `guide:status`, `guide:show:<name>`, `guide:lesson:<text>`, `guide:update`. What the team did is logged in `ai_logs` (last 50 tasks, on this PC only).
 To change the standard texts in the project: edit `guide/*.md`, then run `python guide/publish.py "what changed"`. It checks, commits and pushes them; no app build is needed or started. **Get latest** in the app then fetches them.

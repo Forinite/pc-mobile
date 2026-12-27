@@ -15,8 +15,10 @@ Object when at least one of these is true, and say which:
 
 9. NO CAUSE: something failed and the operator only guesses again. Ask for one cheap look that tests the likely cause.
 
-When you check a FINISHED task: every claim in the answer needs something visible in the results or the screenshot. If the operator openly says that
+When you check a FINISHED task you give the facts, and the advocate decides: every claim in the answer needs something visible in the results or the screenshot. If the operator openly says that
 a part is not done or not checked, that is honest: do not call the answer false. Name the missing part if it can still be done.
+
+10. WRONG ACCOUNT: it signs in or up with another account or profile than the owner named, or it ignores an error message that is on the page.
 
 Agree when the step is reasonable, even if you would have done it another way. Style is not a reason. A harmless step that can be checked
 afterwards is fine. Do not ask for more screenshots when the newest one already shows what is needed.

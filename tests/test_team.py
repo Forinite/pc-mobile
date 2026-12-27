@@ -51,14 +51,15 @@ def call(*cmds, reason="because"):
 def text(t): return {"candidates": [{"content": {"parts": [{"text": t if isinstance(t, str) else json.dumps(t)}]}}]}
 YES, NO = {"agree": True, "why": "fine"}, {"agree": False, "why": "wrong window", "fix": "window:focus:Notepad"}
 PLAN, DONE = {"steps": [{"do": "Notepad is in front", "how": "window:focus", "check": "title"}]}, {"done": True, "why": "seen"}
+WISH, FINAL = {"wants": "hello in Notepad", "complete_when": ["hello is visible"], "not_wanted": [], "needs_action": True}, {"status": "complete", "wants": "hello", "why": "seen by the advocate"}
 
 class Net:
     """The model server: answers by role. Every role has its own list of answers; the last one repeats."""
-    def __init__(self, op, rev=(YES,), pla=(YES,), done=(DONE,), plan=(PLAN,)):
-        self.q = {"op": list(op), "rev": list(rev), "pla": list(pla), "done": list(done), "plan": list(plan)}; self.seen = []; self.lock = threading.Lock()
+    def __init__(self, op, rev=(YES,), pla=(YES,), done=(DONE,), plan=(PLAN,), wish=(WISH,), adv=(YES,), final=(FINAL,)):
+        self.q = {"op": list(op), "rev": list(rev), "pla": list(pla), "done": list(done), "plan": list(plan), "wish": list(wish), "adv": list(adv), "final": list(final)}; self.seen = []; self.lock = threading.Lock()
     def __call__(self, url, body, headers=None, timeout=90, method="POST"):
         sysm = body["systemInstruction"]["parts"][0]["text"]
-        who = "op" if "tools" in body else ("plan" if "Break it into steps" in json.dumps(body) else "done" if '"done"' in sysm else "rev" if "You are the REVIEWER" in sysm else "pla")
+        who = "op" if "tools" in body else ("wish" if '"needs_action"' in sysm else "final" if '"needs_owner"' in sysm else "adv" if "You are the ADVOCATE" in sysm else "plan" if "Break it into steps" in json.dumps(body) else "done" if '"done"' in sysm else "rev" if "You are the REVIEWER" in sysm else "pla")
         with self.lock:
             self.seen.append((who, headers["x-goog-api-key"], url, body))
             r = self.q[who].pop(0) if len(self.q[who]) > 1 else self.q[who][0]
@@ -77,7 +78,7 @@ class PC:
 def go(net, pc=None, ask="write hello", answer=None, pools=None, **cfg):
     pc = pc or PC(); logs = []
     c = ai.Controller(lambda: {"provider": "gemini", "model": "m", "mode": "free", "max_steps": 12, "vision": True, "team": True, **cfg}, lambda: "", pc, post=net, sleep=lambda s: time.sleep(0.001),
-                      pool=pool("o", "p"), guide=g, pools=pools if pools is not None else {"reviewer": pool("r", "s"), "planner": pool("t", "u")}, on_log=logs.append)
+                      pool=pool("o", "p"), guide=g, pools=pools if pools is not None else {"reviewer": pool("r", "s"), "planner": pool("t", "u"), "advocate": pool("v", "w")}, on_log=logs.append)
     c.ask(ask); end = time.time() + 15
     while c.busy() and time.time() < end:
         if c.tr.pend and answer is not None: c.answer(answer)
@@ -90,10 +91,10 @@ chat = lambda c: "\n".join(m["t"] for m in c.tr.msgs)
 net = Net([call("window:focus:Notepad", "paste:hello", "screenshot"), text("Done, I see hello.")])
 c, pc = go(net)
 check(pc.ran == ["window:focus:Notepad", "paste:hello", "screenshot"], pc.ran)
-check((net.n("plan"), net.n("rev"), net.n("pla"), net.n("done")) == (1, 1, 1, 1), "one agreement covers the whole sequence")
-keys = {w: {s[1][0] for s in net.seen if s[0] == w} for w in ("op", "rev", "pla", "done")}
+check((net.n("wish"), net.n("plan"), net.n("rev"), net.n("pla"), net.n("adv"), net.n("done"), net.n("final")) == (1,) * 7, "one agreement covers the whole sequence")
+keys = {w: {s[1][0] for s in net.seen if s[0] == w} for w in ("op", "rev", "pla", "done", "wish", "adv", "final")}
 check("select:all" in [s for s in net.seen if s[0] == "rev"][0][3]["systemInstruction"]["parts"][0]["text"], "the reviewer knows the commands")
-check(keys == {"op": {"o"}, "rev": {"r"}, "pla": {"t"}, "done": {"r"}}, f"every role uses its own keys: {keys}")
+check(keys == {"op": {"o"}, "rev": {"r"}, "pla": {"t"}, "done": {"r"}, "wish": {"v"}, "adv": {"v"}, "final": {"v"}}, f"every role uses its own keys: {keys}")
 done_body = [s for s in net.seen if s[0] == "done"][0][3]
 check(any("inlineData" in p for p in done_body["contents"][0]["parts"]), "the reviewer sees the newest screenshot")
 check("Plan: 1. Notepad is in front" in chat(c) and "Reviewer agrees" in chat(c) and "Reviewer confirms" in chat(c), chat(c))
@@ -126,22 +127,53 @@ net = Net([call("screenshot"), text("ok")]); go(net, team_every=True); check(net
 
 net = Net([call("click", "paste:x", "enter"), text("sorry")]); c, pc = go(net, PC(fail=("paste:x",)))
 check(pc.ran == ["click", "paste:x"], "a sequence stops at the first failure")
-check("rest of the sequence was NOT run: enter" in json.dumps(net.seen[-2][3]) + json.dumps(net.seen[-1][3]), "and the operator is told")
+check("rest of the sequence was NOT run: enter" in json.dumps([x for x in net.seen if x[0] == "op"][-1][3]), "and the operator is told")
 
 boom = ai.ProviderError("down", fatal=True)
-net = Net([call("click"), text("ok")], rev=[boom], pla=[boom], done=[boom], plan=[boom]); c, pc = go(net, answer=False)
+net = Net([call("click"), text("ok")], rev=[boom], pla=[boom], done=[boom], plan=[boom], wish=[boom], adv=[boom], final=[boom]); c, pc = go(net, answer=False)
 check(pc.ran == [] and "Nobody could check" in chat(c), "nobody can check: ask the owner")
 net = Net([call("click"), text("ok")], rev=[boom], done=[boom]); c, pc = go(net); check(pc.ran == ["click"], "one of them is enough when the other is unreachable")
 net = Net([call("click"), text("ok")], rev=[text("hmm"), YES]); c, pc = go(net); check(pc.ran == ["click"] and net.n("rev") == 2, "an unreadable answer is asked for again")
 
-net = Net([call("click"), text("done"), call("enter"), text("really done")], done=[{"done": False, "missing": "press enter", "lessons": ["Press enter after pasting an address"]}, DONE])
-c, pc = go(net); check(pc.ran == ["click", "enter"] and c.tr.msgs[-1]["t"].endswith("seen"), "an unfinished task goes back to the operator")
-net = Net([text("Hello!")], plan=[{"steps": []}]); c, pc = go(net, ask="hi"); check(net.n("done") == 0 and "Hello!" in chat(c), "small talk is not reviewed")
+net = Net([call("click"), text("done"), call("enter"), text("really done")], done=[{"done": False, "missing": "press enter", "lessons": ["Press enter after pasting an address"]}, DONE], final=[{"status": "not_complete", "wants": "the page open", "why": "only the address is typed"}, FINAL])
+c, pc = go(net); check(pc.ran == ["click", "enter"] and c.tr.msgs[-1]["t"].endswith("seen by the advocate"), "an unfinished task goes back to the operator")
+TALK = dict(WISH, needs_action=False)
+net = Net([text("Hello!")], plan=[{"steps": []}], wish=[TALK]); c, pc = go(net, ask="hi"); check(net.n("done") == 0 and net.n("final") == 0 and "Hello!" in chat(c), "small talk is not reviewed")
 
 net = Net([call("click"), text("ok")]); c, pc = go(net, mode="normal", pools={}); check(pc.ran == ["click"] and {s[1][0] for s in net.seen} == {"o"}, "roles without keys borrow the operator's")
 net = Net([call("app:open:x"), text("ok")]); c, pc = go(net, mode="normal", answer=False); check(pc.ran == [], "agreement of the team does not replace the owner's approval")
 net = Net([call("powershell:x"), text("ok")]); c, pc = go(net); check(pc.ran == [] and net.n("rev") == 0, "unknown commands never reach the PC")
 net = Net([call(*["click"] * 7), text("ok")]); c, pc = go(net); check(pc.ran == [], "too long a sequence")
+
+# ---------- the advocate
+body = lambda net, who, i=0: json.dumps([s for s in net.seen if s[0] == who][i][3])
+NOTYET = {"status": "not_complete", "wants": "the start of the download confirmed", "why": "'Downloading webpage' is not the download"}
+net = Net([call("enter"), text("It started."), call("wait:1", "screenshot"), text("Now at 3%.")], final=[NOTYET, FINAL]); c, pc = go(net)
+check(net.n("done") == 2 and "screenshot" in pc.ran, "the advocate overrules a reviewer who says done")
+back = body(net, "op", 2); check("the start of the download confirmed" in back and "is not the download" in back, "the operator hears the wish and why it is not complete")
+check([r["final_check"] for r in c.logs if "final_check" in r] == ["not_complete", "complete"], "the final decisions are in the log")
+net = Net([call("click"), text("ok")], done=[{"done": False, "missing": "x"}]); c, pc = go(net); check(net.n("op") == 2 and "Advocate: complete" in chat(c), "it also has the final say the other way round")
+net = Net([text("All done!"), call("click"), text("Now really.")], final=[NOTYET, FINAL]); c, pc = go(net); check(pc.ran == ["click"], "a claim without any command is checked too")
+net = Net([call("click"), text("done")], final=[NOTYET]); c, pc = go(net); check("NOT CONFIRMED AS COMPLETE" in c.tr.msgs[-1]["t"] and net.n("final") == team.MAX_SENT_BACK + 1, "it ends with a clear warning")
+net = Net([call("click"), text("Please enter the code.")], final=[{"status": "needs_owner", "why": "a code", "owner_step": "enter the code"}]); c, pc = go(net); check(net.n("op") == 2 and "NOT complete yet, this needs you" in chat(c), "only the owner can go on")
+net = Net([call("click"), text("ok")], final=[boom], done=[{"done": False, "missing": "y"}, DONE]); c, pc = go(net); check(net.n("done") == 2, "without the advocate the reviewer decides")
+net = Net([call("click"), text("ok"), text("ok")], final=[dict(FINAL, parts=[{"part": "download started", "means": "page is read", "proof": "only_begun"}]), FINAL]); c, pc = go(net)
+check(net.n("final") == 2 and "download started: page is read" in body(net, "op", 2), "its own list of proofs counts more than its verdict")
+net = Net([call("click"), text("ok"), text("ok")], final=[dict(FINAL, errors="Account does not exist"), FINAL]); c, pc = go(net); check(net.n("final") == 2, "an open error is not complete")
+net = Net([call("click"), text("ok"), text("ok")], final=[{"status": "needs_owner", "why": "hard"}, FINAL]); c, pc = go(net); check(net.n("final") == 2, "needs_owner without a reason does not count")
+OFF = {"agree": False, "why": "The owner wants the profile Chance, this is Fortune"}
+net = Net([call("click"), call("enter"), text("ok")], adv=[OFF, YES]); c, pc = go(net); check(pc.ran == ["enter"] and "the profile Chance" in body(net, "op", 1), "drifting away is stopped, with the wish")
+net = Net([call("click"), text("ok")], adv=[boom]); c, pc = go(net); check(pc.ran == ["click"], "an unreachable advocate does not block the work")
+net = Net([call("click"), text("ok")], rev=[boom], pla=[boom]); c, pc = go(net, answer=False); check(pc.ran == [], "its yes alone is not a check")
+net = Net([text("Which profile?")], wish=[TALK]); c, pc = go(net, ask="Make a Render account on my Chance profile")
+c.ask("You are free to proceed"); end = time.time() + 15
+while c.busy() and time.time() < end: time.sleep(0.005)
+w = body(net, "wish", 1); check("Chance profile" in w and "Which profile?" in w and "free to proceed" in w, "it reads the whole chat, not only the last message")
+check("ALL COMMANDS" not in w and "# Recipes" not in w, "it is not told how things are done")
+c.new_chat(); check(c.chat == [], "a new chat starts clean")
+long = [("Owner", "FIRST " + "a" * 1400)] + [("AI", "b" * 900)] * 60 + [("Owner", "LAST")]
+t = team.chat_text(long); check(len(t) < team.CHAT_CHARS + 200 and "FIRST" in t and t.endswith("LAST") and "left out" in t, "a long chat keeps its beginning and end")
+
 lim = ai.ProviderError("limit", retry_after=30, kind="limit")
 net = Net([call("click"), text("ok")], rev=[lim, YES]); c, pc = go(net); check([s[1][0] for s in net.seen if s[0] == "rev"] == ["r", "s"], "the reviewer switches to its second key")
 drop = ai.ProviderError("no internet", retry_after=0.01, kind="net")

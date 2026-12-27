@@ -2446,7 +2446,7 @@ class AiState:
     enabled = True          # PC setting: may the phone talk to the AI
     master = False          # PC setting: is the AI assistant switched on at all (Settings > AI assistant). Off = no tab, no icon, nothing runs
     memory = None           # the ai.Memory (the AI's notes), set by the app
-    pools = {}              # {"reviewer": KeyPool, "planner": KeyPool}: the other two models' own keys
+    pools = {}              # {"reviewer": KeyPool, ...}: the other three models' own keys
     guide = None            # the guide.Guide: the instruction files
 
 
@@ -2478,7 +2478,7 @@ def act_aikey(arg):
     return Result(False, "usage: aikey:status, aikey:next, aikey:use:<name>, aikey:on:<name>, aikey:off:<name> or aikey:reset (keys are added on the PC only)")
 
 
-GUIDE_USAGE = "usage: guide:status | guide:show:<operator|reviewer|planner|recipes|lessons|suggested> | guide:lesson:<text> | guide:update"
+GUIDE_USAGE = "usage: guide:status | guide:show:<operator|reviewer|planner|advocate|recipes|lessons|suggested> | guide:lesson:<text> | guide:update"
 
 
 def act_guide(arg):
@@ -3094,7 +3094,7 @@ class App(tk.Tk):
         if ED["ai"]:
             AiState.pool = self.key_pool
         self.guide = guide.Guide(os.path.join(CFG_DIR, "ai_guide"))
-        self.role_pools = {r: ai.KeyPool(os.path.join(CFG_DIR, f"ai_keys_{r}.json"), rpm=int(self.cfg.get("ai_rpm", 8) or 0)) for r in ("reviewer", "planner")}
+        self.role_pools = {r: ai.KeyPool(os.path.join(CFG_DIR, f"ai_keys_{r}.json"), rpm=int(self.cfg.get("ai_rpm", 8) or 0)) for r in team.HELPERS}
         if ED["ai"]:
             self.guide.install(APP_VERSION)
             AiState.guide, AiState.pools = self.guide, self.role_pools
@@ -6184,7 +6184,7 @@ class App(tk.Tk):
         row4 = ttk.Frame(tab, style="Card.TFrame")
         row4.pack(fill="x", padx=10, pady=2)
         self.ai_team_var = tk.BooleanVar(value=self.ai_cfg()["team"])
-        ttk.Checkbutton(row4, text="AI team: a reviewer and a planner must agree before anything is changed", variable=self.ai_team_var, style="Card.TCheckbutton",
+        ttk.Checkbutton(row4, text="AI team: three more models check the work and must agree before anything is changed", variable=self.ai_team_var, style="Card.TCheckbutton",
                         command=self.ai_team_toggle).pack(side="left")
         ttk.Button(row4, text="Team, keys & instructions...", command=self.ai_team_dialog).pack(side="right")
         self.ai_note = self.note(tab, "", pad=(2, 2), indent=10)
@@ -6222,7 +6222,7 @@ class App(tk.Tk):
         self.save_cfg_now()
 
     def ai_team_dialog(self):
-        """The reviewer and the planner: their model and their own keys, how strict they are, and the instruction files."""
+        """The reviewer, the planner and the advocate: their model and their own keys, how strict they are, and the instruction files."""
         old = getattr(self, "team_win", None)
         if old is not None and old.winfo_exists():
             old.lift()
@@ -6236,7 +6236,8 @@ class App(tk.Tk):
         body.pack(fill="both", expand=True, padx=10, pady=10)
         ttk.Label(body, style="CardMuted.TLabel", justify="left", wraplength=760, text=(
             "The operator (the model on the AI tab) proposes a step or a short sequence. The reviewer compares its reasoning with the instructions and the screen, the planner "
-            "watches how the task is broken into steps. It runs when both agree; if they cannot, you decide. Each has its own keys and switches between them by itself. "
+            "watches how the task is broken into steps, and the advocate works out from the whole chat what you want, keeps the team on it and decides whether the task is complete. "
+            "A step runs when they agree; if they cannot, you decide. Each has its own keys and switches between them by itself. "
             "Without keys of its own a model uses the operator's.")).pack(fill="x", padx=10, pady=(8, 4))
         model_vars, trees = {}, {}
 
@@ -6254,17 +6255,21 @@ class App(tk.Tk):
                 draw()
                 win.after(2000, again)
 
-        for role, what in (("reviewer", "checks the thinking"), ("planner", "breaks tasks into steps")):
+        tabs = ttk.Notebook(body)                    # one tab per role: three lists below each other do not fit a small screen
+        tabs.pack(fill="x", padx=10, pady=(6, 0))
+        for role, what in (("reviewer", "checks the thinking"), ("planner", "breaks tasks into steps"), ("advocate", "speaks for you, decides what is complete")):
             pool = self.role_pools[role]
-            head = ttk.Frame(body, style="Card.TFrame")
+            page = ttk.Frame(tabs, style="Card.TFrame")
+            tabs.add(page, text=team.LABEL[role])
+            head = ttk.Frame(page, style="Card.TFrame")
             head.pack(fill="x", padx=10, pady=(8, 2))
             ttk.Label(head, text=f"{team.LABEL[role]} ({what})", style="Card.TLabel", font=(UI_FONT, 10, "bold")).pack(side="left")
             mv = model_vars[role] = tk.StringVar(value=(cfg["team_models"].get(role) or ""))
             ttk.Combobox(head, textvariable=mv, values=("",) + tuple(self.AI_MODELS["ollama" if cfg["provider"] == "ollama" else "gemini"]), width=24).pack(side="right")
             ttk.Label(head, text="Model (empty = the operator's)", style="CardMuted.TLabel").pack(side="right", padx=6)
-            mid = ttk.Frame(body, style="Card.TFrame")
+            mid = ttk.Frame(page, style="Card.TFrame")
             mid.pack(fill="x", padx=10)
-            tree = trees[role] = ttk.Treeview(mid, columns=("key", "state", "used"), height=2, selectmode="browse")
+            tree = trees[role] = ttk.Treeview(mid, columns=("key", "state", "used"), height=4, selectmode="browse")
             for col, title, width in (("#0", "Key", 150), ("key", "Ends with", 70), ("state", "Now", 210), ("used", "Today", 50)):
                 tree.heading(col, text=title)
                 tree.column(col, width=width, stretch=col == "state")
@@ -6290,8 +6295,8 @@ class App(tk.Tk):
                 draw()
             for i, (text, op) in enumerate((("Use now", "use"), ("On / off", "toggle"), ("Remove", "remove"), ("Reset limits", "reset"))):
                 ttk.Button(kb, text=text, width=11, command=lambda o=op, a=act: a(o)).grid(row=i // 2, column=i % 2, padx=1, pady=1)
-            add = ttk.Frame(body, style="Card.TFrame")
-            add.pack(fill="x", padx=10, pady=(2, 0))
+            add = ttk.Frame(page, style="Card.TFrame")
+            add.pack(fill="x", padx=10, pady=(2, 8))
             kv, nv = tk.StringVar(), tk.StringVar()
             ttk.Label(add, text="New key", style="CardMuted.TLabel").pack(side="left")
             ttk.Entry(add, textvariable=kv, show="\u2022", width=34).pack(side="left", padx=4)

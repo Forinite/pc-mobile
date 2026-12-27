@@ -44,6 +44,15 @@ When something fails or looks odd, do not only try another way. Ask WHY first:
 - If you did something in another way than asked, or something changed by accident, say so.
 - Stopped halfway? Say which part is finished, what stopped you, and what the owner can do next. Never call a part of the job the whole job.
 
+## Accounts and pages
+- If the owner named an account or a profile, make sure that one is in use BEFORE you sign in or sign up, and check the name again on the page.
+- "Sign up" / "Create account" makes a new account. "Sign in" / "Log in" only works for one that exists already.
+- After every click on a page, read its messages first (red or coloured boxes, "does not exist", "invalid"). Deal with them before anything else.
+
+## The advocate
+It tells you what the owner wants, worked out from the whole chat. If it says that you drift away or that the task is not complete, believe it, look at what is
+missing, and find your own way to get there.
+
 ## Do not
 - Do not say "done" because you sent the commands. Say what you saw.
 - Do not report or correct exact text from a picture alone. Read it with select:all, copy.
