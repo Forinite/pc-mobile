@@ -50,6 +50,8 @@ jobs:
         run: |
           EXTRA=""
           if [ "$RUNNER_OS" != Windows ]; then EXTRA="--hidden-import unixdesk --collect-submodules pynput --collect-submodules mss --collect-data certifi"; fi
+          # (without a display at build time PyInstaller cannot find these by itself)
+          if [ "$RUNNER_OS" = Linux ]; then EXTRA="$EXTRA --hidden-import pynput.keyboard._xorg --hidden-import pynput.mouse._xorg --hidden-import pynput._util.xorg --collect-submodules Xlib"; fi
           if [ "$RUNNER_OS" = macOS ]; then EXTRA="$EXTRA --osx-bundle-identifier com.forinite.$(echo $EXE | tr '[:upper:]' '[:lower:]')"; fi
           ICON=icon.ico; if [ "$RUNNER_OS" != Windows ]; then ICON=../assets/icon-512.png; fi
           pyinstaller --noconfirm --onedir --windowed --name "$EXE" --icon "$ICON" $EXTRA ${{ matrix.src }}

@@ -998,7 +998,9 @@ def _vk_scan(ch):
     """The key (and whether Shift is needed) that types this character on THIS PC's current keyboard layout, or None."""
     if not IS_WIN:
         return None
-    r = _user32.VkKeyScanW(ord(ch)) & 0xFFFF
+    if ord(ch) > 0xFFFF:                                   # emoji and the like need two units: never a single key
+        return None
+    r = _user32.VkKeyScanW(ch) & 0xFFFF                    # (declared as WCHAR: it wants the character itself, a number raises an error)
     vk, state = r & 0xFF, (r >> 8) & 0xFF
     if vk == 0xFF or state & ~1:                           # not on this layout, or needs Ctrl / Alt / AltGr: send the character itself
         return None
@@ -5951,6 +5953,15 @@ class App(tk.Tk):
             return True, res.fs[1], None
         text_ = res.text
         head = ai.parse(text)[0]
+        if res.ok and head in ("type", "typeat"):                              # typing runs in the background: a model must hear the real outcome
+            TYPER.wait(60)
+            if TYPER.error:
+                return False, f"The typing stopped after {TYPER.typed} of {TYPER.total} characters: {TYPER.error}", None
+            text_ = f"Typed {TYPER.typed} of {TYPER.total} characters" + (" (still typing: typing:status)" if TYPER.busy() else "")
+        if res.ok and head == "copy":                                          # the exact text, so nobody has to read small letters off a picture
+            clip = clipboard_get_text()
+            if clip:
+                text_ += "\nThe copied text, exactly: " + clip[:2000] + (" ...(cut)" if len(clip) > 2000 else "")
         if head in CONTROL_COMMANDS or head in ("type", "typeat"):             # say where the keys and clicks went: the most common mistake is the wrong window
             try:
                 text_ += f" [front window: {desk.active_title()[:100] or 'none'}]"

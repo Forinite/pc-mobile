@@ -43,6 +43,7 @@ class Typer:
         self.typed = 0                    # characters typed in the current run
         self.total = 0                    # characters queued in the current run
         self.queued_chars = 0
+        self.error = ""                   # why the last run broke off ("" = it did not)
 
     def submit(self, text, delay_ms=None):
         """-> (ok, message). Returns at once; the typing happens on the background thread."""
@@ -64,7 +65,7 @@ class Typer:
             waiting = len(self._jobs) > 1 or (self._thread is not None and self._thread.is_alive())
             if not (self._thread and self._thread.is_alive()):
                 self._stop.clear()
-                self.typed, self.total = 0, len(text)
+                self.typed, self.total, self.error = 0, len(text), ""
                 self._thread = threading.Thread(target=self._run, daemon=True)
                 self._thread.start()
         secs = len(text) * delay / 1000.0
@@ -79,7 +80,13 @@ class Typer:
                     self.queued_chars = 0
                     return
                 text, delay = self._jobs.pop(0)
-            for op in plan(text, self.scan):
+            try:
+                ops = plan(text, self.scan)
+            except Exception as e:                         # a layout lookup that fails must not end the thread without a word
+                self.error = str(e) or type(e).__name__
+                self._stop.set()
+                continue
+            for op in ops:
                 if self._stop.is_set():
                     break
                 try:
@@ -87,7 +94,8 @@ class Typer:
                         self.press_key(op[1], op[2])
                     else:
                         self.press_char(op[1])
-                except Exception:
+                except Exception as e:
+                    self.error = str(e) or type(e).__name__
                     self._stop.set()
                     break
                 self.typed += 1
@@ -109,7 +117,7 @@ class Typer:
 
     def status(self):
         if not self.busy():
-            return "Not typing"
+            return "Not typing" + (f" (the last text broke off: {self.error})" if self.error else "")
         return f"Typing: {self.typed} of {self.total} characters done"
 
     def wait(self, timeout=10):

@@ -12,7 +12,7 @@ import time
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
-WINDOW_USAGE = "usage: window:list | window:active | window:focus:<part of the title> | window:wait:<part of the title>[:<seconds 1-20>] | window:close:<part of the title>"
+WINDOW_USAGE = "usage: window:list | window:active | window:focus:<part of the title> | window:max:<part of the title> | window:wait:<part of the title>[:<seconds 1-20>] | window:close:<part of the title>"
 APP_USAGE = "usage: app:open:<name> or app:find:<name>"
 NO_WINDOW = 0x08000000 if IS_WIN else 0
 
@@ -81,6 +81,23 @@ if IS_WIN:
         time.sleep(0.2)
         return _u.GetForegroundWindow() == h
 
+    _u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+
+    def _maximize(w):
+        _u.ShowWindow(w[0], 3)                                    # SW_MAXIMIZE
+        time.sleep(0.3)
+        return True
+
+    def where(w):
+        """How much of the window is on the screen, in words a model can use."""
+        r = wintypes.RECT()
+        if not _u.GetWindowRect(w[0], ctypes.byref(r)):
+            return ""
+        sw, sh = _u.GetSystemMetrics(0), _u.GetSystemMetrics(1)
+        pc = [round(100 * v / n) for v, n in ((r.left, sw), (r.top, sh), (r.right, sw), (r.bottom, sh))]
+        off = _u.GetSystemMetrics(80) == 1 and (pc[0] < -3 or pc[1] < -3 or pc[2] > 103 or pc[3] > 103)
+        return f" It covers x {pc[0]}-{pc[2]}%, y {pc[1]}-{pc[3]}% of the screen." + (" PART OF IT IS OFF THE SCREEN: use window:max to see all of it." if off else "")
+
     def _close(w):
         return bool(_u.PostMessageW(w[0], 0x0010, 0, 0))          # WM_CLOSE: the program may still ask to save
 elif IS_MAC:
@@ -97,6 +114,17 @@ elif IS_MAC:
                        'try\nset t to t & " - " & (name of front window of p)\nend try\nend tell\nreturn t')
         return out if ok else ""
 
+    def where(w):
+        return ""
+
+    def _maximize(w):
+        ok, size = _osa('tell application "Finder" to get bounds of window of desktop')
+        nums = re.findall(r"-?\d+", size)
+        if not ok or len(nums) != 4:
+            return False
+        return _osa('on run argv\ntell application "System Events" to tell front window of process (item 1 of argv)\nset position to {0, 25}\n'
+                    'set size to {(item 2 of argv) as integer, (item 3 of argv) as integer}\nend tell\nend run', w[0], nums[2], str(int(nums[3]) - 25))[0]
+
     def _focus(w):
         return _osa("on run argv\ntell application (item 1 of argv) to activate\nend run", w[0])[0]
 
@@ -112,6 +140,12 @@ else:
 
     def active_title():
         return _run(["xdotool", "getactivewindow", "getwindowname"])[1]
+
+    def where(w):
+        return ""
+
+    def _maximize(w):
+        return _run(["wmctrl", "-i", "-r", w[0], "-b", "add,maximized_vert,maximized_horz"])[0]
 
     def _focus(w):
         return _run(["wmctrl", "-i", "-a", w[0]])[0]
@@ -163,7 +197,7 @@ def window_command(arg):
             if time.time() >= end:
                 return False, f"No window with '{title}' in its title appeared within {secs} s. window:list shows what is open."
             time.sleep(0.3)
-    if op in ("focus", "close") and rest:
+    if op in ("focus", "max", "close") and rest:
         hit = pick(windows(), rest, lambda w: w[1])
         if not hit:
             return False, f"No open window has '{rest}' in its title. window:list shows what is open."
@@ -172,7 +206,9 @@ def window_command(arg):
                 return False, "More than one window matches: " + "; ".join(w[1][:80] for w in hit[:6])
             return (True, f"Asked '{hit[0][1][:120]}' to close (it may ask about unsaved work).") if _close(hit[0]) else (False, "The window could not be closed.")
         if _focus(hit[0]):
-            return True, f"In front now: {hit[0][1][:140]}"
+            if op == "max" and not _maximize(hit[0]):
+                return False, f"'{hit[0][1][:120]}' is in front, but it could not be made full size."
+            return True, f"In front now{', full size' if op == 'max' else ''}: {hit[0][1][:140]}.{where(hit[0]) if op == 'focus' else ''}"
         return False, f"The system did not bring '{hit[0][1][:120]}' to the front. Front window: {active_title() or '(none)'}"
     return False, WINDOW_USAGE
 

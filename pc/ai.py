@@ -38,7 +38,7 @@ COMMANDS = {
     "click": ("click | click:right | click:middle | click:double", "input", "Click at the pointer's CURRENT position, so use mouse: first."),
     "enter": ("enter", "input", "Press the Enter key in the focused window."),
     "select": ("select:all", "input", "Ctrl+A in the focused window."),
-    "copy": ("copy", "input", "Ctrl+C in the focused window; the result tells you what is now on the clipboard."),
+    "copy": ("copy", "input", "Ctrl+C in the focused window; the result gives you the copied text exactly. The best way to READ text: select:all, then copy."),
     "paste": ("paste:<text>", "ask", "Put the text on the clipboard and press Ctrl+V in the focused window (this is how you type text)."),
     "type": ("type:<text>", "ask", "Type the text into the focused window one key at a time, in order (real key presses, new lines = Enter). Use it instead of paste when a program ignores Ctrl+V "
              "(remote desktops, games, some password-free forms). It runs in the background: typing:status shows progress, typing:stop stops it."),
@@ -57,8 +57,8 @@ COMMANDS = {
     "lid": ("lid:on | lid:off", "ask", "Keep the PC running when the laptop lid is closed."),
     "lock": ("lock:on | lock:off | lock:idle:<seconds> | lock:hold[:<minutes>] | lock:free", "ask", "Lock or free the PC's local keyboard and mouse while the phone is in control."),
     "scroll": ("scroll:up|down|left|right[:<notches 1-50>]", "input", "Turn the mouse wheel over whatever is under the pointer (put the pointer there first). scroll:down:5 is about one screen."),
-    "window": ("window:list | window:active | window:focus:<part of the title> | window:wait:<part of the title>[:<seconds 1-20>] | window:close:<part of the title>", "safe",
-               "The open windows. list = all titles, active = the one in front (where keys go), focus = bring one to the front, wait = wait until one appears, close = ask one to close."),
+    "window": ("window:list | window:active | window:focus:<part of the title> | window:max:<part of the title> | window:wait:<part of the title>[:<seconds 1-20>] | window:close:<part of the title>", "safe",
+               "The open windows. list = all titles, active = the one in front (where keys go), focus = bring one to the front (tells you if part of it is off the screen), max = to the front AND full size, wait = wait until one appears, close = ask one to close."),
     "app": ("app:open:<name> | app:find:<name>", "ask", "Start an installed program by its name (from the Start menu / applications list), e.g. app:open:notepad. app:find only looks which names match."),
     "stream": ("stream:on[:low|med|high] | stream:off", "input", "Start or stop the live screen view for the phone."),
     "cursor": ("cursor:on | cursor:off", "safe", "Show or hide the remote cursor."),
@@ -107,7 +107,7 @@ def classify(text):
     if name == "scope":
         return "input" if rest.strip().lower().split(":")[0] in ("go", "click") else "safe"
     if name == "window":
-        return {"focus": "input", "close": "ask"}.get(rest.strip().lower().split(":")[0], "safe")
+        return {"focus": "input", "max": "input", "close": "ask"}.get(rest.strip().lower().split(":")[0], "safe")
     if name == "app":
         return "safe" if rest.strip().lower().startswith("find:") else "ask"
     if name == "switch":
@@ -139,6 +139,11 @@ def needs_approval(tier, mode):
     if mode == "strict":
         return tier != "safe"
     return tier == "ask"
+
+
+def usage_text():
+    """Only the forms of the commands, for the reviewer and the planner."""
+    return "\n".join("- " + usage for usage, _tier, _help in COMMANDS.values())
 
 
 def catalog_text():
@@ -260,7 +265,7 @@ def http_json(url, body, headers=None, timeout=90, method="POST"):
             daily = bool(re.search(r"per ?day|daily|PerDay", raw, re.I))
             raise ProviderError(f"The free limit of this key is used up ({e.code}{', per day' if daily else ''}): {msg}", retry_after=retry or 20, kind="limit", daily=daily)
         if e.code == 503:
-            raise ProviderError(f"The model is busy ({e.code}): {msg}", retry_after=retry or 20)
+            raise ProviderError(f"The model is busy ({e.code}): {msg}", retry_after=retry or 5, kind="busy")
         if e.code in (400, 401, 403, 404):
             hint = {401: " (check the API key)", 403: " (check the API key and that this model is allowed for it)", 404: " (check the model name)"}.get(e.code, "")
             badkey = e.code in (401, 403) or bool(re.search(r"api[ _]?key[^.]{0,40}(not valid|invalid|expired|revoked)|API_KEY_INVALID", raw, re.I))
@@ -980,10 +985,14 @@ class Controller:
                         self.tr.add("s", f"{who}Key '{entry['label']}' was refused by Google and is marked invalid.")
                     continue                            # acquire() now hands out the next usable key, or tells us how long to wait
                 tries += 1
-                if e.fatal or tries > 3 or e.retry_after is None:
+                if e.fatal or tries > (6 if e.kind in ("busy", "net") else 3) or e.retry_after is None:
                     raise
                 if e.kind == "net":                         # the internet dropped for a moment: do not throw the whole task away
                     self._wait(e.retry_after * tries, f"{who}No connection to the model. Trying again in {int(e.retry_after * tries)} s...")
+                    continue
+                if e.kind == "busy":                        # Google's side is overloaded (not a limit of a key): short, growing waits
+                    secs = min(40, e.retry_after * tries)
+                    self._wait(secs, f"{who}The model is overloaded at the moment. Trying again in {int(secs)} s...")
                     continue
                 self._wait(min(70.0, max(2.0, e.retry_after) + 1), f"{who}The model asked to slow down (free limit). Waiting {int(min(70.0, max(2.0, e.retry_after) + 1))} s...")
 
@@ -1144,7 +1153,7 @@ class Controller:
             plan = ""
             if use_team:
                 self.team = team_mod.Team(lambda role, sy, text, img: self._judge(cfg, role, sy, text, img), self.guide or guide_mod.Guide(), lambda t: tr.add("t", t),
-                                          facts=self.context(), rounds=cfg.get("team_rounds") or team_mod.DEFAULT_ROUNDS, every_step=cfg.get("team_every"))
+                                          facts=self.context(), commands=usage_text(), rounds=cfg.get("team_rounds") or team_mod.DEFAULT_ROUNDS, every_step=cfg.get("team_every"))
                 recent = "\n".join(("Owner: " if t["k"] == "user" else "Operator: ") + team_mod.short(t["text"]) for t in self.history if t["k"] in ("user", "model") and t.get("text"))[-1200:]
                 plan = self.team.plan(task, recent)
                 if self._stop.is_set():

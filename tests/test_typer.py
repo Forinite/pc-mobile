@@ -71,3 +71,15 @@ r = pc_app.act_type("Hi"); pc_app.TYPER.wait(); check(r.ok and rec == [(ord("H")
 rec.clear(); r = pc_app.act_typeat("0:ok"); pc_app.TYPER.wait(); check(r.ok and len(rec) == 2, rec)
 check(ai.classify("type:x") == "ask" and ai.classify("typeat:5:x") == "ask" and ai.classify("typing:stop") == "safe", "AI tiers: typing needs OK, stopping is free")
 print(f"typer OK ({n} checks)")
+
+# the real Windows key lookup and a lookup that fails (both used to end the typing without a word)
+if sys.platform == "win32":
+    import typer as _t
+    assert all(pc_app._vk_scan(c) for c in "aZ1 ,") and pc_app._vk_scan("\U0001F600") is None, "real key lookup"
+def _bad(ch): raise ValueError("no layout")
+import typer as _t
+_x = _t.Typer(_bad, lambda *a: None, lambda *a: None); _x.submit("abc", 0); _x.wait(5)
+assert _x.error == "no layout" and "broke off" in _x.status() and not _x.busy(), _x.status()
+_y = _t.Typer(lambda c: None, lambda *a: None, lambda *a: None); _y.submit("abc", 0); _y.wait(5)
+assert _y.error == "" and _y.typed == 3
+print("typer errors OK")

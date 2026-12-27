@@ -37,7 +37,7 @@ check(team.as_bool("Yes") is True and team.as_bool("object") is False and team.a
 c = ai.read_call("pc", {"commands": ["click", " ", "enter"], "reason": "r"})
 check(c["commands"] == ["click", "enter"] and c["command"] == "click", c)
 check(ai.read_call("pc", {"command": "click"})["commands"] == ["click"] and ai.read_call("pc", {"commands": "click"})["commands"] == ["click"], "both forms")
-for t, want in (("scroll:down", "input"), ("window:list", "safe"), ("window:focus:x", "input"), ("window:close:x", "ask"), ("app:open:x", "ask"), ("app:find:x", "safe"), ("guide:lesson:x", "bad")):
+for t, want in (("scroll:down", "input"), ("window:list", "safe"), ("window:focus:x", "input"), ("window:max:x", "input"), ("window:close:x", "ask"), ("app:open:x", "ask"), ("app:find:x", "safe"), ("guide:lesson:x", "bad")):
     check(ai.classify(t) == want, (t, ai.classify(t)))
 check([a[0] for a in desk.pick([("Notepad", 1), ("Notepad++", 2)], "notepad", lambda a: a[0])] == ["Notepad"], "the exact name wins")
 check(desk.pick(["Untitled - Notepad"], "pad untitled") and not desk.pick(["a"], ""), "words in any order")
@@ -89,6 +89,7 @@ c, pc = go(net)
 check(pc.ran == ["window:focus:Notepad", "paste:hello", "screenshot"], pc.ran)
 check((net.n("plan"), net.n("rev"), net.n("pla"), net.n("done")) == (1, 1, 1, 1), "one agreement covers the whole sequence")
 keys = {w: {s[1][0] for s in net.seen if s[0] == w} for w in ("op", "rev", "pla", "done")}
+check("select:all" in [s for s in net.seen if s[0] == "rev"][0][3]["systemInstruction"]["parts"][0]["text"], "the reviewer knows the commands")
 check(keys == {"op": {"o"}, "rev": {"r"}, "pla": {"t"}, "done": {"r"}}, f"every role uses its own keys: {keys}")
 done_body = [s for s in net.seen if s[0] == "done"][0][3]
 check(any("inlineData" in p for p in done_body["contents"][0]["parts"]), "the reviewer sees the newest screenshot")
