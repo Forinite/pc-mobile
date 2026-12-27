@@ -27,9 +27,12 @@ check("# Lessons" not in g.prompt("operator"), "no lessons, no lesson block")
 check(g.add_lesson("Use pc paste for text")[0] and "- Use pc paste for text" in g.prompt("planner"), "a lesson reaches every role")
 check(g.suggest(["Always look before clicking"]) == 1 and g.suggest(["Always look before clicking"]) == 0, "suggested once")
 check("Always look before clicking" not in g.prompt("operator"), "a suggested lesson is not used by itself")
-os.remove(g.path("planner")); check(g.text("planner") == guide.PLANNER.strip(), "a missing file falls back to the built-in text")
+os.remove(g.path("planner")); check(g.text("planner") == guide.DEFAULTS["planner"].strip(), "a missing file falls back to the built-in text")
 repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "guide", "guide.json")
-check(json.load(open(repo, encoding="utf-8")) == json.loads(guide.export_json()), "guide/guide.json is up to date (run: python pc/guide.py)")
+web = json.load(open(repo, encoding="utf-8"))
+check(web == {k: guide.DEFAULTS[k] for k in guide.UPDATABLE}, "guide.json and guide_texts.py agree (run: python guide/publish.py --check)")
+for part in guide.UPDATABLE:
+    check(open(os.path.join(os.path.dirname(repo), part + ".md"), encoding="utf-8-sig").read().replace("\r\n", "\n").strip() == web[part].strip(), f"guide/{part}.md is published (run: python guide/publish.py --check)")
 
 # ---------- reading answers
 check(team.parse_json('```json\n{"agree": true}\n```') == {"agree": True} and team.parse_json('Sure: {"a": 1} ok') == {"a": 1} and team.parse_json("no") is None, "json")

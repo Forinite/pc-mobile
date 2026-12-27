@@ -3,7 +3,7 @@ name: Build installers
 # Every packed app is started once on its own system (--selftest) before it is put into an installer.
 on:
   push:
-    paths: ['pc/**', 'installer/**', 'guide/**', 'tests/**', '.github/workflows/build-installers.yml']
+    paths: ['pc/**', '!pc/guide_texts.py', 'installer/**', 'tests/**', '.github/workflows/build-installers.yml']
   workflow_dispatch:
 concurrency:
   group: installers-${{ github.ref }}

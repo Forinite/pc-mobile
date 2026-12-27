@@ -79,7 +79,7 @@ Requests: about 1 for the plan, 1 per operator turn, 2 per checked sequence and 
 **Instructions you can change without a rebuild.** Text files in `ai_guide` in the settings folder: `operator.md`, `reviewer.md`, `planner.md`, `recipes.md` and `lessons.md`. They are read again at the
 start of every task. *Get latest* downloads newer texts from `guide/guide.json` on the main branch and keeps the files you edited. `suggested.md` collects lessons the team proposes; they count only after you
 move them to `lessons.md`. From the phone: `guide:status`, `guide:show:<name>`, `guide:lesson:<text>`, `guide:update`. What the team did is logged in `ai_logs` (last 50 tasks, on this PC only).
-To change the standard texts in the project: edit `pc/guide.py`, then run `python pc/guide.py`.
+To change the standard texts in the project: edit `guide/*.md`, then run `python guide/publish.py "what changed"`. It checks, commits and pushes them; no app build is needed or started. **Get latest** in the app then fetches them.
 
 **New commands** (phone, AI and MCP): `window:list|active|focus|max|wait|close`, `app:open|find:<name>`, `scroll:up|down|left|right[:n]`. Mouse and keyboard results now say which window is in front. `copy` returns the exact copied text to the AI and MCP, so small text is not guessed from a picture.
 

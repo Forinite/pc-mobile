@@ -3,6 +3,7 @@ name: Build PC Pilot
 on:
   push:
     branches: [main]
+    paths-ignore: ['guide/**', 'pc/guide_texts.py', '**.md']      # new AI instructions need no build
   workflow_dispatch:
 
 jobs:
