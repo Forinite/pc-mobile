@@ -6229,12 +6229,12 @@ class App(tk.Tk):
             return
         win = self.team_win = tk.Toplevel(self)
         win.title("AI team")
-        win.geometry("720x640")
+        win.geometry("+60+10")                       # (as large as its content needs)
         win.configure(background=PAL["bg"])
         cfg = self.ai_cfg()
         body = ttk.Frame(win, style="Card.TFrame")
         body.pack(fill="both", expand=True, padx=10, pady=10)
-        ttk.Label(body, style="CardMuted.TLabel", justify="left", wraplength=670, text=(
+        ttk.Label(body, style="CardMuted.TLabel", justify="left", wraplength=760, text=(
             "The operator (the model on the AI tab) proposes a step or a short sequence. The reviewer compares its reasoning with the instructions and the screen, the planner "
             "watches how the task is broken into steps. It runs when both agree; if they cannot, you decide. Each has its own keys and switches between them by itself. "
             "Without keys of its own a model uses the operator's.")).pack(fill="x", padx=10, pady=(8, 4))
@@ -6264,8 +6264,8 @@ class App(tk.Tk):
             ttk.Label(head, text="Model (empty = the operator's)", style="CardMuted.TLabel").pack(side="right", padx=6)
             mid = ttk.Frame(body, style="Card.TFrame")
             mid.pack(fill="x", padx=10)
-            tree = trees[role] = ttk.Treeview(mid, columns=("key", "state", "used"), height=3, selectmode="browse")
-            for col, title, width in (("#0", "Key", 160), ("key", "Ends with", 80), ("state", "Now", 220), ("used", "Today", 60)):
+            tree = trees[role] = ttk.Treeview(mid, columns=("key", "state", "used"), height=2, selectmode="browse")
+            for col, title, width in (("#0", "Key", 150), ("key", "Ends with", 70), ("state", "Now", 210), ("used", "Today", 50)):
                 tree.heading(col, text=title)
                 tree.column(col, width=width, stretch=col == "state")
             tree.pack(side="left", fill="x", expand=True)
@@ -6313,10 +6313,10 @@ class App(tk.Tk):
         ttk.Checkbutton(opt, text="Check every step, also when the operator only looks (uses more requests)", variable=every, style="Card.TCheckbutton").pack(side="left")
         rounds = tk.StringVar(value=str(cfg["team_rounds"]))
         ttk.Spinbox(opt, from_=1, to=10, textvariable=rounds, width=3).pack(side="right")
-        ttk.Label(opt, text="Objections before you decide", style="CardMuted.TLabel").pack(side="right", padx=6)
+        ttk.Label(opt, text="You decide after this many objections", style="CardMuted.TLabel").pack(side="right", padx=6)
 
         ttk.Label(body, text="Instructions", style="Card.TLabel", font=(UI_FONT, 10, "bold")).pack(anchor="w", padx=10, pady=(12, 0))
-        ttk.Label(body, style="CardMuted.TLabel", justify="left", wraplength=670, text=(
+        ttk.Label(body, style="CardMuted.TLabel", justify="left", wraplength=760, text=(
             "Plain text files, read again at the start of every task: edit and save, no restart needed. lessons.md is yours; suggested.md holds what the team proposes, "
             "and is used only after you move a line to lessons.md.")).pack(fill="x", padx=10)
         lr = ttk.Frame(body, style="Card.TFrame")
@@ -6330,7 +6330,7 @@ class App(tk.Tk):
                 lv.set("")
             info.config(text=msg)
         ttk.Button(lr, text="Add lesson", command=add_lesson).pack(side="left", padx=(6, 0))
-        info = ttk.Label(body, text="", style="CardMuted.TLabel", wraplength=670, justify="left")
+        info = ttk.Label(body, text="", style="CardMuted.TLabel", wraplength=760, justify="left")
 
         def latest():
             info.config(text="Looking for newer instructions...")

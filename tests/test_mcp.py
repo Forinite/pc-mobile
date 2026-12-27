@@ -42,7 +42,7 @@ check(rpc("ping", headers={"Origin": "https://evil.example"})[0] == 403 and rpc(
 check(post(None, url=f"http://127.0.0.1:{port}/other")[0] == 404, "path")
 try: urllib.request.urlopen(urllib.request.Request(URL, headers={"Authorization": "Bearer TOK123"}), timeout=5); check(False, "GET")
 except urllib.error.HTTPError as e: check(e.code == 405, e.code)
-check(post(None, raw=b"{not json")[0] == 400 and post(None, raw=b"x" * (mcpsrv.MAX_BODY + 10))[0] in (413, 400), "bad bodies")
+check(post(None, raw=b"{not json")[0] == 400 and post(None, raw=b"x" * (mcpsrv.MAX_BODY + 10))[0] == 413, "bad bodies")
 check(post({"jsonrpc": "2.0", "method": "notifications/initialized"})[0] == 202, "notification")
 check(post({"hello": 1})[1]["error"]["code"] == -32600 and rpc("nope/x")[1]["error"]["code"] == -32601, "errors")
 

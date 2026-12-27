@@ -311,6 +311,13 @@ class Server:
                 except ValueError:
                     n = -1
                 if n < 0 or n > MAX_BODY:
+                    left = min(max(n, 0), 4 * MAX_BODY)          # take in (and drop) what is on its way: closing earlier can make the client lose this answer
+                    while left > 0:
+                        got = self.rfile.read(min(65536, left))
+                        if not got:
+                            break
+                        left -= len(got)
+                    self.close_connection = True
                     self._send(413, {"error": "too big"}); return
                 try:
                     msg = json.loads(self.rfile.read(n).decode("utf-8"))
