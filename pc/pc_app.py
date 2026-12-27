@@ -33,6 +33,9 @@ import quickbar
 import typer
 import ai
 import autoupdate
+import desk
+import guide
+import team
 import backup
 import edition
 import floatwin
@@ -57,14 +60,18 @@ ED = edition.current()          # which app this is: PC Remote or PC Pilot (see 
 APP_NAME = ED["name"]
 APP_VERSION = ED["version"]
 
-CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), ED["cfg"])
+IS_WIN = sys.platform == "win32"
+if not IS_WIN:
+    import unixdesk              # the macOS / Linux side (screen, mouse, keyboard, clipboard ...)
+    unixdesk.fix_certificates()
+# PCR_CFG_DIR: another settings folder (a second copy for testing, next to the one in use)
+CFG_DIR = os.environ.get("PCR_CFG_DIR") or os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")) if IS_WIN else unixdesk.cfg_base(), ED["cfg"])
 CFG_FILE = os.path.join(CFG_DIR, "config.json")
 SHOT_DIR = os.path.join(CFG_DIR, "screenshots")
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no look-alike characters
 POLL_MS = 2000
 PAGE_LIMIT = 200                                # must match the limit in supabase/setup.sql
 MAX_TEXT = 20000                                # longest text that can be pasted / shared; must match supabase/setup.sql
-IS_WIN = sys.platform == "win32"
 # ---- look of the PC window: one small palette + font used by every widget (see App.apply_theme) ----
 PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="#E5E7EB",
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
@@ -379,6 +386,8 @@ def make_preview(w, h, bgra):
 
 def _grab_screen():
     """Capture the whole virtual desktop (all monitors). Returns (width, height, bgra_bytes)."""
+    if not IS_WIN:
+        return unixdesk.grab(ScopeState.sc.snapshot())
     SM_X, SM_Y, SM_CX, SM_CY = 76, 77, 78, 79
     SRCCOPY, CAPTUREBLT, DIB_RGB = 0x00CC0020, 0x40000000, 0
     with _real_pixels():
@@ -540,6 +549,8 @@ def _grab_scaled(max_w):
 
 def capture_frame(max_w, quality):
     """One live-view frame: (screen_w, screen_h, image bytes). JPEG through GDI+, or a small PNG if GDI+ is missing."""
+    if not IS_WIN:
+        return unixdesk.frame(max_w, quality)
     sw, sh, tw, th, buf = _grab_scaled(max_w)
     jpeg = _Jpeg.encode(tw, th, buf, quality)
     if jpeg is not None:
@@ -552,8 +563,6 @@ def act_screenshot(arg):
     """Take a screenshot and save it on this PC. Always saved locally; sending to the phone is a separate step."""
     if arg:
         return Result(False, "usage: screenshot")
-    if not IS_WIN:
-        return Result(False, "screenshots are only supported on Windows")
     w, h, bgra = _grab_screen()
     png = encode_png(w, h, bgra)
     os.makedirs(SHOT_DIR, exist_ok=True)
@@ -584,7 +593,11 @@ def act_volume(arg):
     VK_MUTE, VK_DOWN, VK_UP = 0xAD, 0xAE, 0xAF
     arg = (arg or "").strip()
     if not IS_WIN:
-        return Result(False, "volume control is only supported on Windows")
+        if arg not in ("mute", "up", "down") and not (arg.isdigit() and int(arg) <= 100):
+            return Result(False, "usage: volume:0-100, volume:up, volume:down or volume:mute")
+        if not unixdesk.volume(arg):
+            return Result(False, "the volume could not be changed (no sound output?)")
+        return Result(True, f"Volume set to {arg}%", value=int(arg)) if arg.isdigit() else Result(True, "Mute toggled" if arg == "mute" else f"Volume {arg} 10%")
     if arg == "mute":
         _tap_key(VK_MUTE)
         return Result(True, "Mute toggled")
@@ -632,7 +645,13 @@ def resolve_mouse(arg, w, h):
 def act_mouse(arg):
     """Move the mouse pointer. Uses the same coordinate space as the screenshot (the whole desktop, all monitors)."""
     if not IS_WIN:
-        return Result(False, "mouse control is only supported on Windows")
+        w, h = unixdesk.geometry()[2:4]
+        try:
+            x, y, clamped = resolve_mouse(arg, w, h)
+        except ValueError as e:
+            return Result(False, str(e))
+        unixdesk.move(x, y)
+        return Result(True, f"Mouse moved to {x}, {y} of {w}x{h} ({x * 100 / max(1, w - 1):.1f}%, {y * 100 / max(1, h - 1):.1f}%)" + (" - limited to the screen edge" if clamped else ""))
     with _real_pixels():
         gm = _user32.GetSystemMetrics
         vx, vy, w, h = gm(76), gm(77), gm(78), gm(79)
@@ -675,10 +694,44 @@ def drag_steps(points, spacing=7.0, max_steps=260):
     return out
 
 
+SCROLL_USAGE = "usage: scroll:up|down|left|right[:<notches 1-50>]"
+
+
+def act_scroll(arg):
+    """Turn the mouse wheel over whatever is under the pointer."""
+    way, _, n = (arg or "").strip().partition(":")
+    way, n = way.strip().lower(), n.strip() or "3"
+    if way not in ("up", "down", "left", "right") or not n.isdigit() or not 1 <= int(n) <= 50:
+        return Result(False, SCROLL_USAGE)
+    dx, dy = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}[way]
+    for _ in range(int(n)):
+        if IS_WIN:
+            _user32.mouse_event(0x0800 if dy else 0x1000, 0, 0, ((dy or dx) * 120) & 0xFFFFFFFF, 0)
+        else:
+            unixdesk.scroll(dx, dy)
+        time.sleep(0.015)
+    return Result(True, f"Scrolled {way} {n} notches")
+
+
+def act_window(arg):
+    return Result(*desk.window_command(arg))
+
+
+def act_app(arg):
+    return Result(*desk.app_command(arg))
+
+
 def act_drag(arg):
     """Press the left button at the first point, move along the path, release at the last point (drag and drop)."""
     if not IS_WIN:
-        return Result(False, "drag and drop is only supported on Windows")
+        w, h = unixdesk.geometry()[2:4]
+        try:
+            pts = parse_drag(arg, w, h)
+        except ValueError as e:
+            return Result(False, str(e))
+        steps = drag_steps(pts)
+        unixdesk.drag(steps, min(0.012, DRAG_MAX_S / max(1, len(steps))))
+        return Result(True, f"Dragged from {pts[0][0]}, {pts[0][1]} to {pts[-1][0]}, {pts[-1][1]} ({len(pts)} points, screen {w}x{h})")
     with _real_pixels():
         gm = _user32.GetSystemMetrics
         vx, vy, w, h = gm(76), gm(77), gm(78), gm(79)
@@ -710,6 +763,8 @@ def act_drag(arg):
 
 def _cursor_pos():
     """Current pointer position in the same coordinates as screenshots / mouse:X,Y (top-left of the desktop = 0,0)."""
+    if not IS_WIN:
+        return unixdesk.position()
     pt = wintypes.POINT()
     with _real_pixels():
         if not _user32.GetCursorPos(ctypes.byref(pt)):
@@ -729,7 +784,8 @@ def act_click(arg):
     if button not in _BUTTONS:
         return Result(False, CLICK_USAGE)
     if not IS_WIN:
-        return Result(False, "clicking is only supported on Windows")
+        unixdesk.click(button, presses)
+        return Result(True, ("Double-clicked" if arg == "double" else f"{button.capitalize()}-clicked") + " at %d, %d" % unixdesk.position())
     down, up = _BUTTONS[button]
     _user32.mouse_event(0x0001, 0, 0, 0, 0)       # a zero-distance "move" first: some apps only accept a click once they've seen the pointer arrive
     time.sleep(0.03)
@@ -791,6 +847,9 @@ def _open_clipboard(owner=None):
 def clipboard_read():
     """Read the clipboard text. Returns (status, text): status is "ok", "none" (no text on it: image, files, empty)
     or "busy" (another program is holding the clipboard right now - try again shortly)."""
+    if not IS_WIN:
+        t = unixdesk.clip_get()
+        return ("ok", t) if t else ("none", None)
     if not _open_clipboard():
         return "busy", None
     try:
@@ -823,6 +882,9 @@ def clipboard_is_private():
 
 
 def clipboard_set_text(text):
+    if not IS_WIN:
+        unixdesk.clip_set(norm_text(text))
+        return
     data = (norm_text(text).replace("\n", "\r\n") + "\0").encode("utf-16-le")      # Windows wants CRLF + a terminator
     if not _open_clipboard(ClipState.owner):
         raise RuntimeError("the clipboard is busy (another program is using it)")
@@ -847,6 +909,9 @@ def clipboard_set_text(text):
 
 def _key_combo(modifier, key):
     """Press modifier+key (e.g. Ctrl+C) and always release the modifier, even if something goes wrong."""
+    if not IS_WIN:
+        unixdesk.edit_combo(chr(key).lower())
+        return
     _user32.keybd_event(modifier, 0, 0, 0)
     try:
         time.sleep(0.01)
@@ -862,8 +927,6 @@ def act_select(arg):
     """select:all -> Ctrl+A in whichever window has focus on the PC."""
     if arg != "all":
         return Result(False, "usage: select:all")
-    if not IS_WIN:
-        return Result(False, "select all is only supported on Windows")
     _key_combo(VK_CONTROL, ord("A"))
     return Result(True, "Select all sent (Ctrl+A) to the focused window")
 
@@ -872,9 +935,10 @@ def act_enter(arg):
     """enter -> press the Enter key in whichever window has focus on the PC."""
     if arg:
         return Result(False, "usage: enter")
-    if not IS_WIN:
-        return Result(False, "the Enter key is only supported on Windows")
-    _tap_key(0x0D)                                         # VK_RETURN
+    if IS_WIN:
+        _tap_key(0x0D)                                     # VK_RETURN
+    else:
+        unixdesk.combo([], "enter")
     return Result(True, "Enter pressed in the focused window")
 
 
@@ -882,8 +946,17 @@ def act_copy(arg):
     """copy -> Ctrl+C in the focused window, then report whether the clipboard really changed."""
     if arg:
         return Result(False, "usage: copy")
-    if not IS_WIN:
-        return Result(False, "copy is only supported on Windows")
+    if not IS_WIN:                                         # no "the clipboard changed" counter here: report what is on it afterwards
+        old = clipboard_get_text()
+        _key_combo(VK_CONTROL, ord("C"))
+        for _ in range(20):
+            time.sleep(0.04)
+            text = clipboard_get_text()
+            if text != old:
+                break
+        if text is None:
+            return Result(False, "Copy sent, but there is no text on the clipboard")
+        return Result(True, f"Copied {len(text)} characters: {shorten(text, 40)}" if text != old else f"Copy sent. The clipboard holds the same text as before: {shorten(text, 40)}")
     before = clipboard_sequence()
     _key_combo(VK_CONTROL, ord("C"))
     for _ in range(20):                                    # give the program up to ~0.8 s to fill the clipboard
@@ -904,8 +977,6 @@ def act_paste(arg):
     The text is used exactly as sent (case, spaces, newlines). It is only ever placed on the clipboard; it is never
     run, evaluated or typed into a shell by this program.
     """
-    if not IS_WIN:
-        return Result(False, "paste is only supported on Windows")
     if not arg:
         return Result(False, "nothing to paste")
     if len(arg) > MAX_TEXT:
@@ -935,6 +1006,9 @@ def _vk_scan(ch):
 
 
 def _press_vk(vk, shift):
+    if not IS_WIN:                                         # (only Enter and Tab come as keys there, everything else as characters)
+        unixdesk.type_char("\n" if vk == 0x0D else "\t")
+        return
     if shift:
         _user32.keybd_event(0x10, 0, 0, 0)                 # VK_SHIFT down
     try:
@@ -947,6 +1021,9 @@ def _press_vk(vk, shift):
 
 def _press_unicode(ch):
     """A character the layout has no key for (emoji, accents, other alphabets): sent as Unicode key events."""
+    if not IS_WIN:
+        unixdesk.type_char(ch)
+        return
     units = struct.unpack("<%dH" % (len(ch.encode("utf-16-le")) // 2), ch.encode("utf-16-le"))
     for flags in (4, 4 | 2):                               # KEYEVENTF_UNICODE, then the same + KEYEVENTF_KEYUP
         for u in units:
@@ -991,8 +1068,6 @@ def _type_delay_default():
 
 def act_type(arg):
     """type:<text> -> type it into the focused window key by key (not pasted), in order. Speed: the PC's typing delay (Settings)."""
-    if not IS_WIN:
-        return Result(False, "typing is only supported on Windows")
     return Result(*TYPER.submit(arg, _type_delay_default()))
 
 
@@ -1001,8 +1076,6 @@ def act_typeat(arg):
     ms, sep, text = (arg or "").partition(":")
     if not sep or not ms.strip().isdigit():
         return Result(False, "usage: typeat:<milliseconds between keys, 0-1000>:<text>")
-    if not IS_WIN:
-        return Result(False, "typing is only supported on Windows")
     return Result(*TYPER.submit(text, int(ms)))
 
 
@@ -1380,7 +1453,7 @@ OVERLAY_MIN_S, OVERLAY_MAX_S, OVERLAY_DEFAULT_S = 5, 3600, 15
 HEARTBEAT_S = 5                       # the PC reports its status this often; the phone calls it "online" while the last report is < 20 s old
 OVERLAY_SETTLE_S = 0.3                # after the overlay is cleared for a phone command, wait this long so the real screen is on show (screenshots!)
 # Phone commands that mean "I am about to look at / use the screen": they clear the overlay first.
-SCREEN_COMMANDS = {"screenshot", "scope", "mouse", "drag", "click", "select", "copy", "paste", "enter", "keys", "stream"}
+SCREEN_COMMANDS = {"screenshot", "scroll", "window", "app", "scope", "mouse", "drag", "click", "select", "copy", "paste", "enter", "keys", "stream"}
 OVERLAY_USAGE = f"usage: overlay:on, overlay:off, overlay:show, overlay:hide or overlay:delay:<{OVERLAY_MIN_S}-{OVERLAY_MAX_S} seconds>"
 AWAKE_USAGE = "usage: awake:on, awake:off, awake:screen:on or awake:screen:off"
 ZIP_USAGE = "usage: zip:download:<id> or zip:download:all"
@@ -1400,7 +1473,7 @@ def idle_ms():
 def power_status():
     """{'has_battery': bool|None, 'ac': bool|None, 'charging': bool, 'percent': int|None}, or None if Windows won't say."""
     if not IS_WIN:
-        return None
+        return unixdesk.power()
     st = _SYSTEM_POWER_STATUS()
     if not _kernel32.GetSystemPowerStatus(ctypes.byref(st)):
         return None
@@ -1425,7 +1498,10 @@ class KeepAwake:
     @classmethod
     def apply(cls, on, keep_screen=False):
         cls.stop()
-        if not (on and IS_WIN):
+        if not IS_WIN:
+            unixdesk.awake(on, keep_screen)
+            return
+        if not on:
             return
         evt = threading.Event()
         cls._stop = evt
@@ -1511,8 +1587,6 @@ def act_overlay(arg):
 
 def act_awake(arg):
     """awake:on|off|screen:on|screen:off"""
-    if not IS_WIN:
-        return Result(False, "keep-awake is only supported on Windows")
     arg = (arg or "").strip()
     texts = {"on": "Keep-awake ON: the PC will not go to sleep by itself", "off": "Keep-awake OFF: the PC may sleep again",
              "screen:on": "The screen is kept on too", "screen:off": "The screen may turn off again"}
@@ -1759,7 +1833,8 @@ def act_display(arg):
     if arg != "info":
         return Result(False, "usage: display:info")
     if not IS_WIN:
-        return Result(False, "display info is only supported on Windows")
+        _, _, w, h, n = unixdesk.geometry()
+        return Result(True, f"{n} monitor(s), desktop {w}x{h}")
     with _real_pixels():
         gm = _user32.GetSystemMetrics
         text = (f"Primary {gm(0)}x{gm(1)}, {gm(80)} monitor(s), "
@@ -1883,12 +1958,10 @@ def act_keys(arg):
         chords = parse_keys(arg)
     except ValueError as e:
         return Result(False, str(e))
-    if not IS_WIN:
-        return Result(False, "keyboard shortcuts are only supported on Windows")
     for i, (mods, key, repeat) in enumerate(chords):
         if i:
             time.sleep(0.06)
-        press_combo(mods, key, repeat)
+        (press_combo if IS_WIN else unixdesk.combo)(mods, key, repeat)
     return Result(True, "Pressed " + ", then ".join(combo_label(*c) for c in chords) + " in the focused window")
 
 
@@ -1961,7 +2034,7 @@ LOCK_USAGE = "usage: lock:on, lock:off, lock:idle:<10-14400 seconds>, lock:hold[
 LOCK_IDLE_MIN, LOCK_IDLE_MAX, LOCK_IDLE_DEFAULT = 10, 14400, 120
 LOCK_HOLD_MAX_MIN = 240          # "lock now" can be set up to 4 hours ahead
 UNLOCK_DEFAULT = "ctrl+alt+shift+u"
-CONTROL_COMMANDS = {"scope", "mouse", "drag", "click", "select", "copy", "paste", "enter", "keys"}      # "the phone is operating this PC"
+CONTROL_COMMANDS = {"scroll", "scope", "mouse", "drag", "click", "select", "copy", "paste", "enter", "keys"}      # "the phone is operating this PC"
 _NORM_VK = {0xA0: 0x10, 0xA1: 0x10, 0xA2: 0x11, 0xA3: 0x11, 0xA4: 0x12, 0xA5: 0x12, 0x5C: 0x5B}
 _VK_NAMES = {v: n for n, v in _VK.items()}
 _MOUSE_NAMES = {0x201: "left mouse button", 0x204: "right mouse button", 0x207: "middle mouse button", 0x20B: "side mouse button",
@@ -2193,6 +2266,25 @@ class WinInject:
         _user32.keybd_event(vk, sc, (0x1 if extended else 0) | (0 if down else 0x2), 0)
 
 
+class PosixInject:
+    """The same for macOS and Linux. Keys arrive as Windows virtual-key codes and are turned back into key names."""
+
+    def move(self, fx, fy):
+        w, h = unixdesk.geometry()[2:4]
+        unixdesk.move(min(w - 1, int(fx * w)), min(h - 1, int(fy * h)))
+
+    def button(self, b, down):
+        unixdesk.button(b, down)
+
+    def wheel(self, dx, dy):
+        unixdesk.scroll(round(dx / 120), round(dy / 120))
+
+    def key(self, vk, scan, extended, down):
+        name = _VK_NAMES.get(_NORM_VK.get(vk, vk))
+        if name:
+            unixdesk.key_event(name, down)
+
+
 # ======================================================================================
 # v0.14 (4/4) Live view, files to the phone, remote cursor, phone name.
 #   stream:on[:low|med|high]  stream:off     frames go to Supabase (live_frames); stops by itself when the phone stops looking
@@ -2221,8 +2313,6 @@ class FetchState:
 
 def act_stream(arg):
     arg = (arg or "").strip()
-    if not IS_WIN:
-        return Result(False, "the live view is only supported on Windows")
     if StreamState.start is None:
         return Result(False, "the live view is not ready yet")
     if arg == "off":
@@ -2284,7 +2374,7 @@ def act_name(arg):
 # ---- the scope: a red aiming point + grid the AI (or the phone) can move around cheaply (logic in scope.py, picture in scopewin.py) ----
 def real_screen_size():
     if not IS_WIN:
-        return 1920, 1080
+        return unixdesk.screen_size()
     with _real_pixels():
         return _user32.GetSystemMetrics(78), _user32.GetSystemMetrics(79)
 
@@ -2336,12 +2426,8 @@ def act_scope(arg):
     op, _, rest = (arg or "").strip().partition(":")
     op = op.strip().lower()
     if op == "zoom":
-        if not IS_WIN:
-            return Result(False, "scope:zoom is only supported on Windows")
         return scope_zoom(sc, rest)
     if op in ("go", "click"):
-        if not IS_WIN:
-            return Result(False, "mouse control is only supported on Windows")
         x, y = sc.point_px()
         res = act_mouse(f"{x},{y}")
         if not res.ok or op == "go":
@@ -2358,6 +2444,8 @@ class AiState:
     enabled = True          # PC setting: may the phone talk to the AI
     master = False          # PC setting: is the AI assistant switched on at all (Settings > AI assistant). Off = no tab, no icon, nothing runs
     memory = None           # the ai.Memory (the AI's notes), set by the app
+    pools = {}              # {"reviewer": KeyPool, "planner": KeyPool}: the other two models' own keys
+    guide = None            # the guide.Guide: the instruction files
 
 
 def act_aikey(arg):
@@ -2371,6 +2459,12 @@ def act_aikey(arg):
         return Result(False, "The AI is switched off for the phone (PC: AI tab)")
     verb, _, rest = (arg or "").strip().partition(":")
     verb, rest = verb.strip().lower(), rest.strip()
+    if verb in AiState.pools or (verb == "operator" and AiState.pools):       # aikey:reviewer:next ... = the same for that model's keys
+        pool = AiState.pools.get(verb, pool)
+        verb, _, rest = rest.partition(":")
+        verb, rest = verb.strip().lower(), rest.strip()
+    elif verb in ("", "status", "list") and AiState.pools:
+        return Result(True, "\n".join(f"{team.LABEL[r]}:\n{p.summary()}" for r, p in [("operator", pool), *AiState.pools.items()]))
     if verb in ("", "status", "list"):
         return Result(True, pool.summary())
     if verb == "next":
@@ -2380,6 +2474,31 @@ def act_aikey(arg):
     if verb in ("use", "on", "off") and rest:
         return Result(*(pool.use(rest) if verb == "use" else pool.set_on(rest, verb == "on")))
     return Result(False, "usage: aikey:status, aikey:next, aikey:use:<name>, aikey:on:<name>, aikey:off:<name> or aikey:reset (keys are added on the PC only)")
+
+
+GUIDE_USAGE = "usage: guide:status | guide:show:<operator|reviewer|planner|recipes|lessons|suggested> | guide:lesson:<text> | guide:update"
+
+
+def act_guide(arg):
+    """guide:... - the AI team's instruction files, from the phone. Never available to the AI itself."""
+    g = AiState.guide
+    if g is None:
+        return Result(False, "The AI assistant is only in PC Pilot (the AI edition)")
+    if not AiState.master:
+        return Result(False, "The AI assistant is switched off (PC: Settings > AI assistant)")
+    if not AiState.enabled and not CallState.from_pc:
+        return Result(False, "The AI is switched off for the phone (PC: AI tab)")
+    verb, _, rest = (arg or "").strip().partition(":")
+    verb, rest = verb.strip().lower(), rest.strip()
+    if verb in ("", "status"):
+        return Result(True, g.summary())
+    if verb == "show" and rest.lower() in (*guide.DEFAULTS, "suggested"):
+        return Result(True, g.text(rest.lower()) or "(empty)")
+    if verb == "lesson" and rest:
+        return Result(*g.add_lesson(rest))
+    if verb == "update":
+        return Result(*g.update_from_web())
+    return Result(False, GUIDE_USAGE)
 
 
 MEMORY_USAGE = ("usage: memory:list | memory:add:<like|dont|fact>:<note> | memory:forget:<id or words> | memory:clear[:task] | memory:ai:on|off "
@@ -2570,8 +2689,8 @@ ACTIONS = {"screenshot": act_screenshot, "volume": act_volume, "mouse": act_mous
            "select": act_select, "copy": act_copy, "paste": act_paste, "enter": act_enter, "fs": act_fs, "extract": act_extract,
            "overlay": act_overlay, "awake": act_awake, "lid": act_lid, "zip": act_zip, "keys": act_keys, "dest": act_dest, "lock": act_lock,
            "stream": act_stream, "fetch": act_fetch, "cursor": act_cursor, "name": act_name,
-           "quick": act_quick, "quickbar": act_quickbar, "switch": act_switch, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate, "ai": act_ai, "aikey": act_aikey, "memory": act_memory, "backup": act_backup, "type": act_type, "typeat": act_typeat, "typing": act_typing, "scope": act_scope}
-EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate", "ai", "quick", "memory", "backup", "type", "typeat")  # (aikey is lower-cased like any other command)       # argument kept EXACTLY as sent (text, paths, a name)
+           "quick": act_quick, "quickbar": act_quickbar, "switch": act_switch, "drag": act_drag, "git": act_git, "autoupdate": act_autoupdate, "ai": act_ai, "aikey": act_aikey, "memory": act_memory, "backup": act_backup, "type": act_type, "typeat": act_typeat, "typing": act_typing, "scope": act_scope, "scroll": act_scroll, "window": act_window, "app": act_app, "guide": act_guide}
+EXACT_ARG = ("paste", "fs", "extract", "dest", "fetch", "name", "git", "autoupdate", "ai", "quick", "memory", "backup", "type", "typeat", "window", "app", "guide")  # (aikey is lower-cased like any other command)       # argument kept EXACTLY as sent (text, paths, a name)
 
 
 def parse_command(text):
@@ -2613,9 +2732,13 @@ def autostart_command():
     return f'"{exe}" "{os.path.abspath(__file__)}" --minimized'
 
 
+def _autostart_args():
+    return [sys.executable, "--minimized"] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(sys.argv[0] or __file__), "--minimized"]
+
+
 def autostart_get():
     if not IS_WIN:
-        return None
+        return unixdesk.autostart_get(RUN_NAME)
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -2627,7 +2750,7 @@ def autostart_get():
 def autostart_set(on):
     """Returns None on success, or the reason it failed."""
     if not IS_WIN:
-        return "only supported on Windows"
+        return unixdesk.autostart_set(RUN_NAME, _autostart_args(), on)
     import winreg
     try:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
@@ -2690,13 +2813,20 @@ class SystemCursor:
 _INSTANCE_MUTEX = None
 
 
+def open_path(path):
+    if IS_WIN:
+        os.startfile(path)
+    else:
+        unixdesk.open_path(path)
+
+
 def single_instance():
     """True if no other copy of the app runs (two copies would both run every phone command)."""
     global _INSTANCE_MUTEX
     if not IS_WIN:
-        return True
+        return unixdesk.single_instance(CFG_DIR)
     ctypes.set_last_error(0)
-    _INSTANCE_MUTEX = _kernel32.CreateMutexW(None, False, "Local\\" + ED["run"] + ".single-instance")
+    _INSTANCE_MUTEX = _kernel32.CreateMutexW(None, False, "Local\\" + ED["run"] + (".test" if os.environ.get("PCR_CFG_DIR") else "") + ".single-instance")
     return ctypes.get_last_error() != 183                        # ERROR_ALREADY_EXISTS
 
 
@@ -2749,6 +2879,8 @@ ROOM_LEN = 40                  # ~200 random bits: this is the secret that keeps
 
 def default_server():
     """(url, key) typed into project_config.py before building, or ("", "")."""
+    if os.environ.get("PCR_OFFLINE"):                          # the self-test never talks to the shared server
+        return "", ""
     try:
         import project_config as pc
         return str(pc.SUPABASE_URL or "").strip().rstrip("/"), str(pc.SUPABASE_KEY or "").strip()
@@ -2959,7 +3091,14 @@ class App(tk.Tk):
                                    rpm=int(self.cfg.get("ai_rpm", 8) or 0))
         if ED["ai"]:
             AiState.pool = self.key_pool
-        self.ai_ctl = ai.Controller(self.ai_cfg, self.ai_key, self.ai_run_cmd, context=self.ai_context, on_shot=self._ai_on_shot, pool=self.key_pool, memory=self.ai_memory)
+        self.guide = guide.Guide(os.path.join(CFG_DIR, "ai_guide"))
+        self.role_pools = {r: ai.KeyPool(os.path.join(CFG_DIR, f"ai_keys_{r}.json"), rpm=int(self.cfg.get("ai_rpm", 8) or 0)) for r in ("reviewer", "planner")}
+        if ED["ai"]:
+            self.guide.install(APP_VERSION)
+            AiState.guide, AiState.pools = self.guide, self.role_pools
+        self.ai_log_file = None
+        self.ai_ctl = ai.Controller(self.ai_cfg, self.ai_key, self.ai_run_cmd, context=self.ai_context, on_shot=self._ai_on_shot, pool=self.key_pool, memory=self.ai_memory,
+                                    guide=self.guide, pools=self.role_pools, on_log=self._ai_log_line)
         self.ai_ctl.tr.notify = self.ai_pub_ev.set
         if ED["ai"]:
             AiState.ctl = self.ai_ctl
@@ -3094,7 +3233,12 @@ class App(tk.Tk):
             self.log(f"Idle overlay: ON (after {self.overlay_delay} s without activity)\n", "dim")
         self.after(1000, self.housekeeping)
         # start with Windows: keep the registry entry pointing at THIS copy (the exe may have been moved or updated)
-        if IS_WIN:
+        if not IS_WIN:
+            if not os.environ.get("PCR_CFG_DIR"):
+                autostart_set(bool(self.autostart_var.get()))
+        elif os.environ.get("PCR_CFG_DIR"):
+            pass                                                    # a test copy never touches the start-up entry of the real one
+        else:
             if self.autostart_var.get():
                 if autostart_get() != autostart_command():
                     err = autostart_set(True)
@@ -3597,7 +3741,7 @@ class App(tk.Tk):
 
         c = self.card("This PC", p)
         self.autostart_var = tk.BooleanVar(value=bool(self.cfg.get("autostart", True)))
-        self.option_row(c, self.autostart_var, self.save_autostart_setting, f"Start {APP_NAME} when Windows starts",
+        self.option_row(c, self.autostart_var, self.save_autostart_setting, f"Start {APP_NAME} when {'Windows starts' if IS_WIN else 'I sign in'}",
                         "Opens minimized, like Discord.")
 
         c = self.card("About", p)
@@ -3750,7 +3894,7 @@ class App(tk.Tk):
     def open_shots_folder(self):
         os.makedirs(SHOT_DIR, exist_ok=True)
         try:
-            os.startfile(SHOT_DIR)           # Windows only
+            open_path(SHOT_DIR)
         except (AttributeError, OSError) as e:
             self.log(f"[{datetime.now():%H:%M:%S}] Could not open folder: {e}\n", "err")
 
@@ -4904,6 +5048,9 @@ class App(tk.Tk):
 
     def apply_control(self, name, val):
         """A settings change asked for by the phone (runs on the window thread)."""
+        if name == "quit":                                          # (only the self-test sends this)
+            self.on_close()
+            return
         if name == "overlay":
             if val == "on":
                 self.set_overlay(True)
@@ -5052,7 +5199,7 @@ class App(tk.Tk):
 
     def rc_start(self):
         self.rc_host = rchost.RemoteHost(
-            self.rc_target, lambda: bool(self.cfg.get("allow_rc", True)) and IS_WIN, capture_frame, WinInject(), self.rc_run_command,
+            self.rc_target, lambda: bool(self.cfg.get("allow_rc", True)), capture_frame, (WinInject if IS_WIN else PosixInject)(), self.rc_run_command,
             lambda kind, data: self.rc_host_event(kind, data), lambda: self.remote_name or os.environ.get("COMPUTERNAME", "") or "PC")
         self.rc_host.apply()
         self.update_rc_label()
@@ -5779,7 +5926,9 @@ class App(tk.Tk):
     def ai_cfg(self):
         return {"provider": self.cfg.get("ai_provider", "gemini"), "model": self.cfg.get("ai_model") or ("gemma4:e4b" if self.cfg.get("ai_provider") == "ollama" else "gemini-3.8-flash"),
                 "mode": self.cfg.get("ai_mode", "normal"), "max_steps": int(self.cfg.get("ai_steps", 12) or 12), "vision": bool(self.cfg.get("ai_vision", True)),
-                "ollama_url": self.cfg.get("ai_ollama_url") or "http://localhost:11434", "gemini_base": self.cfg.get("ai_base") or None}
+                "ollama_url": self.cfg.get("ai_ollama_url") or "http://localhost:11434", "gemini_base": self.cfg.get("ai_base") or None,
+                "team": bool(self.cfg.get("ai_team", True)), "team_every": bool(self.cfg.get("ai_team_every", False)), "team_rounds": int(self.cfg.get("ai_team_rounds", 4) or 4),
+                "team_models": dict(self.cfg.get("ai_team_models") or {})}
 
     def ai_key(self):
         """A key to talk to Google with (the pool picks the real one for each request); "" if there is none."""
@@ -5800,7 +5949,30 @@ class App(tk.Tk):
             return False, "not a command", None
         if res.ok and res.fs:
             return True, res.fs[1], None
-        return res.ok, res.text, (res.preview if res.ok else None)
+        text_ = res.text
+        head = ai.parse(text)[0]
+        if head in CONTROL_COMMANDS or head in ("type", "typeat"):             # say where the keys and clicks went: the most common mistake is the wrong window
+            try:
+                text_ += f" [front window: {desk.active_title()[:100] or 'none'}]"
+            except Exception:
+                pass
+        return res.ok, text_, (res.preview if res.ok else None)
+
+    AI_LOGS_KEPT = 50
+
+    def _ai_log_line(self, row):
+        """The training log: one file per task on this PC (what was asked, proposed, objected to, run). No pictures. The newest 50 are kept."""
+        try:
+            folder = os.path.join(CFG_DIR, "ai_logs")
+            if "task" in row or self.ai_log_file is None:
+                os.makedirs(folder, exist_ok=True)
+                for old in sorted(f for f in os.listdir(folder) if f.endswith(".jsonl"))[: -(self.AI_LOGS_KEPT - 1)]:
+                    os.remove(os.path.join(folder, old))
+                self.ai_log_file = os.path.join(folder, f"{datetime.now():%Y%m%d_%H%M%S}.jsonl")
+            with open(self.ai_log_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"at": f"{datetime.now():%H:%M:%S}", **row}, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def ai_context(self):
         lines = []
@@ -5998,6 +6170,12 @@ class App(tk.Tk):
         self.ai_thoughts_var = tk.BooleanVar(value=bool(self.cfg.get("ai_show_thoughts", True)))
         ttk.Checkbutton(row3, text="Show thoughts", variable=self.ai_thoughts_var, style="Card.TCheckbutton", command=self.ai_thoughts_toggle).pack(side="left")
         ttk.Button(row3, text="Thoughts & memory...", command=self.ai_memory_dialog).pack(side="right")
+        row4 = ttk.Frame(tab, style="Card.TFrame")
+        row4.pack(fill="x", padx=10, pady=2)
+        self.ai_team_var = tk.BooleanVar(value=self.ai_cfg()["team"])
+        ttk.Checkbutton(row4, text="AI team: a reviewer and a planner must agree before anything is changed", variable=self.ai_team_var, style="Card.TCheckbutton",
+                        command=self.ai_team_toggle).pack(side="left")
+        ttk.Button(row4, text="Team, keys & instructions...", command=self.ai_team_dialog).pack(side="right")
         self.ai_note = self.note(tab, "", pad=(2, 2), indent=10)
         self.ai_log = tk.Text(tab, state="disabled", wrap="word", font=(UI_FONT, 10), relief="flat", borderwidth=0, height=10,
                               background=PAL["card"], foreground=PAL["text"], padx=12, pady=8, spacing1=2, spacing3=2, highlightthickness=0)
@@ -6027,6 +6205,146 @@ class App(tk.Tk):
         self.cfg["ai_show_thoughts"] = bool(self.ai_thoughts_var.get())
         self.save_cfg_now()
         self.ai_shown_ver = -1
+
+    def ai_team_toggle(self):
+        self.cfg["ai_team"] = bool(self.ai_team_var.get())
+        self.save_cfg_now()
+
+    def ai_team_dialog(self):
+        """The reviewer and the planner: their model and their own keys, how strict they are, and the instruction files."""
+        old = getattr(self, "team_win", None)
+        if old is not None and old.winfo_exists():
+            old.lift()
+            return
+        win = self.team_win = tk.Toplevel(self)
+        win.title("AI team")
+        win.geometry("720x640")
+        win.configure(background=PAL["bg"])
+        cfg = self.ai_cfg()
+        body = ttk.Frame(win, style="Card.TFrame")
+        body.pack(fill="both", expand=True, padx=10, pady=10)
+        ttk.Label(body, style="CardMuted.TLabel", justify="left", wraplength=670, text=(
+            "The operator (the model on the AI tab) proposes a step or a short sequence. The reviewer compares its reasoning with the instructions and the screen, the planner "
+            "watches how the task is broken into steps. It runs when both agree; if they cannot, you decide. Each has its own keys and switches between them by itself. "
+            "Without keys of its own a model uses the operator's.")).pack(fill="x", padx=10, pady=(8, 4))
+        model_vars, trees = {}, {}
+
+        def draw():
+            for role, tree in trees.items():
+                sel = tree.selection()
+                tree.delete(*tree.get_children())
+                for r in self.role_pools[role].rows():
+                    tree.insert("", "end", iid=r["id"], text=("\u25B6 " if r["current"] else "   ") + r["label"], values=(r["tail"], r["state"] + (", " + r["detail"] if r["detail"] else ""), r["used"]))
+                if sel and tree.exists(sel[0]):
+                    tree.selection_set(sel[0])
+
+        def again():
+            if win.winfo_exists():
+                draw()
+                win.after(2000, again)
+
+        for role, what in (("reviewer", "checks the thinking"), ("planner", "breaks tasks into steps")):
+            pool = self.role_pools[role]
+            head = ttk.Frame(body, style="Card.TFrame")
+            head.pack(fill="x", padx=10, pady=(8, 2))
+            ttk.Label(head, text=f"{team.LABEL[role]} ({what})", style="Card.TLabel", font=(UI_FONT, 10, "bold")).pack(side="left")
+            mv = model_vars[role] = tk.StringVar(value=(cfg["team_models"].get(role) or ""))
+            ttk.Combobox(head, textvariable=mv, values=("",) + tuple(self.AI_MODELS["ollama" if cfg["provider"] == "ollama" else "gemini"]), width=24).pack(side="right")
+            ttk.Label(head, text="Model (empty = the operator's)", style="CardMuted.TLabel").pack(side="right", padx=6)
+            mid = ttk.Frame(body, style="Card.TFrame")
+            mid.pack(fill="x", padx=10)
+            tree = trees[role] = ttk.Treeview(mid, columns=("key", "state", "used"), height=3, selectmode="browse")
+            for col, title, width in (("#0", "Key", 160), ("key", "Ends with", 80), ("state", "Now", 220), ("used", "Today", 60)):
+                tree.heading(col, text=title)
+                tree.column(col, width=width, stretch=col == "state")
+            tree.pack(side="left", fill="x", expand=True)
+            kb = ttk.Frame(mid, style="Card.TFrame")
+            kb.pack(side="left", padx=(6, 0), anchor="n")
+
+            def act(op, pool=pool, tree=tree):
+                sel = tree.selection()
+                if op == "reset":
+                    msg = pool.reset()[1]
+                elif not sel:
+                    msg = "Click a key in the list first."
+                elif op == "use":
+                    msg = pool.use(sel[0])[1]
+                elif op == "toggle":
+                    msg = pool.set_on(sel[0], next(r["state"] for r in pool.rows() if r["id"] == sel[0]) == "off")[1]
+                elif messagebox.askyesno(APP_NAME, "Remove this key from this PC?", parent=win):
+                    msg = pool.remove(sel[0])[1]
+                else:
+                    return
+                info.config(text=msg)
+                draw()
+            for i, (text, op) in enumerate((("Use now", "use"), ("On / off", "toggle"), ("Remove", "remove"), ("Reset limits", "reset"))):
+                ttk.Button(kb, text=text, width=11, command=lambda o=op, a=act: a(o)).grid(row=i // 2, column=i % 2, padx=1, pady=1)
+            add = ttk.Frame(body, style="Card.TFrame")
+            add.pack(fill="x", padx=10, pady=(2, 0))
+            kv, nv = tk.StringVar(), tk.StringVar()
+            ttk.Label(add, text="New key", style="CardMuted.TLabel").pack(side="left")
+            ttk.Entry(add, textvariable=kv, show="\u2022", width=34).pack(side="left", padx=4)
+            ttk.Label(add, text="Name", style="CardMuted.TLabel").pack(side="left")
+            ttk.Entry(add, textvariable=nv, width=12).pack(side="left", padx=4)
+
+            def add_key(pool=pool, kv=kv, nv=nv):
+                ok, msg = pool.add(kv.get(), nv.get())
+                if ok:
+                    kv.set("")
+                    nv.set("")
+                info.config(text=msg)
+                draw()
+            ttk.Button(add, text="Add key", command=add_key).pack(side="left")
+
+        opt = ttk.Frame(body, style="Card.TFrame")
+        opt.pack(fill="x", padx=10, pady=(12, 2))
+        every = tk.BooleanVar(value=cfg["team_every"])
+        ttk.Checkbutton(opt, text="Check every step, also when the operator only looks (uses more requests)", variable=every, style="Card.TCheckbutton").pack(side="left")
+        rounds = tk.StringVar(value=str(cfg["team_rounds"]))
+        ttk.Spinbox(opt, from_=1, to=10, textvariable=rounds, width=3).pack(side="right")
+        ttk.Label(opt, text="Objections before you decide", style="CardMuted.TLabel").pack(side="right", padx=6)
+
+        ttk.Label(body, text="Instructions", style="Card.TLabel", font=(UI_FONT, 10, "bold")).pack(anchor="w", padx=10, pady=(12, 0))
+        ttk.Label(body, style="CardMuted.TLabel", justify="left", wraplength=670, text=(
+            "Plain text files, read again at the start of every task: edit and save, no restart needed. lessons.md is yours; suggested.md holds what the team proposes, "
+            "and is used only after you move a line to lessons.md.")).pack(fill="x", padx=10)
+        lr = ttk.Frame(body, style="Card.TFrame")
+        lr.pack(fill="x", padx=10, pady=4)
+        lv = tk.StringVar()
+        ttk.Entry(lr, textvariable=lv).pack(side="left", fill="x", expand=True)
+
+        def add_lesson():
+            ok, msg = self.guide.add_lesson(lv.get())
+            if ok:
+                lv.set("")
+            info.config(text=msg)
+        ttk.Button(lr, text="Add lesson", command=add_lesson).pack(side="left", padx=(6, 0))
+        info = ttk.Label(body, text="", style="CardMuted.TLabel", wraplength=670, justify="left")
+
+        def latest():
+            info.config(text="Looking for newer instructions...")
+
+            def work():
+                msg = self.guide.update_from_web()[1]
+                self.after(0, lambda: info.winfo_exists() and info.config(text=msg))
+            threading.Thread(target=work, daemon=True).start()
+
+        def save():
+            self.cfg["ai_team_models"] = {r: v.get().strip() for r, v in model_vars.items() if v.get().strip()}
+            self.cfg["ai_team_every"] = bool(every.get())
+            try:
+                self.cfg["ai_team_rounds"] = max(1, min(10, int(rounds.get())))
+            except ValueError:
+                self.cfg["ai_team_rounds"] = 4
+            self.save_cfg_now()
+            info.config(text="Saved.")
+        foot = ttk.Frame(body, style="Card.TFrame")
+        foot.pack(fill="x", padx=10, pady=6)
+        ttk.Button(foot, text="Open instructions folder", command=lambda: open_path(self.guide.folder)).pack(side="left")
+        ttk.Button(foot, text="Get latest", command=latest).pack(side="left", padx=6)
+        ttk.Button(foot, text="Save", style="Accent.TButton", command=save).pack(side="right")
+        info.pack(fill="x", padx=10, pady=(0, 6))
+        again()
 
     def ai_memory_dialog(self):
         """The AI's notes: see, add, remove. (The AI saves notes itself when you tell it what you like or do not want.)"""
@@ -6267,6 +6585,8 @@ class App(tk.Tk):
             self.cfg["ai_steps"] = 12
         try:
             self.key_pool.set_rpm(int(self.ai_rpm_var.get()))
+            for p in self.role_pools.values():
+                p.set_rpm(self.key_pool.rpm)
             self.cfg["ai_rpm"] = self.key_pool.rpm
         except ValueError:
             pass
@@ -6624,7 +6944,7 @@ class App(tk.Tk):
     def zip_open_folder(self):
         os.makedirs(self.zip_dir, exist_ok=True)
         try:
-            os.startfile(self.zip_dir)                       # Windows only
+            open_path(self.zip_dir)
         except (AttributeError, OSError) as e:
             self.log(f"[{datetime.now():%H:%M:%S}] Could not open folder: {e}\n", "err")
 
@@ -7203,9 +7523,44 @@ class App(tk.Tk):
 def main():
     if not single_instance():
         if "--minimized" not in sys.argv:             # a second copy would run every phone command twice
-            _user32.MessageBoxW(None, f"{APP_NAME} is already running.\n\nLook for it in the taskbar.", APP_NAME, 0x40)
+            if IS_WIN:
+                _user32.MessageBoxW(None, f"{APP_NAME} is already running.\n\nLook for it in the taskbar.", APP_NAME, 0x40)
+            else:
+                print(f"{APP_NAME} is already running.")
         sys.exit(0)
+    if not IS_WIN:
+        unixdesk.prepare()
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     App().mainloop()
+
+
+def selftest():
+    """--selftest <file>: open the real window, run a few harmless commands through the normal road, write what happened to the file and quit.
+    The build runs this with every packed app on Windows, macOS and Linux (with PCR_CFG_DIR and PCR_OFFLINE set)."""
+    out = sys.argv[sys.argv.index("--selftest") + 1]
+    app, rows = App(), []
+
+    def work():
+        try:
+            time.sleep(2)
+            for cmd in ("display:info", "mouse:30%,40%", "scroll:down:1", "scope:on", "scope:grid:4x3", "screenshot", "scope:zoom", "scope:off", "window:list", "awake:on", "awake:off"):
+                ok, text, png = app.ai_run_cmd(cmd)
+                rows.append({"cmd": cmd, "ok": ok, "text": text[:300], "picture": len(png or b"")})
+            before = clipboard_get_text()
+            clipboard_set_text("self-test \u00e9")
+            rows.append({"cmd": "(clipboard)", "ok": clipboard_get_text() == "self-test \u00e9", "text": "", "picture": 0})
+            if before:
+                clipboard_set_text(before)
+        except Exception as e:
+            rows.append({"cmd": "(error)", "ok": False, "text": repr(e), "picture": 0})
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump({"app": APP_NAME, "version": APP_VERSION, "build": BUILD, "system": sys.platform, "rows": rows}, f, indent=1)
+        app.events.put(("ctl", None, ("quit", None)))
+    threading.Thread(target=work, daemon=True).start()
+    app.after(90000, app.destroy)
+    app.mainloop()
+    return 0 if rows and all(r["ok"] for r in rows) else 1
 
 
 if __name__ == "__main__":

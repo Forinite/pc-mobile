@@ -67,7 +67,7 @@ class ScopeWindow:
 
     def apply(self, snap):
         """Show / hide / redraw to match the scope's state."""
-        if not snap["on"]:
+        if not snap["on"] or not IS_WIN:                     # macOS / Linux: no click-through window, the scope is drawn into the screenshot instead (unixdesk.draw_scope)
             self._destroy()
             return
         if self.win is None:

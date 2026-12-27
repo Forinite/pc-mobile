@@ -1,0 +1,100 @@
+name: Build installers
+# Windows (.exe setup), Linux (.deb and .tar.gz) and macOS (.dmg for Apple and Intel chips), for PC Pilot and PC Remote.
+# Every packed app is started once on its own system (--selftest) before it is put into an installer.
+on:
+  push:
+    paths: ['pc/**', 'installer/**', 'guide/**', 'tests/**', '.github/workflows/build-installers.yml']
+  workflow_dispatch:
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: for t in ai aikeys backup cmds mcp memory quick scope team typer; do python tests/test_$t.py; done
+
+  build:
+    needs: tests
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04, macos-15, macos-15-intel]
+        app: [pilot, remote]
+        include:
+          - { app: pilot, exe: PCPilot, name: PC Pilot, src: pc_pilot.py }
+          - { app: remote, exe: PCRemote2, name: PC Remote 2, src: pc_app.py }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run: { shell: bash }
+    env: { EXE: '${{ matrix.exe }}', NAME: '${{ matrix.name }}', PYTHONUTF8: '1' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb openbox xclip xsel wmctrl xdotool
+      - run: pip install pyinstaller pillow
+      - if: runner.os != 'Windows'
+        run: pip install mss pynput certifi
+      - run: python pc/stamp_build.py
+      - name: Version
+        run: echo "VER=$(cd pc && PCR_EDITION=${{ matrix.app }} python -c 'import edition; print(edition.current()["version"])')" >> "$GITHUB_ENV"
+      - name: Pack
+        working-directory: pc
+        run: |
+          EXTRA=""
+          if [ "$RUNNER_OS" != Windows ]; then EXTRA="--hidden-import unixdesk --collect-submodules pynput --collect-submodules mss --collect-data certifi"; fi
+          if [ "$RUNNER_OS" = macOS ]; then EXTRA="$EXTRA --osx-bundle-identifier com.forinite.$(echo $EXE | tr '[:upper:]' '[:lower:]')"; fi
+          ICON=icon.ico; if [ "$RUNNER_OS" != Windows ]; then ICON=../assets/icon-512.png; fi
+          pyinstaller --noconfirm --onedir --windowed --name "$EXE" --icon "$ICON" $EXTRA ${{ matrix.src }}
+          pyinstaller --noconfirm --onefile --console --name PCMCP mcp_stdio.py
+      - name: Self-test of the packed app
+        env: { PCR_OFFLINE: '1' }
+        run: |
+          export PCR_CFG_DIR="$PWD/selftest-cfg"
+          BIN="pc/dist/$EXE/$EXE"; [ "$RUNNER_OS" = macOS ] && BIN="pc/dist/$EXE.app/Contents/MacOS/$EXE"
+          CODE=0
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1280x800x24" bash -c "openbox & sleep 2; timeout 120 '$BIN' --selftest selftest.json" || CODE=$?
+          else
+            "$BIN" --selftest selftest.json || CODE=$?
+          fi
+          cat selftest.json || true
+          if [ "$RUNNER_OS" = macOS ]; then test -s selftest.json && ! grep -q '(error)' selftest.json; else exit $CODE; fi
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        run: |
+          ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          [ -f "$ISCC" ] || choco install innosetup -y --no-progress
+          MSYS_NO_PATHCONV=1 "$ISCC" "/DAppName=$NAME" "/DExe=$EXE" "/DVersion=$VER" "/DBuild=$GITHUB_RUN_NUMBER" "/DAppId=$(echo $EXE | tr '[:upper:]' '[:lower:]')" installer\\windows.iss
+      - name: Install it and run it once (Windows)
+        if: runner.os == 'Windows'
+        env: { PCR_OFFLINE: '1' }
+        run: |
+          MSYS_NO_PATHCONV=1 "./out/$EXE-Setup-$VER-windows.exe" /VERYSILENT /SUPPRESSMSGBOXES /DIR="C:\\pcr-test"
+          PCR_CFG_DIR="$PWD/installed-cfg" /c/pcr-test/$EXE.exe --selftest installed.json
+          test -f /c/pcr-test/PCMCP.exe
+          MSYS_NO_PATHCONV=1 /c/pcr-test/unins000.exe /VERYSILENT /SUPPRESSMSGBOXES
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        env: { PCR_OFFLINE: '1' }
+        run: |
+          bash installer/linux.sh "$EXE" "$NAME" "$VER" "$GITHUB_RUN_NUMBER"
+          sudo apt-get install -y ./out/$EXE-$VER-linux-amd64.deb
+          PKG=$(echo $EXE | tr '[:upper:]' '[:lower:]')
+          PCR_CFG_DIR="$PWD/installed-cfg" xvfb-run -a -s "-screen 0 1280x800x24" bash -c "openbox & sleep 2; timeout 120 $PKG --selftest installed.json"
+          mkdir t && tar -C t -xzf out/$EXE-$VER-linux-x86_64.tar.gz && t/$PKG/install.sh && test -x ~/.local/bin/$PKG && t/$PKG/install.sh --remove
+      - name: macOS disk image
+        if: runner.os == 'macOS'
+        run: bash installer/macos.sh "$EXE" "$NAME" "$VER" "$GITHUB_RUN_NUMBER" "$(uname -m)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.exe }}-${{ matrix.os }}
+          path: out/*
+          if-no-files-found: error

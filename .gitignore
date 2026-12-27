@@ -4,3 +4,4 @@ dist/
 local.properties
 __pycache__/
 *.spec
+out/

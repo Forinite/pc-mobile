@@ -18,7 +18,13 @@ CFG_DIRS = {"pilot": "PCPilot", "remote": "PCRemote2"}
 
 def find_settings(edition=None, appdata=None):
     """-> (port, token) from the app's config file, or (None, None)."""
-    base = appdata or os.environ.get("APPDATA") or os.path.expanduser("~")
+    if sys.platform == "win32":
+        own = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":                              # (the same folders as unixdesk.cfg_base)
+        own = os.path.expanduser("~/Library/Application Support")
+    else:
+        own = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    base = appdata or own
     for ed in ([edition] if edition else ["pilot", "remote"]):
         try:
             with open(os.path.join(base, CFG_DIRS[ed], "config.json"), "r", encoding="utf-8") as f:

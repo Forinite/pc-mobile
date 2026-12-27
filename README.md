@@ -54,6 +54,35 @@ For Ollama: install Ollama, run `ollama pull gemma4:e4b`, then pick *Ollama (thi
 
 **What this does not protect against:** the AI can click. If it is allowed to click and the model is fooled or wrong, a click on the wrong button is a click on the wrong button. Watch the first runs, keep the default mode, and do not leave passwords or private pages open while it works. "Never ask" mode removes the safety net.
 
+## v0.24 additions (PC Remote 2 v0.22 / PC Pilot 1.4)
+
+**Installers for Windows, Linux and macOS.** The "Build installers" workflow makes them for both apps; download them from the run's Artifacts.
+
+| System | File | Install |
+|---|---|---|
+| Windows 10/11 | `...-Setup-...-windows.exe` | Run it. No administrator rights needed. Not signed, so SmartScreen may ask: More info > Run anyway. |
+| Ubuntu / Debian | `...-linux-amd64.deb` | `sudo apt install ./file.deb` |
+| Other Linux | `...-linux-x86_64.tar.gz` | Unpack, then `./install.sh` (remove: `./install.sh --remove`) |
+| macOS 11+ | `...-macos-arm64.dmg` (Apple chip), `...-macos-x86_64.dmg` (Intel) | Follow READ ME FIRST in the disk image: allow the app, then allow Screen Recording and Accessibility. |
+
+Windows only: idle overlay, local input lock, "lid closed", hiding the pointer, and automatic sharing of copied text. On Linux an X11 (Xorg) session is needed.
+
+**AI team (PC Pilot).** Three models instead of one, each with its own API keys and, if you like, its own model:
+- *Operator*: thinks and proposes one command or a short sequence.
+- *Reviewer*: compares that reasoning with the instructions and with what the screen shows, and at the end checks that the task is really done.
+- *Planner*: breaks the task into checkable steps, and watches the order and size of the operator's steps.
+
+A sequence that touches the PC runs only when both agree. If they object, the operator has to improve it; after 4 objections in a row you decide. Only looking needs no agreement
+(there is an option to check every step). Their agreement never replaces your own approval. Settings: AI tab > *Team, keys & instructions*. A model without its own keys uses the operator's.
+Requests: about 1 for the plan, 1 per operator turn, 2 per checked sequence and 1 at the end. Keys from the same Google project share one limit.
+
+**Instructions you can change without a rebuild.** Text files in `ai_guide` in the settings folder: `operator.md`, `reviewer.md`, `planner.md`, `recipes.md` and `lessons.md`. They are read again at the
+start of every task. *Get latest* downloads newer texts from `guide/guide.json` on the main branch and keeps the files you edited. `suggested.md` collects lessons the team proposes; they count only after you
+move them to `lessons.md`. From the phone: `guide:status`, `guide:show:<name>`, `guide:lesson:<text>`, `guide:update`. What the team did is logged in `ai_logs` (last 50 tasks, on this PC only).
+To change the standard texts in the project: edit `pc/guide.py`, then run `python pc/guide.py`.
+
+**New commands** (phone, AI and MCP): `window:list|active|focus|wait|close`, `app:open|find:<name>`, `scroll:up|down|left|right[:n]`. Mouse and keyboard results now say which window is in front.
+
 ## v0.23 additions (PC Remote 2 v0.21 / PC Pilot 1.3)
 
 **The AI is now optional.** In PC Pilot the AI is OFF until you tick **Settings > Turn the AI assistant on**. Off: no AI tab, no floating icon, the phone's AI tab says "switched off on the PC" and the AI cannot do anything. The **floating AI icon is a second, separate option** (AI tab). `switch:assistant:on|off` does the same from the phone.

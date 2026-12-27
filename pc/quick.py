@@ -272,7 +272,7 @@ def open_item(item):
         if IS_WIN:
             os.startfile(target)                                   # noqa: S606  (a folder the shortcut points at, opened in Explorer)
         else:
-            subprocess.Popen(["xdg-open", target])
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", target])
         return True, f"Opened folder {target}"
     if kind == "terminal":
         cwd = target if target else os.path.expanduser("~")
@@ -286,6 +286,12 @@ def open_item(item):
             else:
                 subprocess.Popen(["cmd.exe", "/k"], cwd=cwd, creationflags=0x00000010)      # CREATE_NEW_CONSOLE
         else:
-            return False, "terminals are only opened on Windows"
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", "-a", "Terminal", cwd])
+            else:
+                term = next((t for t in ("x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm") if shutil.which(t)), None)
+                if not term:
+                    return False, "no terminal program was found"
+                subprocess.Popen([term], cwd=cwd, start_new_session=True)
         return True, f"Opened a terminal in {cwd}"
     return False, "unknown shortcut type"

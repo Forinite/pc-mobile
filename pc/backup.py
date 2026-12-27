@@ -49,7 +49,7 @@ def _text(n):
 SETTINGS = {
     "allow_fs": _bool, "allow_extract": _bool, "allow_git": _bool, "allow_zip": _bool, "allow_fetch": _bool, "allow_rc": _bool,
     "share_clip": _bool, "qbar_on": _bool, "au_watch_on": _bool, "autostart": _bool, "cursor_hide": _bool,
-    "ai_enabled": _bool, "ai_phone": _bool, "ai_float": _bool, "ai_show_thoughts": _bool, "ai_memory_write": _bool, "ai_vision": _bool,
+    "ai_enabled": _bool, "ai_phone": _bool, "ai_float": _bool, "ai_show_thoughts": _bool, "ai_memory_write": _bool, "ai_vision": _bool, "ai_team": _bool, "ai_team_every": _bool,
     "ai_mode": _one_of("strict", "normal", "free"), "ai_provider": _one_of("gemini", "ollama"),
     "ai_model": _text(80), "ai_steps": _int(1, 60), "ai_rpm": _int(0, 600),
     "type_delay_ms": _int(0, 1000), "au_wait": _int(0, 3600), "lock_idle": _int(0, 100000),

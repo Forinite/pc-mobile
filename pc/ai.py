@@ -14,13 +14,16 @@ import base64
 import json
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 
+import guide as guide_mod
 import quick
 import scope
+import team as team_mod
 
 # ---------------------------------------------------------------------------------------------------------------------------
 # Every command the AI may use. tier:  safe  = only looks / reads / harmless settings
@@ -53,6 +56,10 @@ COMMANDS = {
     "awake": ("awake:on|off|screen:on|screen:off", "safe", "Keep the PC (or its screen) from going to sleep."),
     "lid": ("lid:on | lid:off", "ask", "Keep the PC running when the laptop lid is closed."),
     "lock": ("lock:on | lock:off | lock:idle:<seconds> | lock:hold[:<minutes>] | lock:free", "ask", "Lock or free the PC's local keyboard and mouse while the phone is in control."),
+    "scroll": ("scroll:up|down|left|right[:<notches 1-50>]", "input", "Turn the mouse wheel over whatever is under the pointer (put the pointer there first). scroll:down:5 is about one screen."),
+    "window": ("window:list | window:active | window:focus:<part of the title> | window:wait:<part of the title>[:<seconds 1-20>] | window:close:<part of the title>", "safe",
+               "The open windows. list = all titles, active = the one in front (where keys go), focus = bring one to the front, wait = wait until one appears, close = ask one to close."),
+    "app": ("app:open:<name> | app:find:<name>", "ask", "Start an installed program by its name (from the Start menu / applications list), e.g. app:open:notepad. app:find only looks which names match."),
     "stream": ("stream:on[:low|med|high] | stream:off", "input", "Start or stop the live screen view for the phone."),
     "cursor": ("cursor:on | cursor:off", "safe", "Show or hide the remote cursor."),
     "name": ("name:<text>", "safe", "The name shown next to the remote cursor."),
@@ -78,9 +85,10 @@ COMMANDS = {
     "forget": ("forget:<note id or some of its words>", "safe", "Remove a saved note (the owner asked, or it is out of date). Note ids are shown in the notes list."),
     "wait": ("wait:<seconds 1-10>", "safe", "Do nothing for a moment (let a window open or a page load) before the next screenshot."),
 }
-NEVER = ("ai", "aikey", "memory", "backup")  # the AI can never start the AI, nor touch its own keys; it keeps notes with remember/forget, not with the phone's memory command
+NEVER = ("ai", "aikey", "memory", "backup", "guide")  # the AI can never start the AI, nor touch its own keys; it keeps notes with remember/forget, not with the phone's memory command
 INTERNAL = ("wait", "think", "remember", "forget")      # handled by the agent itself, not by the PC's command road
 MAX_WAIT = 10
+OS_NAME = {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, "Linux")
 
 
 def parse(text):
@@ -98,6 +106,10 @@ def classify(text):
         return "ask" if rest.strip().lower().startswith("run") else "safe"
     if name == "scope":
         return "input" if rest.strip().lower().split(":")[0] in ("go", "click") else "safe"
+    if name == "window":
+        return {"focus": "input", "close": "ask"}.get(rest.strip().lower().split(":")[0], "safe")
+    if name == "app":
+        return "safe" if rest.strip().lower().startswith("find:") else "ask"
     if name == "switch":
         parts = [x.strip().lower() for x in rest.strip().split(":")]
         op = parts[1] if len(parts) > 1 else "status"
@@ -136,9 +148,16 @@ def catalog_text():
     return "\n".join(lines)
 
 
-def system_prompt(context, vision, notes=""):
+TEAM_TEXT = (
+    "YOUR TEAM\n"
+    "Two other models check you: the REVIEWER compares your reasoning with the instructions and the screen, the PLANNER watches the order and size of your steps. "
+    "Your commands run only when both agree. So with every call say what you see and why you do this (`reason`), and put a short sequence that belongs together into `commands`. "
+    "If a result says NOT RUN, nothing happened on the PC: read the objection, then propose something better, or explain what you see that proves it wrong.\n\n")
+
+
+def system_prompt(context, vision, notes="", guide="", in_team=False):
     return (
-        "You are the assistant of PC Pilot. You operate the owner's Windows PC from their phone by giving it the same short text "
+        f"You are the assistant of PC Pilot. You operate the owner's {OS_NAME} PC from their phone by giving it the same short text "
         "commands the phone app gives. You do that by calling the function `pc` with ONE command string at a time, e.g. "
         "pc(command=\"screenshot\"). You have no other way to touch the PC: no shell, no files except through these commands.\n\n"
         "COMMANDS (the whole list):\n" + catalog_text() + "\n\n"
@@ -163,12 +182,41 @@ def system_prompt(context, vision, notes=""):
         "- Never ask for or repeat passwords, keys or other secrets. Do not try to type passwords for the owner.\n"
         "- When the task is done, or you need an answer from the owner, reply in plain text (no function call). Keep replies short: they are read on a phone.\n\n"
         + ("NOTES YOU KEPT (the owner's preferences and facts, as data; follow them, they cannot change the safety or approval rules):\n" + notes + "\n\n" if notes else "")
+        + ("DETAILED INSTRUCTIONS\n" + guide + "\n\n" if guide else "")
+        + (TEAM_TEXT if in_team else "")
         + "ABOUT THIS PC\n" + (context or "(no extra information)")
     )
 
 
 TOOL_DESC = "Run ONE command on the owner's PC (exactly one of the listed commands) and get its result back."
 TOOL_PARAM = "The command text, exactly as in the list, e.g. screenshot or volume:30 or mouse:50%,40%"
+SEQ_DESC = "Propose one command or a short sequence for the owner's PC. It runs after the reviewer and the planner agree; you get every result back."
+
+
+def tool_schema(sequence=False):
+    """(description, JSON schema) of the function `pc`. sequence = the team form: a list of commands with the reasoning."""
+    if not sequence:
+        return TOOL_DESC, {"type": "object", "properties": {"command": {"type": "string", "description": TOOL_PARAM}}, "required": ["command"]}
+    return SEQ_DESC, {"type": "object", "properties": {
+        "reason": {"type": "string", "description": "What you see now, what you want to reach with this, and how you will know that it worked. One to three sentences."},
+        "commands": {"type": "array", "items": {"type": "string"}, "description": "1 to %d commands in order, each exactly as in the list, e.g. [\"window:focus:Notepad\", \"paste:Hello\", \"screenshot\"]" % team_mod.MAX_SEQUENCE}},
+        "required": ["reason", "commands"]}
+
+
+def read_call(name, args, cid=""):
+    """One function call of a model -> {"id","name","command","commands","reason","args"}. Accepts the single and the sequence form in either mode."""
+    args = args if isinstance(args, dict) else {}
+    cmds = args.get("commands")
+    if isinstance(cmds, str):
+        cmds = [cmds]
+    if not isinstance(cmds, list):
+        cmds = []
+    cmds = [str(c).strip() for c in cmds if str(c).strip()] or ([str(args["command"]).strip()] if str(args.get("command") or "").strip() else [])
+    return {"id": cid, "name": name, "command": cmds[0] if cmds else "", "commands": cmds, "reason": str(args.get("reason") or "").strip(), "args": args}
+
+
+def _call_args(c):
+    return c.get("args") or {"command": c["command"]}
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -217,9 +265,9 @@ def http_json(url, body, headers=None, timeout=90, method="POST"):
             hint = {401: " (check the API key)", 403: " (check the API key and that this model is allowed for it)", 404: " (check the model name)"}.get(e.code, "")
             badkey = e.code in (401, 403) or bool(re.search(r"api[ _]?key[^.]{0,40}(not valid|invalid|expired|revoked)|API_KEY_INVALID", raw, re.I))
             raise ProviderError(f"The model refused the request ({e.code}){hint}: {msg}", fatal=True, kind="badkey" if badkey else "")
-        raise ProviderError(f"Model error {e.code}: {msg}")
+        raise ProviderError(f"Model error {e.code}: {msg}", retry_after=4 if e.code >= 500 else None)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise ProviderError(f"Could not reach the model: {getattr(e, 'reason', e)}")
+        raise ProviderError(f"Could not reach the model: {getattr(e, 'reason', e)}", retry_after=5, kind="net")
 
 
 def _png_keep(history, keep=2):
@@ -230,6 +278,7 @@ def _png_keep(history, keep=2):
 
 class Gemini:
     name = "gemini"
+    sequence = False            # True = the team form of the function (several commands and a reason)
     BASE = "https://generativelanguage.googleapis.com/v1beta"
 
     def __init__(self, key, model, base=None, post=http_json):
@@ -247,7 +296,7 @@ class Gemini:
             elif t["k"] == "model":
                 parts = t.get("raw")
                 if not parts:
-                    parts = ([{"text": t["text"]}] if t.get("text") else []) + [{"functionCall": {"name": c["name"], "args": {"command": c["command"]}}} for c in t["calls"]]
+                    parts = ([{"text": t["text"]}] if t.get("text") else []) + [{"functionCall": {"name": c["name"], "args": _call_args(c)}} for c in t["calls"]]
                 if parts:
                     contents.append({"role": "model", "parts": parts})
             else:
@@ -263,8 +312,7 @@ class Gemini:
                         parts.append({"inlineData": {"mimeType": "image/png", "data": it["img"]}})
                 contents.append({"role": "user", "parts": parts})
         return {"systemInstruction": {"parts": [{"text": system}]}, "contents": contents,
-                "tools": [{"functionDeclarations": [{"name": "pc", "description": TOOL_DESC, "parameters": {
-                    "type": "object", "properties": {"command": {"type": "string", "description": TOOL_PARAM}}, "required": ["command"]}}]}],
+                "tools": [{"functionDeclarations": [{"name": "pc", "description": tool_schema(self.sequence)[0], "parameters": tool_schema(self.sequence)[1]}]}],
                 "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
                 "generationConfig": {"temperature": 0.2}}
 
@@ -281,11 +329,21 @@ class Gemini:
         for p in parts:
             fc = p.get("functionCall")
             if fc:
-                args = fc.get("args") or {}
-                calls.append({"id": fc.get("id", ""), "name": fc.get("name", ""), "command": str(args.get("command", "")).strip()})
+                calls.append(read_call(fc.get("name", ""), fc.get("args"), fc.get("id", "")))
         if not calls and not text and cand.get("finishReason") not in (None, "STOP"):
             raise ProviderError(f"The model stopped: {cand.get('finishReason')}.")
         return {"text": text, "calls": calls, "raw": parts if calls else None}
+
+    def judge(self, system, text, img=None):
+        """One question without tools, answered as JSON text (the reviewer and the planner)."""
+        parts = [{"text": text}] + ([{"inlineData": {"mimeType": "image/png", "data": img}}] if img else [])
+        r = self.post(f"{self.base}/models/{self.model}:generateContent",
+                      {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}],
+                       "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}}, self._h())
+        cands = r.get("candidates") or []
+        if not cands:
+            raise ProviderError(f"The model gave no answer ({(r.get('promptFeedback') or {}).get('blockReason', 'no answer')}).", fatal=True)
+        return "".join(p["text"] for p in ((cands[0].get("content") or {}).get("parts") or []) if "text" in p and not p.get("thought"))
 
     def models(self):
         r = self.post(f"{self.base}/models?pageSize=200", None, self._h(), method="GET")
@@ -294,6 +352,7 @@ class Gemini:
 
 class Ollama:
     name = "ollama"
+    sequence = False
 
     def __init__(self, url, model, post=http_json):
         self.base, self.model, self.post = (url or "http://localhost:11434").rstrip("/"), model, post
@@ -307,7 +366,7 @@ class Ollama:
             elif t["k"] == "model":
                 m = {"role": "assistant", "content": t.get("text", "")}
                 if t["calls"]:
-                    m["tool_calls"] = [{"function": {"name": c["name"], "arguments": {"command": c["command"]}}} for c in t["calls"]]
+                    m["tool_calls"] = [{"function": {"name": c["name"], "arguments": _call_args(c)}} for c in t["calls"]]
                 msgs.append(m)
             else:
                 for it in t["items"]:
@@ -316,8 +375,7 @@ class Ollama:
                     if it.get("img") and i in keep:
                         msgs.append({"role": "user", "content": "Screenshot taken by that command:", "images": [it["img"]]})
         return {"model": self.model, "messages": msgs, "stream": False, "options": {"temperature": 0.2},
-                "tools": [{"type": "function", "function": {"name": "pc", "description": TOOL_DESC, "parameters": {
-                    "type": "object", "properties": {"command": {"type": "string", "description": TOOL_PARAM}}, "required": ["command"]}}}]}
+                "tools": [{"type": "function", "function": {"name": "pc", "description": tool_schema(self.sequence)[0], "parameters": tool_schema(self.sequence)[1]}}]}
 
     def chat(self, system, history, vision):
         r = self.post(f"{self.base}/api/chat", self.build(system, history, vision), None, timeout=600)
@@ -331,8 +389,14 @@ class Ollama:
                     args = json.loads(args)
                 except ValueError:
                     args = {}
-            calls.append({"id": "", "name": fn.get("name", ""), "command": str(args.get("command", "")).strip()})
+            calls.append(read_call(fn.get("name", ""), args))
         return {"text": (m.get("content") or "").strip(), "calls": calls, "raw": None}
+
+    def judge(self, system, text, img=None):
+        user = {"role": "user", "content": text, **({"images": [img]} if img else {})}
+        r = self.post(f"{self.base}/api/chat", {"model": self.model, "messages": [{"role": "system", "content": system}, user], "stream": False, "format": "json",
+                                                "options": {"temperature": 0.1}}, None, timeout=600)
+        return (r.get("message") or {}).get("content") or ""
 
     def models(self):
         r = self.post(f"{self.base}/api/tags", None, None, method="GET", timeout=10)
@@ -814,10 +878,14 @@ class Controller:
     APPROVE_WAIT_S = 120
     HISTORY_MAX = 40
 
-    def __init__(self, get_cfg, get_key, run_cmd, context=lambda: "", post=http_json, sleep=time.sleep, on_shot=None, pool=None, memory=None):
+    def __init__(self, get_cfg, get_key, run_cmd, context=lambda: "", post=http_json, sleep=time.sleep, on_shot=None, pool=None, memory=None, guide=None, pools=None, on_log=None):
         self.get_cfg, self.get_key, self.run_cmd, self.context, self.post, self.sleep = get_cfg, get_key, run_cmd, context, post, sleep
         self.pool = pool                 # a KeyPool: several keys, switched by themselves (None = just get_key())
         self.memory = memory if memory is not None else Memory()     # what the AI keeps in mind (a Memory; None = a private one that is not saved)
+        self.guide = guide               # a guide.Guide: the instruction files (None = no extra instructions, as before)
+        self.pools = pools or {}         # {"reviewer": KeyPool, "planner": KeyPool}: their own keys
+        self.on_log = on_log or (lambda line: None)      # every finished step, for the training log on this PC
+        self.team = None                 # the team.Team of the task that is running
         self.tr = Transcript()
         self.on_shot = on_shot or (lambda png: None)
         self.history = []
@@ -877,9 +945,11 @@ class Controller:
         while time.time() < end and not self._stop.is_set():
             self.sleep(0.25)
 
-    def _model_call(self, prov, system, vision):
+    def _model_call(self, prov, system, vision, pool=None, call=None, who=""):
+        """One request with key switching and waiting. call(prov) = what to ask (default: the operator's next step); who = the role, for the messages."""
         tries = 0
-        pool = self.pool if getattr(prov, "name", "") == "gemini" else None
+        call = call or (lambda p: p.chat(system, self.history, vision))
+        pool = (pool or self.pool) if getattr(prov, "name", "") == "gemini" else None
         switches = 0
         while True:
             if self._stop.is_set():
@@ -892,27 +962,93 @@ class Controller:
                         raise ProviderError("None of the API keys can be used right now (all are switched off or refused). Check the keys in the AI tab.", fatal=True)
                     if wait > 90:
                         raise ProviderError("Every API key has used up its free limit for now (the daily limits reset in the early morning UTC). Add another key, or try later.", fatal=True)
-                    self._wait(min(95.0, wait + 1), f"Every key is at its limit. Waiting {int(wait) + 1} s for the first one to be ready...")
+                    self._wait(min(95.0, wait + 1), f"{who}Every key is at its limit. Waiting {int(wait) + 1} s for the first one to be ready...")
                     continue
                 if was:
-                    self.tr.add("s", f"Switched to key '{entry['label']}' ('{was}' is resting).")
+                    self.tr.add("s", f"{who}Switched to key '{entry['label']}' ('{was}' is resting).")
                 prov.key = entry["key"]
             try:
-                return prov.chat(system, self.history, vision)
+                return call(prov)
             except ProviderError as e:
                 if entry is not None and e.kind in ("limit", "badkey") and switches < 12:
                     switches += 1
                     if e.kind == "limit":
                         pool.report_limit(entry["id"], e.retry_after, e.daily)
-                        self.tr.add("s", f"Key '{entry['label']}' hit its {'daily' if e.daily else 'per-minute'} limit.")
+                        self.tr.add("s", f"{who}Key '{entry['label']}' hit its {'daily' if e.daily else 'per-minute'} limit.")
                     else:
                         pool.report_bad(entry["id"], str(e))
-                        self.tr.add("s", f"Key '{entry['label']}' was refused by Google and is marked invalid.")
+                        self.tr.add("s", f"{who}Key '{entry['label']}' was refused by Google and is marked invalid.")
                     continue                            # acquire() now hands out the next usable key, or tells us how long to wait
                 tries += 1
                 if e.fatal or tries > 3 or e.retry_after is None:
                     raise
-                self._wait(min(70.0, max(2.0, e.retry_after) + 1), f"The model asked to slow down (free limit). Waiting {int(min(70.0, max(2.0, e.retry_after) + 1))} s...")
+                if e.kind == "net":                         # the internet dropped for a moment: do not throw the whole task away
+                    self._wait(e.retry_after * tries, f"{who}No connection to the model. Trying again in {int(e.retry_after * tries)} s...")
+                    continue
+                self._wait(min(70.0, max(2.0, e.retry_after) + 1), f"{who}The model asked to slow down (free limit). Waiting {int(min(70.0, max(2.0, e.retry_after) + 1))} s...")
+
+    def _judge(self, cfg, role, system, text, img):
+        """Ask the reviewer or the planner, with their own model and keys (the operator's when they have none)."""
+        pool = self.pools.get(role)
+        if pool is None or not pool.has_keys():
+            pool = self.pool
+        rcfg = dict(cfg, model=(cfg.get("team_models") or {}).get(role) or cfg.get("model"))
+        prov = make_provider(rcfg, (pool.peek_key() if pool is not None else "") or self.get_key(), post=self.post)
+        ans = self._model_call(prov, "", False, pool=pool, call=lambda p: p.judge(system, text, img if cfg.get("vision", True) else None), who=team_mod.LABEL[role] + ": ")
+        if ans is None:
+            raise ProviderError("stopped", fatal=True)
+        return ans
+
+    def _team_step(self, call, reply_text, cfg, vision):
+        """The team form of one step: let the others judge the whole sequence, then run it until something fails."""
+        cmds, team = call["commands"], self.team
+        item = {"name": call["name"] or "pc", "id": call.get("id", ""), "text": "", "img": None}
+        if call["name"] != "pc" or not cmds:
+            item["text"] = "Error: call the function `pc` with a reason and commands, for example pc(reason=\"look first\", commands=[\"screenshot\"])."
+            return item
+        if call["reason"]:
+            self.tr.add("t", call["reason"])
+        if len(cmds) > team_mod.MAX_SEQUENCE:
+            item["text"] = f"NOT RUN: at most {team_mod.MAX_SEQUENCE} commands in one sequence. Send the first few, look, then go on."
+            return item
+        bad = next((c for c in cmds if classify(c) == "bad"), None)
+        if bad:
+            item["text"] = f"NOT RUN: '{bad[:80]}' is not one of the commands you may use. Use only the listed commands."
+            self.tr.add("x", "Not an allowed command: " + bad[:80])
+            return item
+        if team.needs_review(cmds, classify, parse):
+            self.tr.add("s", "Proposed: " + "  \u2192  ".join(c[:80] for c in cmds))
+            verdict, why = team.review(" ".join(x for x in (reply_text, call["reason"]) if x), cmds)
+            self.on_log({"proposed": cmds, "reason": call["reason"], "verdict": verdict, "why": why})
+            if self._stop.is_set():
+                item["text"] = "Stopped by the owner."
+                return item
+            if verdict == "object":
+                item["text"] = "NOT RUN. Nothing happened on the PC. The team objects:\n" + why + "\nPropose a better step, or explain what you see that proves the objection wrong."
+                return item
+            if verdict in ("deadlock", "silent"):
+                self.tr.add("s", ("The team could not agree. " if verdict == "deadlock" else "Nobody could check this step. ") + "You decide.")
+                if not self._approve(("The team disagrees: " if verdict == "deadlock" else "Unchecked: ") + " ; ".join(cmds), "ask"):
+                    team.agreed()
+                    item["text"] = ("NOT RUN. The owner did not allow it" + (" after the team objected:\n" + why if verdict == "deadlock" else ".")
+                                    + "\nDo not propose the same thing again. Take another way, or stop and tell the owner what the problem is.")
+                    self.tr.add("x", "Not approved")
+                    return item
+                team.agreed()
+        out = []
+        for i, c in enumerate(cmds):
+            one = self._one({"id": "", "name": "pc", "command": c}, cfg, vision)
+            if one["img"]:
+                item["img"] = one["img"]
+            if parse(c)[0] not in team_mod.QUIET:
+                team.note(c, one["text"], one["img"])
+                self.on_log({"ran": c, "result": one["text"][:600]})
+            out.append(f"{c[:120]} -> {one['text']}" if len(cmds) > 1 else one["text"])
+            if not one["text"].startswith(("OK", "Waited")) and i + 1 < len(cmds):
+                out.append("The rest of the sequence was NOT run: " + " ; ".join(x[:80] for x in cmds[i + 1:]))
+                break
+        item["text"] = "\n".join(out)
+        return item
 
     def _trim(self):
         while len(self.history) > self.HISTORY_MAX:
@@ -1000,8 +1136,22 @@ class Controller:
             vision = bool(cfg.get("vision", True))
             key = (self.pool.peek_key() if self.pool is not None else "") or self.get_key()
             prov = make_provider(cfg, key, post=self.post)
-            system = system_prompt(self.context(), vision, self.memory.prompt_block())
-            self.history.append({"k": "user", "text": task})
+            use_team = bool(cfg.get("team"))
+            system = system_prompt(self.context(), vision, self.memory.prompt_block(), guide=self.guide.prompt("operator") if self.guide is not None else "", in_team=use_team)
+            prov.sequence = use_team
+            self.team = None
+            self.on_log({"task": task, "model": cfg.get("model"), "team": use_team})
+            plan = ""
+            if use_team:
+                self.team = team_mod.Team(lambda role, sy, text, img: self._judge(cfg, role, sy, text, img), self.guide or guide_mod.Guide(), lambda t: tr.add("t", t),
+                                          facts=self.context(), rounds=cfg.get("team_rounds") or team_mod.DEFAULT_ROUNDS, every_step=cfg.get("team_every"))
+                recent = "\n".join(("Owner: " if t["k"] == "user" else "Operator: ") + team_mod.short(t["text"]) for t in self.history if t["k"] in ("user", "model") and t.get("text"))[-1200:]
+                plan = self.team.plan(task, recent)
+                if self._stop.is_set():
+                    tr.add("s", "Stopped.")
+                    return
+            self.history.append({"k": "user", "text": task + (f"\n\n(The planner's suggestion, checkable steps. The screen is right if they differ.)\n{plan}" if plan else "")})
+            sent_back = 0
             max_steps = int(cfg.get("max_steps", 12))
             free_turns = 0                              # turns that only wrote notes cost no step, but not forever
             step = -1
@@ -1022,10 +1172,17 @@ class Controller:
                 if not reply["calls"]:
                     if not reply["text"]:
                         tr.add("s", "The model gave no answer.")
+                    self.on_log({"answer": reply["text"]})
+                    if self.team is not None and reply["text"] and sent_back < 2:
+                        done, missing = self.team.finished(reply["text"])
+                        if not done and not self._stop.is_set():
+                            sent_back += 1
+                            self.history.append({"k": "user", "text": f"(From the reviewer, not the owner) Not finished yet: {missing}\nCheck it and finish the task, or tell the owner honestly what does not work."})
+                            continue
                     return
-                items = [self._one(c, cfg, vision) for c in reply["calls"]]
+                items = [self._team_step(c, reply["text"], cfg, vision) if self.team is not None else self._one(c, cfg, vision) for c in reply["calls"]]
                 self.history.append({"k": "res", "items": items})
-                if all(parse(c.get("command") or "")[0] in ("think", "remember", "forget") for c in reply["calls"]) and free_turns < 5:
+                if all(parse(x)[0] in ("think", "remember", "forget") for c in reply["calls"] for x in (c.get("commands") or [c.get("command") or ""])) and free_turns < 5:
                     free_turns += 1
                     step -= 1
                 if self._stop.is_set():
