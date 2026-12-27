@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - run: for t in ai aikeys backup cmds mcp memory quick scope team typer; do python tests/test_$t.py; done
+      - run: for t in ai aikeys backup cmds mcp memory quick scope team typer pilot_cli; do python tests/test_$t.py; done
 
   build:
     needs: tests
@@ -56,6 +56,13 @@ jobs:
           ICON=icon.ico; if [ "$RUNNER_OS" != Windows ]; then ICON=../assets/icon-512.png; fi
           pyinstaller --noconfirm --onedir --windowed --name "$EXE" --icon "$ICON" $EXTRA ${{ matrix.src }}
           pyinstaller --noconfirm --onefile --console --name PCMCP mcp_stdio.py
+          CERT=""; if [ "$RUNNER_OS" != Windows ]; then CERT="--collect-data certifi --hidden-import certifi"; fi
+          if [ "$EXE" = PCPilot ]; then pyinstaller --noconfirm --onefile --console --name pilot --icon "$ICON" $CERT pilot_cli.py; fi
+      - name: The packed terminal command runs a shell command
+        if: matrix.app == 'pilot'
+        run: |
+          P="$PWD/pc/dist/pilot"; "$P" --version
+          out=$(cd "$RUNNER_TEMP" && printf '!echo packed-ok\n/exit\n' | PCR_CFG_DIR="$RUNNER_TEMP/none" "$P"); echo "$out"; [[ "$out" == *packed-ok*"exit code 0"* ]]
       - name: Self-test of the packed app
         env: { PCR_OFFLINE: '1' }
         run: |
@@ -82,7 +89,10 @@ jobs:
           MSYS_NO_PATHCONV=1 "./out/$EXE-Setup-$VER-windows.exe" /VERYSILENT /SUPPRESSMSGBOXES /DIR="C:\\pcr-test"
           PCR_CFG_DIR="$PWD/installed-cfg" /c/pcr-test/$EXE.exe --selftest installed.json
           test -f /c/pcr-test/PCMCP.exe
+          userpath() { powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable('Path','User')"; }
+          if [ "$EXE" = PCPilot ]; then /c/pcr-test/cli/pilot.exe --version; userpath | grep -F 'pcr-test\cli'; fi
           MSYS_NO_PATHCONV=1 /c/pcr-test/unins000.exe /VERYSILENT /SUPPRESSMSGBOXES
+          sleep 5; ! userpath | grep -F 'pcr-test\cli' || exit 1
       - name: Linux packages
         if: runner.os == 'Linux'
         env: { PCR_OFFLINE: '1' }
@@ -91,7 +101,8 @@ jobs:
           sudo apt-get install -y ./out/$EXE-$VER-linux-amd64.deb
           PKG=$(echo $EXE | tr '[:upper:]' '[:lower:]')
           PCR_CFG_DIR="$PWD/installed-cfg" xvfb-run -a -s "-screen 0 1280x800x24" bash -c "openbox & sleep 2; timeout 120 $PKG --selftest installed.json"
-          mkdir t && tar -C t -xzf out/$EXE-$VER-linux-x86_64.tar.gz && t/$PKG/install.sh && test -x ~/.local/bin/$PKG && t/$PKG/install.sh --remove
+          if [ "$EXE" = PCPilot ]; then pilot --version; fi
+          mkdir t && tar -C t -xzf out/$EXE-$VER-linux-x86_64.tar.gz && t/$PKG/install.sh && test -x ~/.local/bin/$PKG && { [ "$EXE" != PCPilot ] || ~/.local/bin/pilot --version; } && t/$PKG/install.sh --remove
       - name: macOS disk image
         if: runner.os == 'macOS'
         run: bash installer/macos.sh "$EXE" "$NAME" "$VER" "$GITHUB_RUN_NUMBER" "$(uname -m)"

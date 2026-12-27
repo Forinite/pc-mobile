@@ -22,6 +22,7 @@ jobs:
       - run: python tests/test_typer.py
       - run: python tests/test_backup.py
       - run: python tests/test_mcp.py
+      - run: python tests/test_pilot_cli.py
 
   pc-exe:
     runs-on: windows-latest

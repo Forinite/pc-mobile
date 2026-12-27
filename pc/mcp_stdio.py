@@ -16,15 +16,18 @@ import urllib.request
 CFG_DIRS = {"pilot": "PCPilot", "remote": "PCRemote2"}
 
 
+def cfg_base():
+    """The folder that holds the settings folders of the apps (the same as unixdesk.cfg_base, without its desktop imports)."""
+    if sys.platform == "win32":
+        return os.environ.get("APPDATA") or os.path.expanduser("~")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support")
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+
+
 def find_settings(edition=None, appdata=None):
     """-> (port, token) from the app's config file, or (None, None)."""
-    if sys.platform == "win32":
-        own = os.environ.get("APPDATA") or os.path.expanduser("~")
-    elif sys.platform == "darwin":                              # (the same folders as unixdesk.cfg_base)
-        own = os.path.expanduser("~/Library/Application Support")
-    else:
-        own = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
-    base = appdata or own
+    base = appdata or cfg_base()
     for ed in ([edition] if edition else ["pilot", "remote"]):
         try:
             with open(os.path.join(base, CFG_DIRS[ed], "config.json"), "r", encoding="utf-8") as f:

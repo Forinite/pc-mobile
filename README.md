@@ -78,6 +78,8 @@ A sequence that touches the PC runs only when all agree. If they object, the ope
 A task that is not complete goes back to the operator up to 3 times, then you see NOT CONFIRMED AS COMPLETE.
 Requests: about 2 at the start, 1 per operator turn, 3 per checked sequence and 2 at the end. Keys from the same Google project share one limit.
 
+**`pilot` in the terminal.** `pc/pilot_cli.py` is PC Pilot's AI for a project folder: it reads, searches and edits files, runs shell commands and, while the app runs with MCP on, uses the screen commands too. It takes the operator's keys and the model from the app's settings. The PC Pilot installers add the command `pilot` (on a Mac: one line in the disk image's READ ME); from source: `python pc/pilot_cli.py`. Start it in the folder; `pilot -p "question"` answers once; `/help` lists the rest. Unlike the AI in the app it has a real shell, so every change and command asks first, except plain looking (`--yes` or `/yes` turns the asking off). A `PILOT.md` in the folder gives it project notes.
+
 **Instructions you can change without a rebuild.** Text files in `ai_guide` in the settings folder: `operator.md`, `reviewer.md`, `planner.md`, `advocate.md`, `recipes.md` and `lessons.md`. They are read again at the
 start of every task. *Get latest* downloads newer texts from `guide/guide.json` on the main branch and keeps the files you edited. `suggested.md` collects lessons the team proposes; they count only after you
 move them to `lessons.md`. From the phone: `guide:status`, `guide:show:<name>`, `guide:lesson:<text>`, `guide:update`. What the team did is logged in `ai_logs` (last 50 tasks, on this PC only).

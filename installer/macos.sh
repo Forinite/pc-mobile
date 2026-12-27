@@ -4,6 +4,7 @@ set -euo pipefail
 EXE=$1 NAME=$2 VER=$3 BUILD=$4 ARCH=$5
 ROOT=$(cd "$(dirname "$0")/.." && pwd); OUT=$ROOT/out; W=$(mktemp -d); mkdir -p "$OUT" "$W/dmg"
 APP="$W/dmg/$NAME.app"; ditto "$ROOT/pc/dist/$EXE.app" "$APP"; cp "$ROOT/pc/dist/PCMCP" "$APP/Contents/MacOS/PCMCP"
+[ "$EXE" != PCPilot ] || cp "$ROOT/pc/dist/pilot" "$APP/Contents/MacOS/pilot"
 P="$APP/Contents/Info.plist"; pb() { /usr/libexec/PlistBuddy -c "$1" "$P"; }
 pb "Set :CFBundleShortVersionString $VER.$BUILD"
 pb "Add :NSAppleEventsUsageDescription string '$NAME uses this for the window list and the volume.'" || true
@@ -17,5 +18,9 @@ cat > "$W/dmg/READ ME FIRST.txt" <<T
    System Settings > Privacy & Security > scroll down > "Open Anyway".
 3. Allow "$NAME" under Privacy & Security > Screen Recording AND > Accessibility, then start it again.
    Without them it cannot see the screen or press keys. After an update macOS may ask for both again.
+T
+[ "$EXE" != PCPilot ] || cat >> "$W/dmg/READ ME FIRST.txt" <<T
+4. For the command "pilot" in the Terminal, run this once:
+   sudo mkdir -p /usr/local/bin && sudo ln -sf "/Applications/$NAME.app/Contents/MacOS/pilot" /usr/local/bin/pilot
 T
 hdiutil create -volname "$NAME" -srcfolder "$W/dmg" -ov -format UDZO "$OUT/$EXE-$VER-macos-$ARCH.dmg"
