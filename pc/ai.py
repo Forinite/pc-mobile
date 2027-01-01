@@ -884,12 +884,13 @@ class Controller:
     APPROVE_WAIT_S = 120
     HISTORY_MAX = 40
 
-    def __init__(self, get_cfg, get_key, run_cmd, context=lambda: "", post=http_json, sleep=time.sleep, on_shot=None, pool=None, memory=None, guide=None, pools=None, on_log=None):
+    def __init__(self, get_cfg, get_key, run_cmd, context=lambda: "", post=http_json, sleep=time.sleep, on_shot=None, pool=None, memory=None, guide=None, pools=None, on_log=None, crew=None):
         self.get_cfg, self.get_key, self.run_cmd, self.context, self.post, self.sleep = get_cfg, get_key, run_cmd, context, post, sleep
         self.pool = pool                 # a KeyPool: several keys, switched by themselves (None = just get_key())
         self.memory = memory if memory is not None else Memory()     # what the AI keeps in mind (a Memory; None = a private one that is not saved)
         self.guide = guide               # a guide.Guide: the instruction files (None = no extra instructions, as before)
         self.pools = pools or {}         # {"reviewer": KeyPool, "planner": ..., "advocate": ...}: their own keys
+        self.crew = crew                 # a crew.Crew: the owner's own teammates (None = only the built-in four)
         self.on_log = on_log or (lambda line: None)      # every finished step, for the training log on this PC
         self.team = None                 # the team.Team of the task that is running
         self.tr = Transcript()
@@ -1005,7 +1006,7 @@ class Controller:
             pool = self.pool
         rcfg = dict(cfg, model=(cfg.get("team_models") or {}).get(role) or cfg.get("model"))
         prov = make_provider(rcfg, (pool.peek_key() if pool is not None else "") or self.get_key(), post=self.post)
-        ans = self._model_call(prov, "", False, pool=pool, call=lambda p: p.judge(system, text, img if cfg.get("vision", True) else None), who=team_mod.LABEL[role] + ": ")
+        ans = self._model_call(prov, "", False, pool=pool, call=lambda p: p.judge(system, text, img if cfg.get("vision", True) else None), who=(self.team.name(role) if self.team is not None else team_mod.LABEL.get(role, role)) + ": ")
         if ans is None:
             raise ProviderError("stopped", fatal=True)
         return ans
@@ -1152,20 +1153,23 @@ class Controller:
             prov.sequence = use_team
             self.team = None
             self.on_log({"task": task, "model": cfg.get("model"), "team": use_team})
-            plan = wish = ""
+            plan = wish = advice = ""
             self.chat.append(("Owner", task))
             if use_team:
                 self.team = team_mod.Team(lambda role, sy, text, img: self._judge(cfg, role, sy, text, img), self.guide or guide_mod.Guide(), lambda t: tr.add("t", t),
-                                          facts=self.context(), commands=usage_text(), rounds=cfg.get("team_rounds") or team_mod.DEFAULT_ROUNDS, every_step=cfg.get("team_every"))
+                                          facts=self.context(), commands=usage_text(), rounds=cfg.get("team_rounds") or team_mod.DEFAULT_ROUNDS, every_step=cfg.get("team_every"),
+                                          crew=self.crew.active() if self.crew is not None else ())
                 recent = "\n".join(("Owner: " if t["k"] == "user" else "Operator: ") + team_mod.short(t["text"]) for t in self.history if t["k"] in ("user", "model") and t.get("text"))[-1200:]
                 self.team.task = task
                 wish = self.team.understand(self.chat)
                 self.on_log({"wants": wish})
                 plan = self.team.plan(task, recent) if not self._stop.is_set() else ""
+                advice = self.team.advise() if self.team.action is not False and not self._stop.is_set() else ""
                 if self._stop.is_set():
                     tr.add("s", "Stopped.")
                     return
-            self.history.append({"k": "user", "text": task + (f"\n\n(The advocate, from the whole chat, about what the owner wants)\n{wish}" if wish and self.team.action is not False else "") + (f"\n\n(The planner's suggestion, checkable steps. The screen is right if they differ.)\n{plan}" if plan else "")})
+            self.history.append({"k": "user", "text": task + (f"\n\n(The advocate, from the whole chat, about what the owner wants)\n{wish}" if wish and self.team.action is not False else "") + (f"\n\n(The planner's suggestion, checkable steps. The screen is right if they differ.)\n{plan}" if plan else "")
+                                 + (f"\n\n(Advice of teammates)\n{advice}" if advice else "")})
             sent_back = 0
             max_steps = int(cfg.get("max_steps", 12))
             free_turns = 0                              # turns that only wrote notes cost no step, but not forever
@@ -1217,6 +1221,10 @@ class Controller:
             tr.add("s", f"AI error: {e}")
             self._close_dangling()
         finally:
+            if self.crew is not None and self.team is not None and self.team.stats:
+                ran = self.team.ran                      # the operator's own points: the commands it ran
+                self.crew.record({**self.team.stats, **({"operator": {"checks": ran, "catches": 0}} if ran else {})})
+                self.team.stats = {}
             tr.set(busy=False, pend=None)
 
     def _close_dangling(self):

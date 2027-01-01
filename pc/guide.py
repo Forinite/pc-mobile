@@ -128,6 +128,43 @@ class Guide:
             parts.append(lessons)
         return "\n\n".join(p for p in parts if p)
 
+    # ---- your own teammates (crew.py) and the backup
+    def write_member(self, mid, text):
+        with self._lock:
+            os.makedirs(self.folder, exist_ok=True)
+            self._write(mid, str(text or "").strip()[:MAX_FILE] + "\n")
+
+    def remove_member(self, mid):
+        try:
+            os.remove(self.path(mid))
+        except OSError:
+            pass
+
+    def edited(self):
+        """The files that differ from the standard texts: {name: text}."""
+        idx, out = self._index() if self.folder else {}, {}
+        for name in DEFAULTS:
+            t = self._read(name)
+            if t and t.strip() and _digest(t) not in (idx.get(name), _digest(DEFAULTS[name])):
+                out[name] = t
+        return out
+
+    def put_back(self, texts):
+        """Texts from a backup. A file you changed here stays; lessons are added line by line. -> names that were restored."""
+        mine, done = self.edited(), []
+        for name, text in texts.items():
+            if name == "lessons":
+                have = (self._read(name) or "").lower()
+                new = [ln[2:] for ln in text.splitlines() if ln.startswith("- ") and ln[2:].strip().lower() not in have]
+                if sum(self.add_lesson(x)[0] for x in new):
+                    done.append(name)
+            elif name in DEFAULTS and name not in mine and (self._read(name) or "").strip() != text.strip():
+                with self._lock:
+                    os.makedirs(self.folder, exist_ok=True)
+                    self._write(name, text)
+                done.append(name)
+        return done
+
     # ---- changing it
     def add_lesson(self, text):
         text = one_line(text)

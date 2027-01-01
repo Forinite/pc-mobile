@@ -174,6 +174,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
     private lateinit var puHost: LinearLayout
     private var puSig = "\u0000"
     private val puTyped = HashMap<Int, String>()      // what was typed for each waiting update, kept while the list redraws
+    private val puSent = HashMap<String, Long>()      // waiting updates answered from this phone -> when
     private lateinit var connSwitch: Switch
     private lateinit var connLine: TextView
     private lateinit var lidSwitch: Switch
@@ -223,6 +224,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
     /** Paired with a different PC: forget everything about the old one. */
     fun onRoomChanged() {
         zips = listOf(); lastZipStatus.clear(); zipBaseline = false
+        puSent.clear()
         applyStatus(PcStatus.UNKNOWN)
         rebuildZipList()
         refreshNow()
@@ -522,9 +524,32 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
             }.setNegativeButton("Cancel", null).show()
     }
 
+    /** Answered a moment ago (or, with no project yet, at all: the PC keeps the message)? Then do not ask again. */
+    private fun answered(j: AuJob): Boolean {
+        val at = puSent["${j.id}:${j.zip}"] ?: return false
+        return !j.needMsg || System.currentTimeMillis() - at < 20000
+    }
+
+    fun waitingUpdates(s: PcStatus): List<AuJob> =
+        if (!s.online) emptyList() else s.auJobs.filter { (it.needMsg || it.state == "unmatched") && !answered(it) }
+
+    /** msg == null: use the default commit message. */
+    fun answerUpdate(j: AuJob, msg: String?) {
+        val key = "${j.id}:${j.zip}"
+        if (answered(j)) return
+        puSent[key] = System.currentTimeMillis()
+        puTyped.remove(j.id)
+        val cmd = if (msg == null) "autoupdate:jskip:${j.id}" else "autoupdate:jmsg:${j.id}:$msg"
+        host.sendCommand(cmd, if (msg == null) "default commit message" else "commit message: $msg") { err ->
+            if (err != null) { puSent.remove(key); if (msg != null) puTyped[j.id] = msg; toast("Not sent: $err") }
+            puSig = ""; applyStatus(status)
+        }
+        puSig = ""; applyStatus(status)
+    }
+
     /** Redraw the projects and the waiting updates (only when something changed, so typing is not interrupted). */
     private fun renderProjects(s: PcStatus) {
-        val sig = s.auProjects.joinToString("|") { "${it.first}:${it.second}" } + "#" + s.auJobs.joinToString("|") { "${it.id}:${it.project}:${it.needMsg}:${it.state}:${it.status}" }
+        val sig = s.auProjects.joinToString("|") { "${it.first}:${it.second}" } + "#" + s.auJobs.joinToString("|") { "${it.id}:${it.project}:${it.needMsg}:${it.state}:${it.status}:${answered(it)}" }
         if (sig == puSig) return
         puSig = sig
         puHost.removeAllViews()
@@ -555,7 +580,7 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
                 }
             }
             card.addView(choose, LinearLayout.LayoutParams(wrap, dp(40)).apply { topMargin = dp(8) })
-            val askMsg = j.needMsg || j.state == "unmatched" || j.project.isEmpty()
+            val askMsg = (j.needMsg || j.state == "unmatched" || j.project.isEmpty()) && !answered(j)
             val input = EditText(activity).apply {
                 hint = "Commit message"; maxLines = 3
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -575,11 +600,11 @@ class ToolsScreen(private val activity: Activity, private val host: ToolsHost) :
                     setOnClickListener {
                         val m = input.text.toString().trim()
                         if (m.isEmpty()) toast("Type a commit message first.")
-                        else { send("autoupdate:jmsg:${j.id}:$m", "commit message: $m"); puTyped.remove(j.id) }
+                        else answerUpdate(j, m)
                     }
                 }, LinearLayout.LayoutParams(0, dp(40), 1f))
                 row.addView(UiButton(activity, UiKind.OUTLINE, compact = true, radiusDp = 12).apply {
-                    text = "Default"; setOnClickListener { send("autoupdate:jskip:${j.id}", "default commit message") }
+                    text = "Default"; setOnClickListener { answerUpdate(j, null) }
                 }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { leftMargin = dp(8) })
             }
             row.addView(UiButton(activity, UiKind.TEXT, compact = true, radiusDp = 12).apply {

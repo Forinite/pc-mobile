@@ -2,6 +2,11 @@ package com.example.pcremote
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
+import android.graphics.drawable.ColorDrawable
+import android.util.TypedValue
+import android.view.Window
+import android.view.WindowManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -344,28 +349,67 @@ class FilesScreen(private val activity: Activity, private val host: FilesHost) :
         }
     }
 
+    /** Long press on a folder: a bottom sheet with the actions in groups. */
     private fun folderMenu(path: String) {
         val cmdCd = "cd /d \"$path\""
         val psCd = "cd \"$path\""
-        val items = arrayOf("Open in Explorer on the PC", "Open a terminal here on the PC", "Copy path", "Copy  $cmdCd   (Command Prompt)", "Copy  $psCd   (PowerShell)",
-            "Run the cd on the PC now (pastes it + Enter into the focused window)", "Add as a saved extract folder",
-            "Add to the Quick bar", "Git: add, commit & push…")
-        AlertDialog.Builder(activity).setTitle(path).setItems(items) { _, which ->
-            when (which) {
-                0 -> openOnPc(path, "folder")
-                1 -> openOnPc(path, "terminal")
-                2 -> copyText(path, "the path")
-                3 -> copyText(cmdCd, "the cd command")
-                4 -> copyText(psCd, "the cd command")
-                5 -> host.sendCommand("paste:$cmdCd", "paste: $cmdCd") { err ->
+        val sheet = Dialog(activity)
+        sheet.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val list = LinearLayout(activity).apply { orientation = VERTICAL; setPadding(dp(16), dp(10), dp(16), dp(20)) }
+        fun text(t: String, size: Float, color: Int) = TextView(activity).apply { text = t; textSize = size; setTextColor(color) }
+        list.addView(View(activity).apply { background = Ui.shape(Ui.muted, dp(2).toFloat()) },
+            LayoutParams(dp(36), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(12) })
+        list.addView(text("📁  " + path.trimEnd('\\').substringAfterLast('\\'), 18f, Ui.text).apply { typeface = Typeface.DEFAULT_BOLD })
+        list.addView(text(path, 12f, Ui.muted).apply { setPadding(0, dp(2), 0, 0) })
+        fun group(title: String, vararg rows: Triple<String, String, () -> Unit>) {
+            list.addView(text(title, 12f, Ui.muted).apply { setPadding(dp(4), dp(14), 0, dp(6)) })
+            val card = LinearLayout(activity).apply { orientation = VERTICAL; background = Ui.shape(Ui.chip, dp(16).toFloat()) }
+            for ((icon, name, action) in rows) card.addView(text("$icon    $name", 15f, Ui.text).apply {
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), 0, dp(12), 0); minHeight = dp(48)
+                isClickable = true
+                val press = TypedValue()
+                activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, press, true)
+                setBackgroundResource(press.resourceId)
+                setOnClickListener { sheet.dismiss(); action() }
+            }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            list.addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+        group("Project",
+            Triple("➕", "Add as a project (automatic updates)", { addAsProject(path) }),
+            Triple("⬆", "Git: add, commit & push…", { git.open(path) }))
+        group("On the PC",
+            Triple("🗂", "Open in Explorer", { openOnPc(path, "folder") }),
+            Triple("⌨", "Open a terminal here", { openOnPc(path, "terminal") }),
+            Triple("▶", "Run cd in the focused window", {
+                host.sendCommand("paste:$cmdCd", "paste: $cmdCd") { err ->
                     if (err != null) toast("Not sent: $err")
-                    else host.sendCommand("enter", "Enter") { e2 -> toast(if (e2 == null) "cd sent to the PC (click into its Command Prompt first)" else "Not sent: $e2") }
+                    else host.sendCommand("enter", "Enter") { e2 -> toast(if (e2 == null) "cd sent to the PC" else "Not sent: $e2") }
                 }
-                6 -> askDest("add", path)
-                7 -> host.addQuickFolder(path)
-                8 -> git.open(path)
-            }
-        }.setNegativeButton("Cancel", null).show()
+            }))
+        group("Save",
+            Triple("📦", "Saved extract folder", { askDest("add", path) }),
+            Triple("⚡", "Quick bar", { host.addQuickFolder(path) }))
+        group("Copy",
+            Triple("📋", "Path", { copyText(path, "the path") }),
+            Triple("📋", "cd command (Command Prompt)", { copyText(cmdCd, "the cd command") }),
+            Triple("📋", "cd command (PowerShell)", { copyText(psCd, "the cd command") }))
+        sheet.setContentView(ScrollView(activity).apply { background = Ui.shape(Ui.surface, dp(20).toFloat()); addView(list) })
+        sheet.show()
+        sheet.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+        }
+    }
+
+    private fun addAsProject(path: String) {
+        AlertDialog.Builder(activity).setTitle("Add as a project?")
+            .setMessage("$path\n\nIt must be a git repository. Zips whose first folder has its name will update it.")
+            .setPositiveButton("Add") { _, _ ->
+                host.sendCommand("autoupdate:add:$path", "add project $path") { err ->
+                    toast(if (err == null) "Sent. It appears under Tools > Project updates once the PC accepts it." else "Not sent: $err")
+                }
+            }.setNegativeButton("Cancel", null).show()
     }
 
     private fun fileMenu(path: String) {

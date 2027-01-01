@@ -1,5 +1,5 @@
 """Backup file: everything a person typed in themselves (Quick bar shortcuts, zip-update projects, shared folders, extract folders,
-AI notes, preferences) in ONE readable JSON file, and a safe way to put it back after a re-install or a lost config.
+AI notes, own AI teammates, changed AI instructions, preferences) in ONE readable JSON file, and a safe way to put it back after a re-install or a lost config.
 
 Rules this module keeps (the tests check them):
   - NO SECRETS: pairing keys/rooms, other PCs' keys, API keys, the MCP token, unlock passwords and account data are never written, and
@@ -7,12 +7,27 @@ Rules this module keeps (the tests check them):
   - Loading MERGES: what is already there stays; things that are already there (same shortcut, same folder) are not added twice.
   - Loading never trusts the file: wrong types are dropped, sizes are capped, network paths (\\\\server\\x) and relative paths are refused.
   - A load that comes from the PHONE (backup:load) may only restore things that grant nothing: Quick bar shortcuts and AI notes.
-    Shared folders, extract folders, update projects and preferences (which hold the safety switches) are restored from this PC only.
+    Shared folders, extract folders, update projects, teammates, instructions and preferences (which hold the safety switches) are
+    restored from this PC only.
+
+The FULL backup is the same file with one more part, "sealed": the settings files themselves (pairing, API keys, tokens, everything), locked
+with a password the owner chooses. Only that part can put the app back exactly as it was. It is saved and loaded in the PC window only, and
+never made by the daily copy or from the phone, because nobody is there to give a password.
+    key  = scrypt(password, random salt)       text = zlib(json) XOR HMAC-SHA256 key stream       checked with HMAC-SHA256 before it is opened
+It replaces the settings instead of merging. That happens at the next start (stage / apply_pending), before anything has read them, and the
+files that were there go to <settings>/before_restore first.
 """
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
+import shutil
 import time
+import zlib
+
+import crew as crew_mod
 
 FORMAT = "pc-remote-backup"
 VERSION = 1
@@ -20,6 +35,8 @@ MAX_BYTES = 2_000_000
 MAX_QUICK, MAX_PROJECTS, MAX_FOLDERS, MAX_NOTES = 300, 100, 100, 200
 KEEP_AUTO = 7
 QUICK_KINDS = ("url", "folder", "terminal")
+GUIDE_NAMES = ("operator", "reviewer", "planner", "advocate", "recipes", "lessons")
+MAX_GUIDE = 60_000
 NOTE_KINDS = ("like", "dont", "fact")                      # "task" notes belong to one job and are not worth keeping
 
 # preference name -> checker (returns the cleaned value or raises ValueError). Nothing outside this list is ever saved or restored.
@@ -46,10 +63,16 @@ def _text(n):
         raise ValueError
     return f
 
+def _models(v):
+    if not isinstance(v, dict):
+        raise ValueError
+    return {k: m for k, m in v.items() if isinstance(k, str) and (k in crew_mod.CORE or crew_mod.ID.match(k)) and isinstance(m, str) and re.match(r"^[\w.:/-]{1,80}$", m)}
+
 SETTINGS = {
     "allow_fs": _bool, "allow_extract": _bool, "allow_git": _bool, "allow_zip": _bool, "allow_fetch": _bool, "allow_rc": _bool,
     "share_clip": _bool, "qbar_on": _bool, "au_watch_on": _bool, "autostart": _bool, "cursor_hide": _bool,
     "ai_enabled": _bool, "ai_phone": _bool, "ai_float": _bool, "ai_show_thoughts": _bool, "ai_memory_write": _bool, "ai_vision": _bool, "ai_team": _bool, "ai_team_every": _bool,
+    "ai_team_rounds": _int(1, 10), "ai_team_models": _models, "awake_on": _bool, "awake_screen": _bool, "cursor_on": _bool,
     "ai_mode": _one_of("strict", "normal", "free"), "ai_provider": _one_of("gemini", "ollama"),
     "ai_model": _text(80), "ai_steps": _int(1, 60), "ai_rpm": _int(0, 600),
     "type_delay_ms": _int(0, 1000), "au_wait": _int(0, 3600), "lock_idle": _int(0, 100000),
@@ -75,12 +98,12 @@ def _norm(p):
 
 # ---------------------------------------------------------------- making a backup
 
-def make(quick_items=(), projects=(), fs_roots=(), extract_dirs=(), notes=(), cfg=None, app="PC Remote", now=None):
+def make(quick_items=(), projects=(), fs_roots=(), extract_dirs=(), notes=(), cfg=None, app="PC Remote", now=None, crew=(), stats=None, guide=None):
     """The backup as a dict (nothing is written here). Inputs are whatever the app holds; they are cleaned the same way a load cleans them."""
     data = {"format": FORMAT, "version": VERSION, "app": str(app)[:40],
             "created": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now or time.time()))}
     c, _ = clean({"quick": list(quick_items), "projects": list(projects), "fs_roots": list(fs_roots), "extract_dirs": list(extract_dirs),
-                  "notes": list(notes), "settings": dict(cfg or {})})
+                  "notes": list(notes), "settings": dict(cfg or {}), "crew": list(crew), "crew_stats": dict(stats or {}), "guide": dict(guide or {})})
     data.update(c)
     return data
 
@@ -109,6 +132,13 @@ def parse(text):
     if v > VERSION:
         return None, f"this backup was made by a newer version of the app (format {v}); update the app first"
     return obj, None
+
+
+def _no_secrets(text):
+    """Instruction text without anything that looks like a key or a password in it."""
+    text = "".join(c for c in (text if isinstance(text, str) else "").replace("\r\n", "\n") if c in "\n\t" or ord(c) >= 32)
+    text = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}", "(removed)", text)
+    return re.sub(r"(?i)((?:api[_ -]?key|password|passwd|secret|token)\s*[:=]\s*)(?=\S*\d)\S{6,}", r"\1(removed)", text)
 
 
 def clean(obj):
@@ -174,6 +204,18 @@ def clean(obj):
             seen.add(k); notes.append({"kind": m["kind"], "text": text})
     out["notes"] = notes[:MAX_NOTES]
 
+    crew, names = [], set()
+    for m in (obj.get("crew") if isinstance(obj.get("crew"), list) else [])[:crew_mod.MAX_CREW * 2]:
+        c = crew_mod.clean_member(m)
+        if c is None or c["name"].lower() in names or any(x["id"] == c["id"] for x in crew):
+            skipped.append("a teammate that is not complete"); continue
+        names.add(c["name"].lower())
+        crew.append(dict(c, text=_no_secrets(m.get("text"))[:crew_mod.MAX_TEXT]))
+    out["crew"] = crew[:crew_mod.MAX_CREW]
+    out["crew_stats"] = crew_mod.clean_stats(obj.get("crew_stats"))
+    raw = obj.get("guide") if isinstance(obj.get("guide"), dict) else {}
+    out["guide"] = {k: _no_secrets(raw[k])[:MAX_GUIDE] for k in GUIDE_NAMES if isinstance(raw.get(k), str) and raw[k].strip()}
+
     st = {}
     raw = obj.get("settings") if isinstance(obj.get("settings"), dict) else {}
     for k, check in SETTINGS.items():
@@ -225,6 +267,12 @@ def merge_notes(existing, incoming):
     return [m for m in incoming if (m["kind"], m["text"].lower()) not in have]
 
 
+def merge_crew(existing, incoming):
+    """Teammates that are not there yet (same id or same name = there)."""
+    have = {m["id"] for m in existing} | {m["name"].lower() for m in existing}
+    return [m for m in incoming if m["id"] not in have and m["name"].lower() not in have]
+
+
 def preview(clean_data, existing=None):
     """A short sentence for a confirmation question: how much would be added (not counting what is there already)."""
     ex = existing or {}
@@ -233,10 +281,125 @@ def preview(clean_data, existing=None):
          "fs_roots": len(merge_folders(ex.get("fs_roots", []), clean_data.get("fs_roots", []))),
          "extract_dirs": len(merge_folders(ex.get("extract_dirs", []), clean_data.get("extract_dirs", []))),
          "notes": len(merge_notes(ex.get("notes", []), clean_data.get("notes", [])))}
+    n["crew"] = len(merge_crew(ex.get("crew", []), clean_data.get("crew", [])))
+    n["guide"] = sum(1 for k, v in clean_data.get("guide", {}).items() if (ex.get("guide") or {}).get(k, "").strip() != v.strip())
     st = sum(1 for k, v in clean_data.get("settings", {}).items() if (ex.get("settings") or {}).get(k) != v)
     parts = [f"{n['quick']} Quick bar shortcut(s)", f"{n['projects']} update project(s)", f"{n['fs_roots']} shared folder(s)",
-             f"{n['extract_dirs']} extract folder(s)", f"{n['notes']} AI note(s)", f"{st} changed setting(s)"]
+             f"{n['extract_dirs']} extract folder(s)", f"{n['notes']} AI note(s)", f"{n['crew']} AI teammate(s)", f"{n['guide']} instruction file(s)", f"{st} changed setting(s)"]
     return "New from this backup: " + ", ".join(parts) + ".", n, st
+
+
+# ---------------------------------------------------------------- the full backup (locked with a password)
+
+STATE_FILE = re.compile(r"^(config\.json|ai_memory\.json|ai_crew\.json|ai_keys(_(reviewer|planner|advocate|crew_[0-9a-f]{6,12}))?\.json|ai_guide/(index\.json|[a-z0-9_]{1,40}\.md))$")
+MIN_PASSWORD = 8
+MAX_STATE = 8_000_000
+PENDING, BEFORE = "restore_pending", "before_restore"
+
+
+def state_files(folder):
+    """The settings files that make up the state of the app: {relative name: full path}. Screenshots, logs and backups are not part of it."""
+    out = {}
+    for sub in ("", "ai_guide"):
+        d = os.path.join(folder, sub)
+        for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            rel = f"{sub}/{n}" if sub else n
+            if STATE_FILE.match(rel) and os.path.isfile(os.path.join(d, n)):
+                out[rel] = os.path.join(d, n)
+    return out
+
+
+def _keys(password, salt):
+    k = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2 ** 15, r=8, p=1, maxmem=2 ** 26, dklen=64)
+    return k[:32], k[32:]
+
+
+def _stream(key, data):
+    """data XOR key stream. The key is used once only (a new random salt for every file), so a plain counter is enough."""
+    pad = b"".join(hmac.digest(key, i.to_bytes(8, "big"), "sha256") for i in range(len(data) // 32 + 1))[:len(data)]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(pad, "big")).to_bytes(len(data), "big")
+
+
+def seal(folder, password, app):
+    """All settings files, locked -> the "sealed" part of a backup."""
+    if len(password) < MIN_PASSWORD:
+        raise ValueError(f"the password needs at least {MIN_PASSWORD} characters")
+    files = {}
+    for rel, path in state_files(folder).items():
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            files[rel] = f.read()
+    raw = zlib.compress(json.dumps({"app": app, "files": files}).encode("utf-8"), 9)
+    salt = os.urandom(16)
+    enc, mac = _keys(password, salt)
+    data = _stream(enc, raw)
+    return {"v": 1, "salt": base64.b64encode(salt).decode(), "data": base64.b64encode(data).decode(),
+            "check": hmac.new(mac, b"pcr-sealed-1" + salt + data, "sha256").hexdigest()}
+
+
+def unseal(part, password, app):
+    """-> ({relative name: text}, None) or (None, what is wrong). Nothing is written."""
+    try:
+        if part.get("v") != 1:
+            return None, "this full backup was made by a newer version of the app; update the app first"
+        salt, data = base64.b64decode(part["salt"], validate=True), base64.b64decode(part["data"], validate=True)
+        enc, mac = _keys(password, salt)
+        if not hmac.compare_digest(hmac.new(mac, b"pcr-sealed-1" + salt + data, "sha256").hexdigest(), str(part["check"])):
+            return None, "wrong password, or the file is damaged"
+        z = zlib.decompressobj()
+        raw = z.decompress(_stream(enc, data), MAX_STATE)
+        if z.unconsumed_tail:
+            return None, "the full backup is too big"
+        d = json.loads(raw)
+        if d["app"] != app:
+            return None, f"this full backup belongs to {d['app']}, not to {app}"
+        files = {k: v for k, v in d["files"].items() if STATE_FILE.match(k) and isinstance(v, str)}
+        if not isinstance(json.loads(files["config.json"]), dict):
+            raise ValueError
+        return files, None
+    except (KeyError, ValueError, TypeError, AttributeError, zlib.error):
+        return None, "the full part of this backup cannot be read"
+
+
+def stage(folder, files):
+    """Put the files ready for the next start. The list is written last: without it nothing is applied."""
+    p = os.path.join(folder, PENDING)
+    shutil.rmtree(p, ignore_errors=True)
+    for rel, text in files.items():
+        dst = os.path.join(p, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+    with open(os.path.join(p, "ready"), "w", encoding="utf-8") as f:
+        json.dump(sorted(files), f)
+
+
+def apply_pending(folder):
+    """At app start, before the settings are read. -> True when a full backup was put in place. Safe to repeat when it was interrupted."""
+    p, before = os.path.join(folder, PENDING), os.path.join(folder, BEFORE)
+    if not os.path.isdir(p):
+        return False
+    try:
+        with open(os.path.join(p, "ready"), encoding="utf-8") as f:
+            names = [n for n in json.load(f) if STATE_FILE.match(n)]
+    except (OSError, ValueError, TypeError):
+        shutil.rmtree(p, ignore_errors=True)
+        return False
+    if not os.path.exists(os.path.join(p, "saved")):          # (once: a second try must not save a half-restored state over the real one)
+        shutil.rmtree(before, ignore_errors=True)
+        for rel, path in state_files(folder).items():
+            os.makedirs(os.path.dirname(os.path.join(before, rel)), exist_ok=True)
+            shutil.copy2(path, os.path.join(before, rel))
+        open(os.path.join(p, "saved"), "w").close()
+    for rel in names:
+        dst = os.path.join(folder, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(os.path.join(p, rel), dst + ".tmp")
+        os.replace(dst + ".tmp", dst)
+    for rel, path in state_files(folder).items():
+        if rel not in names:                                  # made after the backup; a copy is in before_restore
+            os.remove(path)
+    shutil.rmtree(p, ignore_errors=True)
+    return True
 
 
 # ---------------------------------------------------------------- files

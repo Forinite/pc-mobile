@@ -37,6 +37,8 @@ import desk
 import guide
 import team
 import backup
+import crew
+import crewwin
 import edition
 import floatwin
 import scope
@@ -77,7 +79,7 @@ PAL = dict(bg="#F3F4F6", card="#FFFFFF", text="#111827", muted="#6B7280", line="
            accent="#2563EB", accent_dark="#1D4ED8", accent_soft="#DBEAFE", ok="#15803D", warn="#B45309", err="#B91C1C")
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
 BUILD = "dev"          # the GitHub build replaces this with its run number (pc/stamp_build.py)
-FEATURES = ("update a project from a new zip (matching folder, extract, commit message, push), control another PC from this PC (full-screen remote window), lock this PC now with a timer, drag and drop, git commit and push, quick bar (links, folders, terminals), keep running with the lid closed, screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
+FEATURES = ("one commit message request per zip, commit message from any phone tab, add a project from a phone folder, update a project from a new zip (matching folder, extract, commit message, push), control another PC from this PC (full-screen remote window), lock this PC now with a timer, drag and drop, git commit and push, quick bar (links, folders, terminals), keep running with the lid closed, screenshot, live view (stream), volume, mouse move, click, right/double-click, enter key, keyboard shortcuts (keys:...), "
             "select all, copy, paste, copied-text sharing, folder sharing (PC button + Files tab), zip extraction into saved folders "
             "(folders can be added from the phone), files sent to the phone, idle overlay wallpaper, keep-awake, local input lock, "
             "remote cursor, start with Windows, QR pairing with accounts, online/charging indicators, zip upload from phone, display info")
@@ -2448,6 +2450,7 @@ class AiState:
     memory = None           # the ai.Memory (the AI's notes), set by the app
     pools = {}              # {"reviewer": KeyPool, ...}: the other three models' own keys
     guide = None            # the guide.Guide: the instruction files
+    crew = None             # the crew.Crew: the owner's own teammates
 
 
 def act_aikey(arg):
@@ -2461,12 +2464,14 @@ def act_aikey(arg):
         return Result(False, "The AI is switched off for the phone (PC: AI tab)")
     verb, _, rest = (arg or "").strip().partition(":")
     verb, rest = verb.strip().lower(), rest.strip()
+    if AiState.crew is not None:                                              # a teammate of the owner goes by its name
+        verb = next((m["id"] for m in AiState.crew.members if m["name"].lower() == verb), verb)
     if verb in AiState.pools or (verb == "operator" and AiState.pools):       # aikey:reviewer:next ... = the same for that model's keys
         pool = AiState.pools.get(verb, pool)
         verb, _, rest = rest.partition(":")
         verb, rest = verb.strip().lower(), rest.strip()
     elif verb in ("", "status", "list") and AiState.pools:
-        return Result(True, "\n".join(f"{team.LABEL[r]}:\n{p.summary()}" for r, p in [("operator", pool), *AiState.pools.items()]))
+        return Result(True, "\n".join(f"{team.LABEL.get(r) or (AiState.crew.get(r) or {}).get('name', r)}:\n{p.summary()}" for r, p in [("operator", pool), *AiState.pools.items()]))
     if verb in ("", "status", "list"):
         return Result(True, pool.summary())
     if verb == "next":
@@ -3095,12 +3100,16 @@ class App(tk.Tk):
             AiState.pool = self.key_pool
         self.guide = guide.Guide(os.path.join(CFG_DIR, "ai_guide"))
         self.role_pools = {r: ai.KeyPool(os.path.join(CFG_DIR, f"ai_keys_{r}.json"), rpm=int(self.cfg.get("ai_rpm", 8) or 0)) for r in team.HELPERS}
+        self.crew = crew.Crew(os.path.join(CFG_DIR, "ai_crew.json"))
+        for m in self.crew.members:
+            self.role_pools[m["id"]] = self.crew_pool(m["id"])
         if ED["ai"]:
+            AiState.crew = self.crew
             self.guide.install(APP_VERSION)
             AiState.guide, AiState.pools = self.guide, self.role_pools
         self.ai_log_file = None
         self.ai_ctl = ai.Controller(self.ai_cfg, self.ai_key, self.ai_run_cmd, context=self.ai_context, on_shot=self._ai_on_shot, pool=self.key_pool, memory=self.ai_memory,
-                                    guide=self.guide, pools=self.role_pools, on_log=self._ai_log_line)
+                                    guide=self.guide, pools=self.role_pools, on_log=self._ai_log_line, crew=self.crew)
         self.ai_ctl.tr.notify = self.ai_pub_ev.set
         if ED["ai"]:
             AiState.ctl = self.ai_ctl
@@ -3732,9 +3741,9 @@ class App(tk.Tk):
                             "Off: the AI is not shown and cannot do anything. The floating AI icon is a separate option in the AI tab.")
 
         c = self.card("Backup", p)
-        self.note(c, "Save everything you added yourself (Quick bar shortcuts, update projects, shared and extract folders, AI notes, preferences) into one file, "
-                     "and load it back if the app ever loses it. The file holds no pairing keys, API keys or passwords. "
-                     f"A copy is also saved automatically once a day in {backup_folder()} (the last 7 are kept).", pad=(0, 6))
+        self.note(c, "Save the app into one file and load it back if anything is ever lost. A full backup, locked with your password, brings back everything exactly as it was: pairing, API keys, "
+                     "AI teammates, instructions, notes and settings. Without a password the file holds what you added yourself, but no pairing, keys or passwords. "
+                     f"A copy without the secrets is also saved automatically once a day in {backup_folder()} (the last 7 are kept).", pad=(0, 6))
         row = ttk.Frame(c, style="Card.TFrame")
         row.pack(anchor="w")
         ttk.Button(row, text="Save backup…", style="Accent.TButton", command=self.backup_save_dialog).pack(side="left")
@@ -3927,12 +3936,13 @@ class App(tk.Tk):
     def collect_backup(self):
         notes = [{"kind": m["kind"], "text": m["text"]} for m in list(self.ai_memory.items)]
         return backup.make(quick_items=list(self.quick_store.items), projects=list(self.au_projects), fs_roots=list(FsState.roots),
-                           extract_dirs=list(ExtractState.dirs), notes=notes, cfg=self.cfg, app=APP_NAME)
+                           extract_dirs=list(ExtractState.dirs), notes=notes, cfg=self.cfg, app=APP_NAME,
+                           crew=[dict(m, text=self.guide.text(m["id"])) for m in self.crew.members], stats=self.crew.stats, guide=self.guide.edited())
 
     def backup_existing(self):
         return {"quick": list(self.quick_store.items), "projects": list(self.au_projects), "fs_roots": list(FsState.roots),
                 "extract_dirs": list(ExtractState.dirs), "notes": [{"kind": m["kind"], "text": m["text"]} for m in list(self.ai_memory.items)],
-                "settings": {k: self.cfg.get(k) for k in backup.SETTINGS}}
+                "crew": list(self.crew.members), "guide": self.guide.edited(), "settings": {k: self.cfg.get(k) for k in backup.SETTINGS}}
 
     def restore_backup(self, cl, full, skipped=()):
         """Merge a cleaned backup in. full=False (a command from the phone): only Quick bar shortcuts and AI notes, because those grant nothing."""
@@ -3969,32 +3979,99 @@ class App(tk.Tk):
                 ExtractState.dirs.extend(dirs)
                 self.cfg["extract_dirs"] = list(ExtractState.dirs)
                 done.append(f"{len(dirs)} extract folder(s)")
+            back = 0
+            for m in backup.merge_crew(ex["crew"], cl.get("crew", [])):
+                if self.crew.put(m)[0]:
+                    back += 1
+                    self.guide.write_member(m["id"], m["text"])
+                    self.role_pools[m["id"]] = self.crew_pool(m["id"])
+            if back:
+                done.append(f"{back} AI teammate(s) (their API keys are only in a full backup)")
+            if not self.crew.stats and cl.get("crew_stats"):
+                self.crew.record(cl["crew_stats"])
+            texts = self.guide.put_back(cl.get("guide", {}))
+            if texts:
+                done.append("AI instructions (" + ", ".join(texts) + ")")
             st = {k: v for k, v in cl.get("settings", {}).items() if ex["settings"].get(k) != v}
+            if "ai_team_models" in st:
+                st["ai_team_models"] = {**(self.cfg.get("ai_team_models") or {}), **st["ai_team_models"]}
             if st:
                 self.cfg.update(st)
                 done.append(f"{len(st)} setting(s) (restart the app to apply them all)")
             if roots or dirs or st:
                 self.save_cfg_now()
         text = ("Restored: " + ", ".join(done) + ".") if done else "Nothing new: everything in that backup is already here."
-        if not full and (cl.get("projects") or cl.get("fs_roots") or cl.get("extract_dirs") or cl.get("settings")):
-            text += " (Shared folders, update projects and settings are only restored on the PC: Settings > Backup > Load backup.)"
+        if not full and (cl.get("projects") or cl.get("fs_roots") or cl.get("extract_dirs") or cl.get("settings") or cl.get("crew") or cl.get("guide")):
+            text += " (Shared folders, update projects, AI teammates, instructions and settings are only restored on the PC: Settings > Backup > Load backup.)"
         if skipped:
             text += f" Skipped {len(skipped)} unusable entr{'y' if len(skipped) == 1 else 'ies'}."
         return text
 
+    def ask_password(self, title, text, twice):
+        """A small password window. -> the password, "" for "without", or None when it was closed."""
+        win, out = tk.Toplevel(self), {"r": None}
+        win.title(title)
+        win.configure(background=PAL["card"])
+        win.transient(self)
+        win.resizable(False, False)
+        ttk.Label(win, text=text, style="Card.TLabel", wraplength=440, justify="left").pack(padx=18, pady=(16, 8), anchor="w")
+        vs = [tk.StringVar(), tk.StringVar()]
+        for i, name in enumerate(("Password", "The same password again") if twice else ("Password",)):
+            ttk.Label(win, text=name, style="CardMuted.TLabel").pack(padx=18, anchor="w")
+            e = ttk.Entry(win, textvariable=vs[i], show="\u2022", width=44)
+            e.pack(padx=18, pady=(0, 6), anchor="w")
+            if i == 0:
+                e.focus_set()
+        info = ttk.Label(win, text="", style="CardMuted.TLabel", foreground=PAL["err"])
+        info.pack(padx=18, anchor="w")
+
+        def ok(_e=None):
+            p = vs[0].get()
+            if twice and len(p) < backup.MIN_PASSWORD:
+                info.config(text=f"At least {backup.MIN_PASSWORD} characters, please.")
+            elif twice and p != vs[1].get():
+                info.config(text="The two passwords are not the same.")
+            elif p:
+                out["r"] = p
+                win.destroy()
+
+        def without():
+            out["r"] = ""
+            win.destroy()
+        row = ttk.Frame(win, style="Card.TFrame")
+        row.pack(fill="x", padx=18, pady=(8, 16))
+        ttk.Button(row, text="Save full backup" if twice else "Restore everything", style="Accent.TButton", command=ok).pack(side="right")
+        ttk.Button(row, text="Without keys and pairing" if twice else "Only add what is missing", command=without).pack(side="right", padx=8)
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.grab_set()
+        self.wait_window(win)
+        return out["r"]
+
     def backup_save_dialog(self):
+        pw = self.ask_password("Save a backup", "A FULL backup puts the app back exactly as it is now: phone pairing, all API keys, AI teammates, instructions, notes and every setting. "
+                               "Those secrets are locked with a password you choose. Without that password nobody can open them, and it cannot be recovered.", True)
+        if pw is None:
+            return
         path = filedialog.asksaveasfilename(parent=self, title="Save a backup of what you added", defaultextension=".json",
                                             initialfile=f"pc-remote-backup-{backup.stamp()}.json", filetypes=[("Backup", "*.json")])
         if not path:
             return
         try:
             data = self.collect_backup()
+            if pw:
+                self.save_cfg_now()
+                data["sealed"] = backup.seal(CFG_DIR, pw, ED["cfg"])
             with open(path, "w", encoding="utf-8") as f:
                 f.write(backup.dumps(data))
-        except OSError as e:
+        except (OSError, ValueError) as e:
             messagebox.showerror(APP_NAME, f"Could not save the backup:\n{e}", parent=self)
             return
-        messagebox.showinfo(APP_NAME, "Backup saved.\n\nIt holds your Quick bar shortcuts, update projects, shared and extract folders, AI notes and preferences.\n"
+        if pw:
+            messagebox.showinfo(APP_NAME, "Full backup saved.\n\nWith your password it brings back everything: pairing, API keys, AI teammates, instructions, notes and settings.\n"
+                                          "Not in it: screenshots, AI task logs and older backups. Keep the file somewhere other than this PC.", parent=self)
+            return
+        messagebox.showinfo(APP_NAME, "Backup saved.\n\nIt holds your Quick bar shortcuts, update projects, shared and extract folders, AI notes, AI teammates, changed instructions and preferences.\n"
                                       "It does NOT hold pairing keys, API keys or passwords, so it is safe to keep or share.", parent=self)
 
     def backup_load_dialog(self):
@@ -4013,6 +4090,8 @@ class App(tk.Tk):
         if err:
             messagebox.showerror(APP_NAME, err, parent=self)
             return
+        if isinstance(obj.get("sealed"), dict) and self.backup_load_full(obj["sealed"]):
+            return
         cl, skipped = backup.clean(obj)
         line, counts, st = backup.preview(cl, self.backup_existing())
         if not any(counts.values()) and not st:
@@ -4020,6 +4099,30 @@ class App(tk.Tk):
             return
         if messagebox.askyesno(APP_NAME, f"{line}\n\nThings you already have are kept; nothing is deleted. Add them?", parent=self):
             messagebox.showinfo(APP_NAME, self.restore_backup(cl, full=True, skipped=skipped), parent=self)
+
+    def backup_load_full(self, part):
+        """The locked part of a full backup. -> False when the owner only wants to add what is missing (the normal way)."""
+        text = "This is a FULL backup. With its password it puts the app back exactly as it was then."
+        while True:
+            pw = self.ask_password("Load a backup", text, False)
+            if pw is None:
+                return True
+            if not pw:
+                return False
+            files, err = backup.unseal(part, pw, ED["cfg"])
+            if files is not None:
+                break
+            text = "That did not work: " + err + "."
+        if not messagebox.askyesno(APP_NAME, "Replace everything in this app with the backup?\n\nPairing, API keys, AI teammates, notes and all settings become what they were in the backup. "
+                                             f"What you have now is copied to the folder {backup.BEFORE} first.\n\nThe app closes now. Start it again and everything is back.", parent=self):
+            return True
+        try:
+            backup.stage(CFG_DIR, files)
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Could not prepare the restore, nothing was changed:\n{e}", parent=self)
+            return True
+        self.on_close()
+        return True
 
     def backup_auto(self):
         """Once a day (and only when something changed) a copy goes into the backup folder; the last 7 are kept."""
@@ -6184,9 +6287,9 @@ class App(tk.Tk):
         row4 = ttk.Frame(tab, style="Card.TFrame")
         row4.pack(fill="x", padx=10, pady=2)
         self.ai_team_var = tk.BooleanVar(value=self.ai_cfg()["team"])
-        ttk.Checkbutton(row4, text="AI team: three more models check the work and must agree before anything is changed", variable=self.ai_team_var, style="Card.TCheckbutton",
+        ttk.Checkbutton(row4, text="AI team: more models check the work and must agree before anything is changed", variable=self.ai_team_var, style="Card.TCheckbutton",
                         command=self.ai_team_toggle).pack(side="left")
-        ttk.Button(row4, text="Team, keys & instructions...", command=self.ai_team_dialog).pack(side="right")
+        ttk.Button(row4, text="\u2605 Your AI team...", style="Accent.TButton", command=self.crew_window).pack(side="right")
         self.ai_note = self.note(tab, "", pad=(2, 2), indent=10)
         self.ai_log = tk.Text(tab, state="disabled", wrap="word", font=(UI_FONT, 10), relief="flat", borderwidth=0, height=10,
                               background=PAL["card"], foreground=PAL["text"], padx=12, pady=8, spacing1=2, spacing3=2, highlightthickness=0)
@@ -6221,14 +6324,76 @@ class App(tk.Tk):
         self.cfg["ai_team"] = bool(self.ai_team_var.get())
         self.save_cfg_now()
 
-    def ai_team_dialog(self):
-        """The reviewer, the planner and the advocate: their model and their own keys, how strict they are, and the instruction files."""
+    # ---- your own teammates (crew.py, crewwin.py)
+    def crew_pool(self, mid):
+        return ai.KeyPool(os.path.join(CFG_DIR, f"ai_keys_{mid}.json"), rpm=int(self.cfg.get("ai_rpm", 8) or 0))
+
+    def crew_window(self):
+        old = getattr(self, "hq_win", None)
+        if old is not None and old.win.winfo_exists():
+            old.win.lift()
+            old.draw()
+            return
+        self.hq_win = crewwin.TeamWindow(self)
+
+    def crew_save(self, member, text, keys=(), model=""):
+        """Add or change a teammate: its card, its instructions, new keys [(key, name)] and its model. -> (member or None, message)."""
+        m, msg = self.crew.put(member)
+        if m is None:
+            return None, msg
+        try:
+            self.guide.write_member(m["id"], text)
+        except OSError as e:
+            if not member.get("id"):
+                self.crew.remove(m["id"])
+            return None, f"Could not save the instructions: {e}"
+        pool = self.role_pools.setdefault(m["id"], self.crew_pool(m["id"]))
+        for key, name in keys:
+            pool.add(key, name)
+        models = dict(self.cfg.get("ai_team_models") or {})
+        models.pop(m["id"], None)
+        self.cfg["ai_team_models"] = {**models, **({m["id"]: model} if model else {})}
+        self.save_cfg_now()
+        self.team_dialog_close()
+        return m, msg
+
+    def crew_remove(self, mid):
+        self.crew.remove(mid)
+        self.role_pools.pop(mid, None)
+        self.guide.remove_member(mid)
+        try:
+            os.remove(os.path.join(CFG_DIR, f"ai_keys_{mid}.json"))
+        except OSError:
+            pass
+        self.cfg["ai_team_models"] = {k: v for k, v in (self.cfg.get("ai_team_models") or {}).items() if k != mid}
+        self.save_cfg_now()
+        self.team_dialog_close()
+
+    def crew_open_text(self, role):
+        """Open one instruction file in the editor (made first when it is not there yet)."""
+        try:
+            if not os.path.exists(self.guide.path(role)):
+                self.guide.write_member(role, self.guide.text(role))
+            open_path(self.guide.path(role))
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Could not open the instructions:\n{e}", parent=self.hq_win.win)
+
+    def team_dialog_close(self):
+        """Its tabs are made when it opens: after a change in the team it has to be opened again."""
+        old = getattr(self, "team_win", None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
+
+    def ai_team_dialog(self, show=None):
+        """The models that check the operator, and your own teammates: their model and their own keys, how strict they are, and the instruction files. show = the tab to open."""
         old = getattr(self, "team_win", None)
         if old is not None and old.winfo_exists():
             old.lift()
+            if show in self.team_tabs:
+                old.nametowidget(self.team_tabs[show].master).select(self.team_tabs[show])
             return
         win = self.team_win = tk.Toplevel(self)
-        win.title("AI team")
+        win.title("AI team: keys, models and rules")
         win.geometry("+60+10")                       # (as large as its content needs)
         win.configure(background=PAL["bg"])
         cfg = self.ai_cfg()
@@ -6238,7 +6403,7 @@ class App(tk.Tk):
             "The operator (the model on the AI tab) proposes a step or a short sequence. The reviewer compares its reasoning with the instructions and the screen, the planner "
             "watches how the task is broken into steps, and the advocate works out from the whole chat what you want, keeps the team on it and decides whether the task is complete. "
             "A step runs when they agree; if they cannot, you decide. Each has its own keys and switches between them by itself. "
-            "Without keys of its own a model uses the operator's.")).pack(fill="x", padx=10, pady=(8, 4))
+            "Without keys of its own a model uses the operator's. Your own teammates have a tab here too.")).pack(fill="x", padx=10, pady=(8, 4))
         model_vars, trees = {}, {}
 
         def draw():
@@ -6257,13 +6422,17 @@ class App(tk.Tk):
 
         tabs = ttk.Notebook(body)                    # one tab per role: three lists below each other do not fit a small screen
         tabs.pack(fill="x", padx=10, pady=(6, 0))
-        for role, what in (("reviewer", "checks the thinking"), ("planner", "breaks tasks into steps"), ("advocate", "speaks for you, decides what is complete")):
+        self.team_tabs = {}
+        names = {**team.LABEL, **{m["id"]: m["name"] for m in self.crew.members}}
+        for role, what in (("reviewer", "checks the thinking"), ("planner", "breaks tasks into steps"), ("advocate", "speaks for you, decides what is complete"),
+                           *((m["id"], crewwin.tagline(m["powers"])) for m in self.crew.members)):
             pool = self.role_pools[role]
             page = ttk.Frame(tabs, style="Card.TFrame")
-            tabs.add(page, text=team.LABEL[role])
+            tabs.add(page, text=names[role])
+            self.team_tabs[role] = page
             head = ttk.Frame(page, style="Card.TFrame")
             head.pack(fill="x", padx=10, pady=(8, 2))
-            ttk.Label(head, text=f"{team.LABEL[role]} ({what})", style="Card.TLabel", font=(UI_FONT, 10, "bold")).pack(side="left")
+            ttk.Label(head, text=f"{names[role]} ({what})", style="Card.TLabel", font=(UI_FONT, 10, "bold")).pack(side="left")
             mv = model_vars[role] = tk.StringVar(value=(cfg["team_models"].get(role) or ""))
             ttk.Combobox(head, textvariable=mv, values=("",) + tuple(self.AI_MODELS["ollama" if cfg["provider"] == "ollama" else "gemini"]), width=24).pack(side="right")
             ttk.Label(head, text="Model (empty = the operator's)", style="CardMuted.TLabel").pack(side="right", padx=6)
@@ -6312,6 +6481,8 @@ class App(tk.Tk):
                 draw()
             ttk.Button(add, text="Add key", command=add_key).pack(side="left")
 
+        if show in self.team_tabs:
+            tabs.select(self.team_tabs[show])
         opt = ttk.Frame(body, style="Card.TFrame")
         opt.pack(fill="x", padx=10, pady=(12, 2))
         every = tk.BooleanVar(value=cfg["team_every"])
@@ -7546,6 +7717,10 @@ def main():
         sys.exit(0)
     if not IS_WIN:
         unixdesk.prepare()
+    try:
+        backup.apply_pending(CFG_DIR)                  # a full backup that was loaded last time: before anything reads the settings
+    except OSError as e:                               # (it stays ready and is tried again at the next start)
+        print("The backup could not be put back yet:", e)
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     App().mainloop()

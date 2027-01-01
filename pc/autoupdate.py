@@ -11,6 +11,7 @@ Safety rules:
   - files are written to ".part" files first, anything outside the project folder is ignored, ".git" is never touched
   - git is never forced and never pulled (gitops.py), and nothing is pushed without a commit message being known
 """
+import hashlib
 import os
 import queue
 import re
@@ -178,6 +179,8 @@ class Job:
         self.message = None
         self.msg_event = threading.Event()
         self.prompted = False
+        self.digest = ""                      # sha256 of the zip: one zip = one update = one message request
+        self.repeat = False
         self.forced = False                   # the target was chosen by hand: no content check
         self.started = False                  # extraction has begun: the target can no longer change
         self.info = None
@@ -207,6 +210,7 @@ class Updater:
         self.order = []
         self._n = 0
         self._lock = threading.Lock()
+        self._arrive_lock = threading.Lock()
         self._queues = {}
         self.handled = {}                     # normalised zip path -> mtime already dealt with
         self._intake = queue.Queue()          # zips are looked at one at a time, in the order they arrived
@@ -228,7 +232,7 @@ class Updater:
         self.notify("job", job.snapshot())
 
     def _ask(self, job):
-        if not job.prompted and job.project is not None and job.message is None:
+        if not job.prompted and not job.repeat and job.project is not None and job.message is None:
             job.prompted = True
             self.notify("ask", job.snapshot())
 
@@ -288,8 +292,8 @@ class Updater:
     def expect(self, zipname):
         """A zip with this FILE NAME is about to be downloaded. If the name sounds like an automatic project: start asking now."""
         p = guess_by_name(self.get_projects(), zipname)
-        if p is None:
-            return None
+        if p is None or any(j.zipname == zipname for j in self.active()):
+            return None                                   # same name already in progress: decide by content once it is here
         job = self._new(zipname, p)
         job.state = "running"
         self._set(job, "downloading " + zipname)
@@ -300,10 +304,31 @@ class Updater:
         """A zip file is now complete on disk. Returns the job id (or None when it is not for any project / is not automatic)."""
         self.mark_handled(path)
         name = os.path.basename(path)
-        job = self.jobs.get(jid) if jid else None
-        if job is None:
-            job = self._new(name, None, path)
-        job.path, job.zipname = path, name
+        try:
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    h.update(block)
+            digest = h.hexdigest()
+        except OSError:
+            digest = ""
+        # the same content must never ask twice (phone download + folder watcher, a second copy, a touched file).
+        # Chosen by hand ("manual") may be applied again once the earlier update is over.
+        blocking = ("new", "running", "need_message", "unmatched") + (() if manual else ("cancelled",))
+        with self._arrive_lock:
+            twin = next((j for j in list(self.jobs.values()) if digest and j.digest == digest and j.id != jid and j.state in blocking), None)
+            job = self.jobs.get(jid) if jid else None
+            if twin is None:
+                if job is None or job.path:
+                    job = self._new(name, None, path)
+                job.digest = digest
+                # already committed once: look first, and ask only if it really changes something
+                job.repeat = any(digest and j.digest == digest and j.state == "done" for j in list(self.jobs.values()))
+                job.path, job.zipname = path, name
+        if twin is not None:
+            if job is not None and not job.path:
+                self.cancel(job.id, f"{name} is the same zip as one already handled")
+            return twin.id
         job.ask_target = ask_target or manual
         self._intake.put((job, manual))
         return job.id
@@ -418,6 +443,7 @@ class Updater:
             self.notify("done", job.snapshot())
             return
         self._set(job, f"{st['total']} changed file(s) - waiting for the commit message" if job.message is None else "committing", "need_message" if job.message is None else None)
+        job.repeat = False
         self._ask(job)
         w = self.wait_s()
         if not job.msg_event.wait(timeout=(w if w and w > 0 else None)):

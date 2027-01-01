@@ -391,7 +391,10 @@ class MainActivity : Activity() {
             override fun connLive(): Boolean = liveWanted
             override fun setConnLive(on: Boolean) { applyLiveWanted(on) }
             override fun connInfo(): String = connDetailText()
-            override fun onStatus(status: PcStatus) { if (::statusChips.isInitialized) statusChips.update(status) }
+            override fun onStatus(status: PcStatus) {
+                if (::statusChips.isInitialized) statusChips.update(status)
+                if (::auBanner.isInitialized) showPending(status)
+            }
         })
 
         aiScreen = AiScreen(this, object : AiHost {
@@ -704,6 +707,11 @@ class MainActivity : Activity() {
         body.addView(tools, FrameLayout.LayoutParams(match, match))
         if (BuildConfig.AI) body.addView(aiScreen, FrameLayout.LayoutParams(match, match))
         appRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Ui.bg) }
+        auBanner = TextView(this).apply {
+            visibility = View.GONE; textSize = 14f; setTextColor(0xFF111827.toInt())
+            background = Ui.shape(Ui.warn, dp(12).toFloat()); setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        appRoot.addView(auBanner, LinearLayout.LayoutParams(match, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(10), dp(6), dp(10), dp(6)) })
         appRoot.addView(body, LinearLayout.LayoutParams(match, 0, 1f))
         appRoot.addView(View(this).apply { setBackgroundColor(Ui.line) }, LinearLayout.LayoutParams(match, dp(1)))
         appRoot.addView(nav, LinearLayout.LayoutParams(match, dp(84)))
@@ -784,6 +792,37 @@ class MainActivity : Activity() {
         selectTab(0)
         showSystemBars()
         if (savedInstanceState == null) handleIncoming(intent)
+    }
+
+    private lateinit var auBanner: TextView
+
+    /** A project update waits for you: a banner on every tab and a dot on Tools. */
+    private fun showPending(s: PcStatus) {
+        val waiting = tools.waitingUpdates(s)
+        tabTools.setBadge(waiting.isNotEmpty())
+        auBanner.visibility = if (waiting.isEmpty()) View.GONE else View.VISIBLE
+        val j = waiting.firstOrNull() ?: return
+        val more = if (waiting.size > 1) "  (+${waiting.size - 1} more)" else ""
+        auBanner.text = (if (j.needMsg) "✎  Commit message needed: " else "✎  Choose a project: ") + j.zip + more + "\nTap to answer"
+        auBanner.setOnClickListener { askCommit(j) }
+    }
+
+    private fun askCommit(j: AuJob) {
+        if (!j.needMsg) { selectTab(2); return }        // the project is chosen on the Tools card
+        val input = EditText(this).apply {
+            hint = "Commit message"; maxLines = 3
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        Ui.styleField(input)
+        val box = LinearLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)) }
+        val d = AlertDialog.Builder(this).setTitle("${j.project}: commit message").setMessage(j.zip).setView(box)
+            .setPositiveButton("Send", null).setNeutralButton("Use default") { _, _ -> tools.answerUpdate(j, null) }
+            .setNegativeButton("Later", null).create()
+        d.show()
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val m = input.text.toString().trim()
+            if (m.isEmpty()) input.error = "Type a message first" else { tools.answerUpdate(j, m); d.dismiss() }
+        }
     }
 
     /** 0 = Remote, 1 = Files, 2 = Tools, 3 = AI. */
